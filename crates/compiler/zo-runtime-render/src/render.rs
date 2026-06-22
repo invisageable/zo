@@ -178,6 +178,13 @@ pub enum StateValue {
   /// list rendering the runtime walks the inner Vec
   /// directly via `as_strs`.
   Strs(Vec<String>),
+  /// Array of struct rows — backs `mut []Struct` state for list
+  /// rendering of `{item.field}`. Each row is its fields
+  /// stringified at push time (a `str` field copied via
+  /// `read_length_prefixed`, scalars formatted), so the row
+  /// outlives the frame like `Strs` does. The list path reads
+  /// `row[field]` for each `TextFromItemField`.
+  Rows(Vec<Vec<String>>),
 }
 
 impl StateValue {
@@ -189,6 +196,7 @@ impl StateValue {
       Self::Bool(v) => v.to_string(),
       Self::Str(v) => v.clone(),
       Self::Strs(v) => format!("{v:?}"),
+      Self::Rows(v) => format!("{v:?}"),
     }
   }
 
@@ -210,6 +218,7 @@ impl std::fmt::Display for StateValue {
       Self::Bool(v) => write!(f, "{v}"),
       Self::Str(v) => write!(f, "{v}"),
       Self::Strs(v) => write!(f, "{v:?}"),
+      Self::Rows(v) => write!(f, "{v:?}"),
     }
   }
 }
@@ -276,6 +285,18 @@ impl StateCell {
 
     match &*guard {
       StateValue::Strs(v) => Some(f(v)),
+      _ => None,
+    }
+  }
+
+  /// Borrow the inner struct rows (read-only) under the cell's
+  /// lock — the `Rows` sibling of `with_strs` for the
+  /// `{item.field}` list path. `None` for any other variant.
+  pub fn with_rows<R>(&self, f: impl FnOnce(&[Vec<String>]) -> R) -> Option<R> {
+    let guard = self.value.lock().unwrap();
+
+    match &*guard {
+      StateValue::Rows(v) => Some(f(v)),
       _ => None,
     }
   }

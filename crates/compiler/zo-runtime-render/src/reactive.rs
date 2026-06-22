@@ -480,10 +480,11 @@ pub fn apply_list_bindings(
   for (cmd_idx, slot_idx, recipe) in list_binds {
     let target = (*cmd_idx as isize + offset) as usize;
 
-    // Borrow the items under the cell's lock — avoids cloning
-    // `Vec<String>` per event just to walk it. `None` means the
-    // cell isn't `Strs(_)`, so leave the placeholder alone.
-    let Some(rendered) = cells[*slot_idx].with_strs(|items| {
+    // Borrow the items under the cell's lock — avoids cloning per
+    // event just to walk it. A `Strs` cell renders scalar `{item}`
+    // lists; a `Rows` cell renders `{item.field}` over a struct
+    // list. Any other variant leaves the placeholder alone.
+    let strs = cells[*slot_idx].with_strs(|items| {
       let mut out: Vec<UiCommand> =
         Vec::with_capacity(items.len() * recipe.len().max(1));
 
@@ -502,13 +503,60 @@ pub fn apply_list_bindings(
             ListItemCmd::TextFromItem => {
               out.push(UiCommand::Text(item.clone()));
             }
+            // A field recipe pairs with a `Rows` cell, never `Strs`
+            // — empty rather than panic if the pairing ever slips.
+            ListItemCmd::TextFromItemField { .. } => {
+              out.push(UiCommand::Text(String::new()));
+            }
           }
         }
       }
 
       out
-    }) else {
-      continue;
+    });
+
+    let rendered = match strs {
+      Some(out) => out,
+      None => {
+        let rows = cells[*slot_idx].with_rows(|rows| {
+          let mut out: Vec<UiCommand> =
+            Vec::with_capacity(rows.len() * recipe.len().max(1));
+
+          for row in rows {
+            for step in recipe {
+              match step {
+                ListItemCmd::Element { tag, attrs } => {
+                  out.push(UiCommand::Element {
+                    tag: tag.clone(),
+                    attrs: attrs.clone(),
+                    self_closing: false,
+                  });
+                }
+                ListItemCmd::EndElement => out.push(UiCommand::EndElement),
+                ListItemCmd::Text(s) => out.push(UiCommand::Text(s.clone())),
+                ListItemCmd::TextFromItemField { field } => {
+                  let text =
+                    row.get(*field as usize).cloned().unwrap_or_default();
+
+                  out.push(UiCommand::Text(text));
+                }
+                // `{item}` over a struct row has no single value —
+                // join the fields so it degrades to readable text.
+                ListItemCmd::TextFromItem => {
+                  out.push(UiCommand::Text(row.join(" ")));
+                }
+              }
+            }
+          }
+
+          out
+        });
+
+        match rows {
+          Some(out) => out,
+          None => continue,
+        }
+      }
     };
 
     let new_len = rendered.len();
@@ -760,6 +808,42 @@ mod tests {
 
     assert!(set.is_empty());
     assert!(!set.contains(1000));
+  }
+
+  #[test]
+  fn apply_list_bindings_renders_struct_row_fields() {
+    // `<li>{t.task} {t.done}</li>` over two rows — a `Rows` cell
+    // resolves each `TextFromItemField` to `row[field]`.
+    let recipe = vec![
+      ListItemCmd::Element {
+        tag: zo_ui_protocol::ElementTag::Li,
+        attrs: vec![],
+      },
+      ListItemCmd::TextFromItemField { field: 0 },
+      ListItemCmd::Text(" ".to_string()),
+      ListItemCmd::TextFromItemField { field: 1 },
+      ListItemCmd::EndElement,
+    ];
+
+    let cells = vec![StateCell::new(StateValue::Rows(vec![
+      vec!["wash".to_string(), "true".to_string()],
+      vec!["cook".to_string(), "false".to_string()],
+    ]))];
+
+    let mut cmds = vec![UiCommand::Text(String::new())];
+    let binds = vec![(0usize, 0usize, recipe)];
+
+    apply_list_bindings(&mut cmds, &binds, &cells);
+
+    let texts: Vec<&str> = cmds
+      .iter()
+      .filter_map(|c| match c {
+        UiCommand::Text(s) => Some(s.as_str()),
+        _ => None,
+      })
+      .collect();
+
+    assert_eq!(texts, vec!["wash", " ", "true", "cook", " ", "false"]);
   }
 
   #[test]

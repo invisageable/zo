@@ -63,6 +63,9 @@ impl Val {
       // ref so a downstream `ArrayPush` can mutate the
       // underlying cell.
       StateValue::Strs(_) => Val::Unit,
+      // `[]Struct` rows are render-only in phase 1 (no element
+      // read-back); a handler never evaluates one as a value.
+      StateValue::Rows(_) => Val::Unit,
     }
   }
 

@@ -126,6 +126,15 @@ pub enum ListItemCmd {
   /// item's stringified value. The wip's `<li>{t}</li>`
   /// uses one of these for the `{t}` interp.
   TextFromItem,
+  /// Emit a `UiCommand::Text` whose content is the current
+  /// item's `field`-th field, stringified. `<li>{t.task}</li>`
+  /// over a `[]Struct` uses one per field interp; the runtime
+  /// reads the field from the serialized row via the binding's
+  /// field-descriptor table.
+  TextFromItemField {
+    /// Field index into the item struct's serialized row.
+    field: u16,
+  },
 }
 
 /// One path literal inside a `#link { ... }` directive

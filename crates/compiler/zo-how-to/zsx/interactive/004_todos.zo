@@ -1,27 +1,39 @@
--- fun todo(task: str, delete: bool, on_click: Fn()) {
---   <li class="list-group-item">
---     {task}
---     <input type="checkbox" checked={delete} @change={on_click} />
---   </li>
--- }
+load core::zsx::*;
 
--- fun prompt(on_click: Fn()) {
---   <>
---     <button type="button" @click={on_click}>Add</button>
---     <input type="text">
---   </>
--- }
+struct Todo {
+  task: str,
+  delete: bool,
+  on_click: Fn() -> unit,
+}
 
--- fun main() {
---   mut todos := Vec::new();
+fun todo(task: str, delete: bool, on_click: Fn() -> unit) -> </> {
+  return <li class="list-group-item">
+    {task}
+    <input type="checkbox" checked={delete} @change={on_click} />
+  </li>;
+}
 
---   imu app: </> ::= <>
---     <fieldset>
---       <legend>Todo List:</legend>
---       <ul>{todos.map(fn(t) => <todo task={} on_click={} />)}</ul>
---     </fieldset>
---     <prompt />
---   </>;
--- }
+fun noop() {}
 
-fun main() {}
+fun prompt(on_click: Fn() -> unit) -> </> {
+  return <>
+    <button type="button" @click={on_click}>Add</button>
+    <input type="text" />
+  </>;
+}
+
+fun main() {
+  mut todos: []Todo = [];
+
+  imu app: </> ::= <>
+    <fieldset>
+      <legend>Todo List:</legend>
+      <ul>
+        {todos.map(fn(t) => <todo task={t.task} delete={t.delete} on_click={t.on_click}></todo>)}
+      </ul>
+    </fieldset>
+    <prompt on_click={noop} />
+  </>;
+
+  #render app;
+}

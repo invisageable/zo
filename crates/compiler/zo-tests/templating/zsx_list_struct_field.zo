@@ -1,0 +1,14 @@
+-- test-build-pass: struct-field list item over a reactive []Struct.
+
+struct Todo { task: str }
+
+fun main() {
+  mut todos: []Todo = [];
+
+  imu page ::= <>
+    <button @click={fn() => todos.push(Todo { task = "wash" })}>add</button>
+    <ul>{todos.map(fn(t) => <li>{t.task}</li>)}</ul>
+  </>;
+
+  #render page;
+}

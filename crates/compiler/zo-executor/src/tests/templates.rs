@@ -1753,6 +1753,57 @@ fun main() {
 }
 
 #[test]
+fn field_access_list_item_lowers() {
+  // `{t.task}` over a `[]Struct` resolves to a field recipe — no
+  // longer the unsupported error (phase 1).
+  assert_no_errors(
+    r#"
+struct Todo { task: str }
+
+fun main() {
+  mut todos: []Todo = [];
+
+  imu page ::= <ul>{todos.map(fn(t) => <li>{t.task}</li>)}</ul>;
+
+  #render page;
+}"#,
+  );
+}
+
+#[test]
+fn unknown_field_list_item_reports_unsupported() {
+  // A field the struct doesn't have can't resolve to an index.
+  assert_execution_error(
+    r#"
+struct Todo { task: str }
+
+fun main() {
+  mut todos: []Todo = [];
+
+  imu page ::= <ul>{todos.map(fn(t) => <li>{t.missing}</li>)}</ul>;
+
+  #render page;
+}"#,
+    ErrorKind::UnsupportedListItem,
+  );
+}
+
+#[test]
+fn component_list_item_reports_unsupported() {
+  assert_execution_error(
+    r#"
+fun main() {
+  mut todos := ["a", "b"];
+
+  imu page ::= <ul>{todos.map(fn(t) => <row task={t}></row>)}</ul>;
+
+  #render page;
+}"#,
+    ErrorKind::UnsupportedListItem,
+  );
+}
+
+#[test]
 fn tier2_conditional_compiles_both_branches() {
   assert_sir_structure(
     r#"

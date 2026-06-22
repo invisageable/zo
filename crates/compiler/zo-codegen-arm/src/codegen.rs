@@ -293,6 +293,12 @@ const SYM_STATE_SET_STR: &str = "_zo_state_set_str";
 // the runtime's `ARR_STATE`; `arr.push(x)` lowers to this.
 const SYM_STATE_ARR_PUSH: &str = "_zo_state_arr_push";
 const SYM_STATE_ARR_SET: &str = "_zo_state_arr_set";
+// Reactive `[]Struct` lists (struct rows) — `arr.push(Struct{…})`
+// lowers to a `row_begin` / per-field `row_field` / `row_end`
+// sequence into the runtime's `ARR_ROWS_STATE`.
+const SYM_STATE_ARR_ROW_BEGIN: &str = "_zo_state_arr_row_begin";
+const SYM_STATE_ARR_ROW_FIELD: &str = "_zo_state_arr_row_field";
+const SYM_STATE_ARR_ROW_END: &str = "_zo_state_arr_row_end";
 // Struct-typed reactive slots (a `mut S` a handler mutates through a
 // `mut self` method, e.g. `Rng`) live in the runtime's `STRUCT_STATE`.
 // The get returns the slot's *address* — handed to the method as its
@@ -358,6 +364,9 @@ fn convert_list_recipe(recipe: &[ListItemCmd]) -> Vec<UiCommand> {
       ListItemCmd::Text(text) => UiCommand::Text(text.clone()),
       ListItemCmd::TextFromItem => {
         UiCommand::Text(LIST_ITEM_SENTINEL.to_string())
+      }
+      ListItemCmd::TextFromItemField { field } => {
+        UiCommand::Text(zo_ui_protocol::list_item_field_sentinel(*field))
       }
     })
     .collect()
@@ -5358,7 +5367,22 @@ impl<'a> ARM64Gen<'a> {
         {
           let val_reg = self.alloc_reg(*value).unwrap_or(X1);
 
-          self.emit_state_arr_push(slot, val_reg);
+          // The canonical struct ty rides the value (the array
+          // `ty_id` may be a narrow/alias form), matching the heap
+          // push path below. A `[]Struct` pushes rows; `[]str`
+          // pushes a string.
+          let elem_struct = self
+            .value_types
+            .get(&value.0)
+            .copied()
+            .filter(|vt| self.is_struct_ty(*vt));
+
+          match elem_struct {
+            Some(struct_ty) => {
+              self.emit_state_arr_row_push(slot, val_reg, struct_ty)
+            }
+            None => self.emit_state_arr_push(slot, val_reg),
+          }
 
           return;
         }
@@ -10148,6 +10172,48 @@ impl<'a> ARM64Gen<'a> {
 
     self.emitter.emit_mov_imm(X0, slot as u16);
     self.emit_extern_call(SYM_STATE_ARR_PUSH);
+  }
+
+  /// Push one struct row onto reactive list slot `slot`: a
+  /// `row_begin`, one `row_field` per struct field, then a
+  /// `row_end`. A `str` field passes its value pointer (the runtime
+  /// copies the bytes); a non-`str` scalar field passes null for now
+  /// — it renders empty until per-field formatting lands. The live
+  /// struct is one 8-byte slot per field; its pointer is spilled
+  /// across the calls, which clobber the caller-saved bank.
+  fn emit_state_arr_row_push(
+    &mut self,
+    slot: u32,
+    struct_ptr: Register,
+    elem_ty: TyId,
+  ) {
+    self.ensure_runtime_dylib_registered();
+
+    let field_tys = self.struct_field_tys(elem_ty);
+
+    let save = self.struct_base + self.next_struct_slot;
+    self.next_struct_slot += STACK_SLOT_SIZE;
+    self.emit_str_sp(struct_ptr, save);
+
+    self.emitter.emit_mov_imm(X0, slot as u16);
+    self.emit_extern_call(SYM_STATE_ARR_ROW_BEGIN);
+
+    for (i, field_ty) in field_tys.iter().enumerate() {
+      if field_ty.0 == STR_TYPE_ID {
+        self.emit_ldr_sp(X16, save);
+        self
+          .emitter
+          .emit_ldr(X1, X16, (i as u32 * STACK_SLOT_SIZE) as i16);
+      } else {
+        self.emitter.emit_mov_imm(X1, 0);
+      }
+
+      self.emitter.emit_mov_imm(X0, slot as u16);
+      self.emit_extern_call(SYM_STATE_ARR_ROW_FIELD);
+    }
+
+    self.emitter.emit_mov_imm(X0, slot as u16);
+    self.emit_extern_call(SYM_STATE_ARR_ROW_END);
   }
 
   /// Emit `mov x2, value; mov x1, index; mov w0, slot;

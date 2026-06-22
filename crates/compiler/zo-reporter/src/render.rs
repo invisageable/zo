@@ -413,6 +413,7 @@ pub(crate) fn error_message(kind: ErrorKind) -> &'static str {
     ErrorKind::StatementInTemplate => {
       "Statement inside a template interpolation"
     }
+    ErrorKind::UnsupportedListItem => "Unsupported list item",
     ErrorKind::PackDotAccess => "Pack item reached with `.` instead of `::`",
     ErrorKind::UninitializedVariable => "Uninitialized variable",
     ErrorKind::InvalidSelfReference => "Invalid `self` reference",
@@ -613,6 +614,7 @@ fn error_label(kind: ErrorKind) -> &'static str {
     ErrorKind::StatementInTemplate => {
       "this is a statement, not a template expression"
     }
+    ErrorKind::UnsupportedListItem => "this list item can't be rendered yet",
     ErrorKind::PackDotAccess => "a pack is not a value — use `::` here",
     ErrorKind::UninitializedVariable => "used before initialization",
     ErrorKind::InvalidSelfReference => "`self` used outside of `apply` block",
@@ -719,6 +721,12 @@ fn error_help(kind: ErrorKind) -> Option<&'static str> {
     ErrorKind::StatementInTemplate => Some(
       "Render lists with the map form: \
        `{items.map(fn(item) => <li>{item}</li>)}`",
+    ),
+    ErrorKind::UnsupportedListItem => Some(
+      "A list item renders one wrapping tag with the whole item — \
+       `{item}`. Per-field access (`{item.field}`) and component \
+       items are not supported yet; map a `[]str` of the text you \
+       need instead",
     ),
     ErrorKind::PackDotAccess => {
       Some("Reach a pack's items with the `::` path, e.g. `pack::item()`")

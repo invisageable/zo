@@ -191,6 +191,7 @@ const fn entry(kind: ErrorKind) -> (&'static str, u16) {
     ErrorKind::EventOnComponent => ("event-on-component", 357),
     ErrorKind::StatementInTemplate => ("statement-in-template", 358),
     ErrorKind::PackDotAccess => ("pack-dot-access", 359),
+    ErrorKind::UnsupportedListItem => ("unsupported-list-item", 360),
 
     // --- Constants & arithmetic (E0500 .. E0599) ---
     ErrorKind::DivisionByZero => ("division-by-zero", 500),

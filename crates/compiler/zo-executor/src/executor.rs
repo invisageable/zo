@@ -25330,20 +25330,30 @@ impl<'a> Executor<'a> {
           // (a `Vec<ListItemCmd>`) and the runtime simply
           // re-walks it once per element on every
           // state-cell change for `arr`.
-          if let Some((items_var, item_template)) =
-            self.try_extract_list_binding(idx, close_idx)
-          {
-            self.template_bindings.list.push((
-              commands.len(),
-              ListBinding {
-                items_var,
-                item_template,
-              },
-            ));
+          match self.try_extract_list_binding(idx, close_idx) {
+            ListItemBinding::Lowered(items_var, item_template) => {
+              self.template_bindings.list.push((
+                commands.len(),
+                ListBinding {
+                  items_var,
+                  item_template,
+                },
+              ));
 
-            commands.push(UiCommand::Text(String::new()));
-            idx = close_idx + 1;
-            continue;
+              commands.push(UiCommand::Text(String::new()));
+              idx = close_idx + 1;
+              continue;
+            }
+            // A list map whose item shape we can't lower yet
+            // (`{item.field}`, a component). Report at the
+            // offending node instead of leaking an unconsumed
+            // fragment into a misattributed type error.
+            ListItemBinding::Unsupported(span) => {
+              self.report(ErrorKind::UnsupportedListItem, span);
+              idx = close_idx + 1;
+              continue;
+            }
+            ListItemBinding::NotAList => {}
           }
 
           // General expression: synthesize a closure that
@@ -26694,25 +26704,22 @@ impl<'a> Executor<'a> {
   /// Shape (MVP): `#` `Ident("html")` `Ident(src)` where `src`
   /// Detect `arr.map(fn(t) => <body>)` in template interp
   /// position and extract the per-item template recipe.
-  /// Returns `(items_var, item_template)` when the brace
-  /// content matches; `None` otherwise (caller falls
-  /// through to the general-expression closure path).
   ///
-  /// The recipe walks the closure body's tree nodes and
-  /// emits `ListItemCmd`s — `Element`/`EndElement` for
-  /// tags, `TextFromItem` for `{item_param}` interps,
-  /// `Text(literal)` for static text. Constrained to
-  /// shapes the runtime can render at low cost: a single
-  /// wrapping tag with at most one `{t}` interp plus
-  /// static text.
+  /// - [`ListItemBinding::Lowered`] when the body is a
+  ///   supported shape (one wrapping tag with `{item}` text);
+  /// - [`ListItemBinding::Unsupported`] when it is a list map
+  ///   whose item shape isn't lowerable yet (`{item.field}`, a
+  ///   component) — carries the offending node's span;
+  /// - [`ListItemBinding::NotAList`] otherwise (caller falls
+  ///   through to the general-expression path).
   fn try_extract_list_binding(
     &mut self,
     idx: usize,
     close_idx: usize,
-  ) -> Option<(Symbol, Vec<ListItemCmd>)> {
+  ) -> ListItemBinding {
     // Token shape: Ident Ident Dot LParen Fn ... RParen
     if close_idx < idx + 6 {
-      return None;
+      return ListItemBinding::NotAList;
     }
 
     let nodes = &self.tree.nodes;
@@ -26724,22 +26731,22 @@ impl<'a> Executor<'a> {
       || nodes[idx + 4].token != Token::Fn
       || nodes[close_idx - 1].token != Token::RParen
     {
-      return None;
+      return ListItemBinding::NotAList;
     }
 
-    let items_var = match self.node_value(idx)? {
-      NodeValue::Symbol(s) => s,
-      _ => return None,
+    let items_var = match self.node_value(idx) {
+      Some(NodeValue::Symbol(s)) => s,
+      _ => return ListItemBinding::NotAList,
     };
 
     // Method must be `map`.
-    let method_sym = match self.node_value(idx + 1)? {
-      NodeValue::Symbol(s) => s,
-      _ => return None,
+    let method_sym = match self.node_value(idx + 1) {
+      Some(NodeValue::Symbol(s)) => s,
+      _ => return ListItemBinding::NotAList,
     };
 
     if self.interner.get(method_sym) != "map" {
-      return None;
+      return ListItemBinding::NotAList;
     }
 
     // Walk the Fn closure: find the param Ident and the
@@ -26752,17 +26759,17 @@ impl<'a> Executor<'a> {
     let mut walk = fn_idx + 1; // past Fn
 
     if nodes[walk].token != Token::LParen {
-      return None;
+      return ListItemBinding::NotAList;
     }
 
     walk += 1;
 
     let item_param = match nodes[walk].token {
-      Token::Ident => match self.node_value(walk)? {
-        NodeValue::Symbol(s) => s,
-        _ => return None,
+      Token::Ident => match self.node_value(walk) {
+        Some(NodeValue::Symbol(s)) => s,
+        _ => return ListItemBinding::NotAList,
       },
-      _ => return None,
+      _ => return ListItemBinding::NotAList,
     };
 
     walk += 1;
@@ -26775,7 +26782,7 @@ impl<'a> Executor<'a> {
     }
 
     if nodes[walk].token != Token::RParen {
-      return None;
+      return ListItemBinding::NotAList;
     }
 
     walk += 1;
@@ -26788,32 +26795,73 @@ impl<'a> Executor<'a> {
         .get(walk + 1)
         .is_none_or(|n| n.token != Token::TemplateFragmentStart)
     {
-      return None;
+      return ListItemBinding::NotAList;
     }
 
     walk += 1;
 
     // Body is from `walk` up to `close_idx - 1` (the
-    // RParen of `.map(...)`). Convert each tree node into
-    // a `ListItemCmd`.
+    // RParen of `.map(...)`). An unsupported node reports its
+    // own span instead of leaking into a misattributed error.
     let body_end = close_idx - 1;
 
-    Some((
-      items_var,
-      self.build_item_recipe(walk, body_end, item_param)?,
-    ))
+    // `{item.field}` needs the element struct's field order to map a
+    // name to its index; empty for a scalar `[]str` list.
+    let field_names = self.list_item_struct_fields(items_var);
+
+    match self.build_item_recipe(walk, body_end, item_param, &field_names) {
+      Ok(recipe) => ListItemBinding::Lowered(items_var, recipe),
+      Err(node) => ListItemBinding::Unsupported(self.tree.spans[node]),
+    }
+  }
+
+  /// The field names, in declaration order, of the struct element of
+  /// the `[]Struct` bound to `items_var` — so a list recipe can map
+  /// `{item.field}` to a field index. Empty when `items_var` is not a
+  /// list of structs (e.g. a scalar `[]str`).
+  fn list_item_struct_fields(&self, items_var: Symbol) -> Vec<Symbol> {
+    let Some(ty_id) = self.lookup_local(items_var).map(|l| l.ty_id) else {
+      return Vec::new();
+    };
+
+    let elem_ty = match self.ty_checker.kind_of_ro(ty_id) {
+      Ty::Array(aid) => match self.ty_checker.ty_table.array(aid) {
+        Some(arr) => arr.elem_ty,
+        None => return Vec::new(),
+      },
+      _ => return Vec::new(),
+    };
+
+    match self.ty_checker.kind_of_ro(elem_ty) {
+      Ty::Struct(sid) => match self.ty_checker.ty_table.struct_ty(sid) {
+        Some(st) => {
+          let st = *st;
+
+          self
+            .ty_checker
+            .ty_table
+            .struct_fields(&st)
+            .iter()
+            .map(|f| f.name)
+            .collect()
+        }
+        None => Vec::new(),
+      },
+      _ => Vec::new(),
+    }
   }
 
   /// Walk the closure body's tree nodes and emit
-  /// `ListItemCmd`s. Returns `None` if the body uses
-  /// shapes not yet supported (nested `.map`, attribute
-  /// expressions, etc.).
+  /// `ListItemCmd`s. Returns `Err(node)` — the offending tree
+  /// node — when the body uses a shape not supported yet
+  /// (`{item.field}`, a component tag, nested `.map`).
   fn build_item_recipe(
     &self,
     start: usize,
     end: usize,
     item_param: Symbol,
-  ) -> Option<Vec<ListItemCmd>> {
+    field_names: &[Symbol],
+  ) -> Result<Vec<ListItemCmd>, usize> {
     let mut recipe: Vec<ListItemCmd> = Vec::new();
     let mut idx = start;
     let nodes = &self.tree.nodes;
@@ -26842,12 +26890,13 @@ impl<'a> Executor<'a> {
             && nodes[idx + 2].token == Token::RAngle
           {
             // <tag>
-            let tag_sym = match self.node_value(idx + 1)? {
-              NodeValue::Symbol(s) => s,
-              _ => return None,
+            let tag_sym = match self.node_value(idx + 1) {
+              Some(NodeValue::Symbol(s)) => s,
+              _ => return Err(idx + 1),
             };
             let tag_name = self.interner.get(tag_sym);
-            let tag = zo_ui_protocol::ElementTag::from_name(tag_name)?;
+            let tag =
+              zo_ui_protocol::ElementTag::from_name(tag_name).ok_or(idx + 1)?;
 
             recipe.push(ListItemCmd::Element {
               tag,
@@ -26855,7 +26904,9 @@ impl<'a> Executor<'a> {
             });
             idx += 3;
           } else {
-            return None;
+            // A component / attributed tag (`<todo task={…}>`):
+            // the recipe handles only a bare `<tag>`.
+            return Err(idx);
           }
         }
         Token::TemplateText => {
@@ -26869,8 +26920,7 @@ impl<'a> Executor<'a> {
           idx += 1;
         }
         Token::LBrace => {
-          // `{ident}` interp — must be exactly the item
-          // param. Anything else is unsupported in v1.
+          // `{item}` — the whole scalar item.
           if idx + 2 < end
             && nodes[idx + 1].token == Token::Ident
             && nodes[idx + 2].token == Token::RBrace
@@ -26879,17 +26929,33 @@ impl<'a> Executor<'a> {
           {
             recipe.push(ListItemCmd::TextFromItem);
             idx += 3;
+          }
+          // `{item.field}` — a struct field, resolved to its index.
+          // The tree is post-order, so a field access reads
+          // `Ident(recv) Ident(field) Dot`.
+          else if idx + 4 < end
+            && nodes[idx + 1].token == Token::Ident
+            && nodes[idx + 2].token == Token::Ident
+            && nodes[idx + 3].token == Token::Dot
+            && nodes[idx + 4].token == Token::RBrace
+            && let Some(NodeValue::Symbol(recv)) = self.node_value(idx + 1)
+            && recv == item_param
+            && let Some(NodeValue::Symbol(field)) = self.node_value(idx + 2)
+            && let Some(pos) = field_names.iter().position(|f| *f == field)
+          {
+            recipe.push(ListItemCmd::TextFromItemField { field: pos as u16 });
+            idx += 5;
           } else {
-            return None;
+            return Err(idx);
           }
         }
         _ => {
-          return None;
+          return Err(idx);
         }
       }
     }
 
-    Some(recipe)
+    Ok(recipe)
   }
 
   /// Resolve a `TemplateText` node to its interned text.
@@ -27112,6 +27178,20 @@ impl<'a> Executor<'a> {
 
     id
   }
+}
+
+/// Outcome of matching `{arr.map(fn(t) => <body>)}` in template
+/// interpolation position.
+enum ListItemBinding {
+  /// Not the list-render form — the caller takes the general
+  /// interpolation path.
+  NotAList,
+  /// A lowerable list: the items var and the per-item recipe.
+  Lowered(Symbol, Vec<ListItemCmd>),
+  /// The list-render form, but the per-item shape isn't supported
+  /// yet (`{item.field}`, a component). Carries the span of the
+  /// offending node for the diagnostic.
+  Unsupported(Span),
 }
 
 /// The kind of control flow branch.

@@ -590,6 +590,12 @@ pub enum ErrorKind {
   /// fragment and die later as a misattributed type error at the
   /// enclosing function.
   StatementInTemplate,
+  /// A `{arr.map(fn(t) => <body>)}` list whose per-item shape the
+  /// renderer can't lower yet — a `{item.field}` access or a
+  /// component tag. Without this check the unlowered item leaks an
+  /// unconsumed fragment and dies later as a misattributed type
+  /// error at the enclosing function.
+  UnsupportedListItem,
   /// A pack item reached through `.` instead of `::`
   /// (`pack.item()`). A pack is a namespace, not a value, so
   /// dot member access does not apply — only the `::` path

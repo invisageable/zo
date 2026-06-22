@@ -47,6 +47,14 @@ static ARR_STATE: OnceLock<Mutex<Vec<Vec<String>>>> = OnceLock::new();
 /// with `STATE` / `STR_STATE` / `ARR_STATE`.
 static STRUCT_STATE: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
 
+/// The struct-row reactive state — one `Vec<Vec<String>>` per slot
+/// (rows × fields), backing a `mut []Struct` reactive list. Each row
+/// is its fields stringified at push time, so the row outlives the
+/// frame the way `ARR_STATE`'s items do. The list refresh reads
+/// `row[field]` for each field placeholder. Slots share the one id
+/// space with the other stores; a slot is only ever one kind.
+static ARR_ROWS_STATE: OnceLock<Mutex<Vec<Vec<Vec<String>>>>> = OnceLock::new();
+
 /// Slots written since the last drain. A state write marks its
 /// slot here; `drain_dirty` empties it after each event so the
 /// runtime refreshes only the bindings that actually changed.
@@ -66,6 +74,10 @@ fn arr_state() -> &'static Mutex<Vec<Vec<String>>> {
 
 fn struct_state() -> &'static Mutex<Vec<Vec<u8>>> {
   STRUCT_STATE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn arr_rows_state() -> &'static Mutex<Vec<Vec<Vec<String>>>> {
+  ARR_ROWS_STATE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 fn dirty() -> &'static Mutex<DirtySet> {
@@ -284,6 +296,12 @@ pub extern "C" fn zo_state_init(count: u32) {
 
   if struct_state.len() < count as usize {
     struct_state.resize_with(count as usize, Vec::new);
+  }
+
+  let mut arr_rows_state = arr_rows_state().lock().unwrap();
+
+  if arr_rows_state.len() < count as usize {
+    arr_rows_state.resize_with(count as usize, Vec::new);
   }
 
   // Size the dirty set in lockstep (grow-only) so every
@@ -507,6 +525,61 @@ pub fn arr_slot_items(slot: u32) -> Vec<String> {
   arr_state.get(slot as usize).cloned().unwrap_or_default()
 }
 
+/// Begin a new struct row on row-slot `slot`. Codegen emits this,
+/// then one `zo_state_arr_row_field` per field, then
+/// `zo_state_arr_row_end` — the `mut []Struct` analogue of
+/// `zo_state_arr_push`. Out-of-range slots no-op.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_row_begin(slot: u32) {
+  let mut rows = arr_rows_state().lock().unwrap();
+
+  if let Some(slot_rows) = rows.get_mut(slot as usize) {
+    slot_rows.push(Vec::new());
+  }
+}
+
+/// Append one stringified field to the current row on slot `slot`.
+/// `ptr` is a length-prefixed string (already formatted by codegen);
+/// the bytes are copied so the row outlives the push.
+///
+/// # Safety
+///
+/// `ptr` must be null (empty field) or a valid length-prefixed
+/// string pointer that lives for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zo_state_arr_row_field(slot: u32, ptr: *const u8) {
+  let bytes: &[u8] = if ptr.is_null() {
+    b""
+  } else {
+    unsafe { read_length_prefixed(ptr) }
+  };
+  let field = String::from_utf8_lossy(bytes).into_owned();
+
+  let mut rows = arr_rows_state().lock().unwrap();
+
+  if let Some(slot_rows) = rows.get_mut(slot as usize)
+    && let Some(row) = slot_rows.last_mut()
+  {
+    row.push(field);
+  }
+}
+
+/// Finish the current row on slot `slot`, marking it dirty so the
+/// bound list re-renders.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_row_end(slot: u32) {
+  dirty().lock().unwrap().mark(slot);
+}
+
+/// Snapshot the struct rows of slot `slot` for the list re-render —
+/// cloned so the renderer never holds the `ARR_ROWS_STATE` lock
+/// while it walks the recipe. Empty for an unset / out-of-range slot.
+pub fn arr_slot_rows(slot: u32) -> Vec<Vec<String>> {
+  let rows = arr_rows_state().lock().unwrap();
+
+  rows.get(slot as usize).cloned().unwrap_or_default()
+}
+
 /// Render `recipe` once per element of `items`, substituting the
 /// element value for each sentinel `Text` placeholder. The
 /// per-item building block the list re-render splices over a
@@ -520,6 +593,46 @@ pub fn render_list(items: &[String], recipe: &[UiCommand]) -> Vec<UiCommand> {
       match cmd {
         UiCommand::Text(text) if text == LIST_ITEM_SENTINEL => {
           out.push(UiCommand::Text(item.clone()));
+        }
+        other => out.push(other.clone()),
+      }
+    }
+  }
+
+  out
+}
+
+/// `true` when `recipe` is a struct-row recipe — it carries at least
+/// one field placeholder (`{item.field}`). Lets the re-render pick
+/// the row store + [`render_list_rows`] over the scalar path.
+pub fn recipe_is_rows(recipe: &[UiCommand]) -> bool {
+  recipe.iter().any(|cmd| {
+    matches!(cmd, UiCommand::Text(t)
+      if zo_ui_protocol::list_item_field_index(t).is_some())
+  })
+}
+
+/// Render `recipe` once per struct row, substituting `row[field]`
+/// for each field placeholder. The `mut []Struct` analogue of
+/// [`render_list`]; an out-of-range field renders empty.
+pub fn render_list_rows(
+  rows: &[Vec<String>],
+  recipe: &[UiCommand],
+) -> Vec<UiCommand> {
+  let mut out = Vec::with_capacity(rows.len() * recipe.len());
+
+  for row in rows {
+    for cmd in recipe {
+      match cmd {
+        UiCommand::Text(text) => {
+          match zo_ui_protocol::list_item_field_index(text) {
+            Some(field) => {
+              let value = row.get(field as usize).cloned().unwrap_or_default();
+
+              out.push(UiCommand::Text(value));
+            }
+            None => out.push(cmd.clone()),
+          }
         }
         other => out.push(other.clone()),
       }
@@ -808,8 +921,13 @@ pub unsafe fn rebuild_with_regions(
       continue;
     }
 
-    let items = arr_slot_items(list.items_slot);
-    let rendered = render_list(&items, &list.recipe);
+    // A struct-row recipe (`{item.field}`) reads the row store; a
+    // scalar recipe (`{item}`) reads the string store.
+    let rendered = if recipe_is_rows(&list.recipe) {
+      render_list_rows(&arr_slot_rows(list.items_slot), &list.recipe)
+    } else {
+      render_list(&arr_slot_items(list.items_slot), &list.recipe)
+    };
     let new_len = rendered.len();
 
     cmds.splice(target..target + 1, rendered);
@@ -1665,6 +1783,50 @@ mod tests {
 
     // Empty array → the list collapses to nothing.
     assert!(render_list(&[], &recipe).is_empty());
+  }
+
+  #[test]
+  fn render_list_rows_substitutes_fields_per_row() {
+    use zo_ui_protocol::list_item_field_sentinel;
+
+    let li = || UiCommand::Element {
+      tag: ElementTag::Li,
+      attrs: vec![],
+      self_closing: false,
+    };
+    // Recipe for `<li>{t.task} {t.done}</li>`.
+    let recipe = vec![
+      li(),
+      UiCommand::Text(list_item_field_sentinel(0)),
+      UiCommand::Text(" ".into()),
+      UiCommand::Text(list_item_field_sentinel(1)),
+      UiCommand::EndElement,
+    ];
+
+    assert!(recipe_is_rows(&recipe));
+
+    let rows = vec![
+      vec!["wash".to_string(), "true".to_string()],
+      vec!["cook".to_string(), "false".to_string()],
+    ];
+
+    assert_eq!(
+      render_list_rows(&rows, &recipe),
+      vec![
+        li(),
+        UiCommand::Text("wash".into()),
+        UiCommand::Text(" ".into()),
+        UiCommand::Text("true".into()),
+        UiCommand::EndElement,
+        li(),
+        UiCommand::Text("cook".into()),
+        UiCommand::Text(" ".into()),
+        UiCommand::Text("false".into()),
+        UiCommand::EndElement,
+      ]
+    );
+
+    assert!(render_list_rows(&[], &recipe).is_empty());
   }
 
   #[test]
