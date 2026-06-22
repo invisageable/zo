@@ -1,1 +1,5 @@
-fun main() {}
+fun main() {
+  imu picture: </> ::= <img src="picture.jpg" width="480" height="270" />;
+
+  #render picture;
+}

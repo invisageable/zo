@@ -1,1 +1,9 @@
-fun main() {}
+fun header() -> </> {
+  return <h1>hello</h1>;
+}
+
+fun main() {
+  imu page ::= <div><header /></div>;
+
+  #render page;
+}
