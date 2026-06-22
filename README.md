@@ -49,7 +49,6 @@ ONE LANGUAGE. ONE COMPiLER. ONE BiNARY. ONE WiNDOW. ALL PLATFORMS — SAME SOURC
 
 ---
 
-
 DEV MACHiNE:
 
 ```
@@ -71,12 +70,24 @@ Available Memory  — 9.4 GB
 ## showcase.
 
 <p align="center">
-  <a href="crates/compiler/zo-tests/programming/misato/primitives_showcase.zo"><img width="324px" src="crates/compiler/zo-notes/public/assets/preview/preview-zo-raylib-3d.gif"></a>
-  <a href="crates/compiler/zo-tests/provider/raylib/arkanoid.zo"><img width="324px" src="crates/compiler/zo-notes/public/assets/preview/preview-zo-raylib-arkanoid.gif"></a>
-  <a href="crates/compiler/zo-tests/provider/raylib/asteroids.zo"><img width="324px" src="crates/compiler/zo-notes/public/assets/preview/preview-zo-raylib-asteroids.gif"></a>
-  <a href="crates/compiler/zo-tests/provider/raylib/life.zo"><img width="324px" src="crates/compiler/zo-notes/public/assets/preview/preview-zo-raylib-conway.gif"></a>
-  <a href="crates/compiler/zo-tests/provider/raylib/mandelbrot_pool.zo"><img width="324px" src="crates/compiler/zo-notes/public/assets/preview/preview-zo-raylib-mandelbrot.gif"></a>
-  <a href="crates/compiler/zo-tests/provider/raylib/follow_mouse.zo"><img width="324px" src="crates/compiler/zo-notes/public/assets/preview/preview-zo-raylib-mouse.gif"></a>
+  <a href="crates/compiler/zo-tests/programming/misato/primitives_showcase.zo">
+    <img width="324px" src="crates/compiler/zo-notes/public/assets/preview/preview-zo-raylib-3d.gif">
+  </a>
+  <a href="crates/compiler/zo-tests/provider/raylib/arkanoid.zo">
+    <img width="324px" src="crates/compiler/zo-notes/public/assets/preview/preview-zo-raylib-arkanoid.gif">
+  </a>
+  <a href="crates/compiler/zo-tests/provider/raylib/asteroids.zo">
+    <img width="324px" src="crates/compiler/zo-notes/public/assets/preview/preview-zo-raylib-asteroids.gif">
+  </a>
+  <a href="crates/compiler/zo-tests/provider/raylib/life.zo">
+    <img width="324px" src="crates/compiler/zo-notes/public/assets/preview/preview-zo-raylib-conway.gif">
+  </a>
+  <a href="crates/compiler/zo-tests/provider/raylib/mandelbrot_pool.zo">
+    <img width="324px" src="crates/compiler/zo-notes/public/assets/preview/preview-zo-raylib-mandelbrot.gif">
+  </a>
+  <a href="crates/compiler/zo-tests/provider/raylib/follow_mouse.zo">
+    <img width="324px" src="crates/compiler/zo-notes/public/assets/preview/preview-zo-raylib-mouse.gif">
+  </a>
 </p>
 
 ## sponsors & supports.
@@ -89,7 +100,20 @@ iF THiS PROJECT RESONATES WiTH YOU — PLEASE STAR iT. iT HELPS US GROW, ATTRACT
 
 THANKS TO:
 
-[@ledruidd](https://github.com/ledruidd) [@SiegfriedEhret](https://github.com/SiegfriedEhret) [@akimd](https://github.com/akimd) [@graydon](https://github.com/graydon) [@rvirding](https://github.com/rvirding) [@worrydream](https://x.com/worrydream) [@j_blow](https://www.twitch.tv/j_blow) [@tsoding](https://x.com/tsoding) [@geohot](https://github.com/geohot) [@mike_acton](https://x.com/mike_acton)
+<!-- alphabetic order -->
+
+[@akimd](https://github.com/akimd)
+[@geohot](https://github.com/geohot)
+[@graydon](https://github.com/graydon)
+[@j_blow](https://www.twitch.tv/j_blow)
+[@ledruidd](https://github.com/ledruidd) 
+[@mike_acton](https://x.com/mike_acton)
+[@rvirding](https://github.com/rvirding)
+[@SiegfriedEhret](https://github.com/SiegfriedEhret) 
+[@tsoding](https://x.com/tsoding)
+[@worrydream](https://x.com/worrydream)
+
+<!-- end alphabetic order -->
 
 > *« Merci à vous pour le turfu. TRiLU ! » — i10e*
 
