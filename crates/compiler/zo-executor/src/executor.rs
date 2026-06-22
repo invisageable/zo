@@ -26809,6 +26809,7 @@ impl<'a> Executor<'a> {
     // name to its index; empty for a scalar `[]str` list.
     let field_names = self.list_item_struct_fields(items_var);
     let prop_map = HashMap::default();
+    let prop_handlers = HashMap::default();
 
     match self.build_item_recipe(
       walk,
@@ -26816,6 +26817,7 @@ impl<'a> Executor<'a> {
       item_param,
       &field_names,
       &prop_map,
+      &prop_handlers,
     ) {
       Ok(recipe) => ListItemBinding::Lowered(items_var, recipe),
       Err(node) => ListItemBinding::Unsupported(self.tree.spans[node]),
@@ -26862,24 +26864,26 @@ impl<'a> Executor<'a> {
   /// Returns `Err(node)` — the offending tree node — when the body
   /// uses a shape not supported yet.
   ///
-  /// `prop_map` is empty at the top level. When inlining a component
-  /// body it maps each of the component's params to the item field
-  /// its `name={item.field}` prop binds, so a `{param}` interp in the
-  /// body resolves to that field.
+  /// `prop_map` / `prop_handlers` are empty at the top level. When
+  /// inlining a component body, `prop_map` maps each param to the item
+  /// field its `name={item.field}` prop binds (so a `{param}` interp
+  /// resolves to that field), and `prop_handlers` maps each param to
+  /// the synthesized handler its `name={fn() => …}` prop bound (so a
+  /// `@event={param}` in the body dispatches that handler).
   fn build_item_recipe(
-    &self,
+    &mut self,
     start: usize,
     end: usize,
     item_param: Symbol,
     field_names: &[Symbol],
     prop_map: &HashMap<Symbol, u16>,
+    prop_handlers: &HashMap<Symbol, String>,
   ) -> Result<Vec<ListItemCmd>, usize> {
     let mut recipe: Vec<ListItemCmd> = Vec::new();
     let mut idx = start;
-    let nodes = &self.tree.nodes;
 
     while idx < end {
-      let tok = nodes[idx].token;
+      let tok = self.tree.nodes[idx].token;
 
       match tok {
         Token::TemplateFragmentStart => {
@@ -26897,54 +26901,115 @@ impl<'a> Executor<'a> {
         }
         Token::LAngle => {
           // Open or close tag.
-          if idx + 1 < end && nodes[idx + 1].token == Token::Slash2 {
+          if idx + 1 < end && self.tree.nodes[idx + 1].token == Token::Slash2 {
             // </tag>
             recipe.push(ListItemCmd::EndElement);
             // skip LAngle, Slash2, Ident, RAngle.
             idx += 4;
           } else if idx + 2 < end
-            && nodes[idx + 1].token == Token::Ident
-            && nodes[idx + 2].token == Token::RAngle
+            && self.tree.nodes[idx + 1].token == Token::Ident
+            && self.tree.nodes[idx + 2].token == Token::RAngle
           {
             // <tag>
-            let tag_sym = match self.node_value(idx + 1) {
-              Some(NodeValue::Symbol(s)) => s,
-              _ => return Err(idx + 1),
+            recipe.push(ListItemCmd::Element {
+              tag: self.recipe_element_tag(idx + 1)?,
+              attrs: Vec::new(),
+            });
+            idx += 3;
+          } else if idx + 8 < end
+            && self.tree.nodes[idx + 1].token == Token::Ident
+            && self.tree.nodes[idx + 2].token == Token::At
+          {
+            // `<tag @event={param}>` — an element with one event
+            // handler bound to a component callback prop.
+            //   At Ident(event) Eq LBrace Ident(param) RBrace RAngle
+            let tag = self.recipe_element_tag(idx + 1)?;
+
+            if self.tree.nodes[idx + 4].token != Token::Eq
+              || self.tree.nodes[idx + 5].token != Token::LBrace
+              || self.tree.nodes[idx + 6].token != Token::Ident
+              || self.tree.nodes[idx + 7].token != Token::RBrace
+              || self.tree.nodes[idx + 8].token != Token::RAngle
+            {
+              return Err(idx + 2);
+            }
+
+            let Some(NodeValue::Symbol(event_sym)) = self.node_value(idx + 3)
+            else {
+              return Err(idx + 3);
             };
-            let tag_name = self.interner.get(tag_sym);
-            let tag =
-              zo_ui_protocol::ElementTag::from_name(tag_name).ok_or(idx + 1)?;
+            let Some(NodeValue::Symbol(param)) = self.node_value(idx + 6)
+            else {
+              return Err(idx + 6);
+            };
+            let Some(handler) = prop_handlers.get(&param) else {
+              return Err(idx + 6);
+            };
+
+            let event_kind = zo_ui_protocol::EventKind::from_name(
+              self.interner.get(event_sym),
+            )
+            .unwrap_or(zo_ui_protocol::EventKind::Click);
 
             recipe.push(ListItemCmd::Element {
               tag,
               attrs: Vec::new(),
             });
-            idx += 3;
+            recipe.push(ListItemCmd::Event {
+              event_kind,
+              handler: handler.clone(),
+            });
+
+            idx += 9;
           } else if idx + 1 < end
-            && nodes[idx + 1].token == Token::Ident
+            && self.tree.nodes[idx + 1].token == Token::Ident
             && let Some(NodeValue::Symbol(comp)) = self.node_value(idx + 1)
             && let Some(range) =
               self.component_fragments.get(&comp).map(|f| f.range)
           {
-            // Component tag `<Comp name={item.field} …>` — inline its
-            // body with each prop mapped to the item field it binds.
+            // Component tag `<Comp name=… …>` — inline its body, with
+            // `name={item.field}` props mapped to item fields and
+            // `name={fn() => …}` props synthesized to handlers.
             let (frag_start, frag_end) = range;
             let mut props: HashMap<Symbol, u16> = HashMap::default();
+            let mut handlers: HashMap<Symbol, String> = HashMap::default();
             let mut a = idx + 2;
 
-            while a < end && nodes[a].token == Token::Ident {
+            while a < end && self.tree.nodes[a].token == Token::Ident {
               let Some(NodeValue::Symbol(pname)) = self.node_value(a) else {
                 return Err(a);
               };
 
-              // `name = { item field . }` — post-order field access.
+              if a + 3 >= end
+                || self.tree.nodes[a + 1].token != Token::Eq
+                || self.tree.nodes[a + 2].token != Token::LBrace
+              {
+                return Err(a);
+              }
+
+              // `name={fn() => …}` — a callback prop. Synthesize the
+              // handler once (shared across rows; it captures parent
+              // state, not the item).
+              if self.tree.nodes[a + 3].token == Token::Fn {
+                let mut k = a + 3;
+                let handler = self.closure_attr_handler_name(&mut k);
+
+                if k >= end || self.tree.nodes[k].token != Token::RBrace {
+                  return Err(a + 3);
+                }
+
+                handlers.insert(pname, handler);
+                a = k + 1;
+
+                continue;
+              }
+
+              // `name={item.field}` — post-order field access.
               if a + 6 >= end
-                || nodes[a + 1].token != Token::Eq
-                || nodes[a + 2].token != Token::LBrace
-                || nodes[a + 3].token != Token::Ident
-                || nodes[a + 4].token != Token::Ident
-                || nodes[a + 5].token != Token::Dot
-                || nodes[a + 6].token != Token::RBrace
+                || self.tree.nodes[a + 3].token != Token::Ident
+                || self.tree.nodes[a + 4].token != Token::Ident
+                || self.tree.nodes[a + 5].token != Token::Dot
+                || self.tree.nodes[a + 6].token != Token::RBrace
               {
                 return Err(a);
               }
@@ -26976,6 +27041,7 @@ impl<'a> Executor<'a> {
               item_param,
               field_names,
               &props,
+              &handlers,
             )?;
 
             recipe.extend(body);
@@ -27003,8 +27069,8 @@ impl<'a> Executor<'a> {
           // `{param}` inside an inlined component body — maps to the
           // item field the prop bound.
           if idx + 2 < end
-            && nodes[idx + 1].token == Token::Ident
-            && nodes[idx + 2].token == Token::RBrace
+            && self.tree.nodes[idx + 1].token == Token::Ident
+            && self.tree.nodes[idx + 2].token == Token::RBrace
             && let Some(NodeValue::Symbol(p)) = self.node_value(idx + 1)
             && let Some(&field) = prop_map.get(&p)
           {
@@ -27013,8 +27079,8 @@ impl<'a> Executor<'a> {
           }
           // `{item}` — the whole scalar item.
           else if idx + 2 < end
-            && nodes[idx + 1].token == Token::Ident
-            && nodes[idx + 2].token == Token::RBrace
+            && self.tree.nodes[idx + 1].token == Token::Ident
+            && self.tree.nodes[idx + 2].token == Token::RBrace
             && let Some(NodeValue::Symbol(s)) = self.node_value(idx + 1)
             && s == item_param
           {
@@ -27025,10 +27091,10 @@ impl<'a> Executor<'a> {
           // The tree is post-order, so a field access reads
           // `Ident(recv) Ident(field) Dot`.
           else if idx + 4 < end
-            && nodes[idx + 1].token == Token::Ident
-            && nodes[idx + 2].token == Token::Ident
-            && nodes[idx + 3].token == Token::Dot
-            && nodes[idx + 4].token == Token::RBrace
+            && self.tree.nodes[idx + 1].token == Token::Ident
+            && self.tree.nodes[idx + 2].token == Token::Ident
+            && self.tree.nodes[idx + 3].token == Token::Dot
+            && self.tree.nodes[idx + 4].token == Token::RBrace
             && let Some(NodeValue::Symbol(recv)) = self.node_value(idx + 1)
             && recv == item_param
             && let Some(NodeValue::Symbol(field)) = self.node_value(idx + 2)
@@ -27047,6 +27113,20 @@ impl<'a> Executor<'a> {
     }
 
     Ok(recipe)
+  }
+
+  /// The `ElementTag` named at tree node `idx` (a tag-name `Ident`),
+  /// or `Err(idx)` when it is not a known element. Shared by the
+  /// recipe's bare-tag and event-tag branches.
+  fn recipe_element_tag(
+    &self,
+    idx: usize,
+  ) -> Result<zo_ui_protocol::ElementTag, usize> {
+    let Some(NodeValue::Symbol(tag_sym)) = self.node_value(idx) else {
+      return Err(idx);
+    };
+
+    zo_ui_protocol::ElementTag::from_name(self.interner.get(tag_sym)).ok_or(idx)
   }
 
   /// Resolve a `TemplateText` node to its interned text.

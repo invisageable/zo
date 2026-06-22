@@ -1828,6 +1828,32 @@ fun main() {
 }
 
 #[test]
+fn component_list_item_callback_prop_lowers() {
+  // A component callback prop `on_step={fn() => …}` synthesizes a
+  // handler; the body's `@click={on_step}` lowers to a per-row event
+  // (phase 2 callbacks, parent-capturing handler).
+  assert_no_errors(
+    r#"
+struct Todo { task: str }
+
+fun todo(task: str, on_step: Fn() -> unit) -> </> {
+  return <li>{task}<button @click={on_step}>+</button></li>;
+}
+
+fun main() {
+  mut todos: []Todo = [];
+  mut count: int = 0;
+
+  imu page ::= <ul>{todos.map(fn(t) =>
+    <todo task={t.task} on_step={fn() => count += 1}></todo>
+  )}</ul>;
+
+  #render page;
+}"#,
+  );
+}
+
+#[test]
 fn tier2_conditional_compiles_both_branches() {
   assert_sir_structure(
     r#"

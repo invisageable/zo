@@ -621,18 +621,38 @@ pub fn arr_slot_rows(slot: u32) -> Vec<Vec<String>> {
 pub fn render_list(items: &[String], recipe: &[UiCommand]) -> Vec<UiCommand> {
   let mut out = Vec::with_capacity(items.len() * recipe.len());
 
-  for item in items {
+  for (row_idx, item) in items.iter().enumerate() {
     for cmd in recipe {
       match cmd {
         UiCommand::Text(text) if text == LIST_ITEM_SENTINEL => {
           out.push(UiCommand::Text(item.clone()));
         }
+        UiCommand::Event {
+          widget_id,
+          event_kind,
+          handler,
+        } => out.push(per_row_event(widget_id, event_kind, handler, row_idx)),
         other => out.push(other.clone()),
       }
     }
   }
 
   out
+}
+
+/// Clone a list-recipe `Event` with a row-unique widget id, so the
+/// event registry maps each row's control to the shared handler.
+fn per_row_event(
+  widget_id: &str,
+  event_kind: &zo_ui_protocol::EventKind,
+  handler: &str,
+  row_idx: usize,
+) -> UiCommand {
+  UiCommand::Event {
+    widget_id: format!("{widget_id}__{row_idx}"),
+    event_kind: event_kind.clone(),
+    handler: handler.to_string(),
+  }
 }
 
 /// `true` when `recipe` is a struct-row recipe — it carries at least
@@ -654,7 +674,7 @@ pub fn render_list_rows(
 ) -> Vec<UiCommand> {
   let mut out = Vec::with_capacity(rows.len() * recipe.len());
 
-  for row in rows {
+  for (row_idx, row) in rows.iter().enumerate() {
     for cmd in recipe {
       match cmd {
         UiCommand::Text(text) => {
@@ -667,6 +687,11 @@ pub fn render_list_rows(
             None => out.push(cmd.clone()),
           }
         }
+        UiCommand::Event {
+          widget_id,
+          event_kind,
+          handler,
+        } => out.push(per_row_event(widget_id, event_kind, handler, row_idx)),
         other => out.push(other.clone()),
       }
     }
@@ -1889,6 +1914,38 @@ mod tests {
     );
 
     assert!(render_list_rows(&[], &recipe).is_empty());
+  }
+
+  #[test]
+  fn render_list_rows_gives_each_row_event_a_unique_widget() {
+    // `<li>{t.task}<button @click={on_step}/></li>` — each row's
+    // event gets a row-unique widget id mapping to the shared handler.
+    let recipe = vec![
+      UiCommand::Element {
+        tag: ElementTag::Li,
+        attrs: vec![],
+        self_closing: false,
+      },
+      UiCommand::Text(zo_ui_protocol::list_item_field_sentinel(0)),
+      UiCommand::Event {
+        widget_id: "step".into(),
+        event_kind: zo_ui_protocol::EventKind::Click,
+        handler: "step".into(),
+      },
+      UiCommand::EndElement,
+    ];
+
+    let rows = vec![vec!["a".to_string()], vec!["b".to_string()]];
+
+    let widgets: Vec<String> = render_list_rows(&rows, &recipe)
+      .into_iter()
+      .filter_map(|c| match c {
+        UiCommand::Event { widget_id, .. } => Some(widget_id),
+        _ => None,
+      })
+      .collect();
+
+    assert_eq!(widgets, vec!["step__0".to_string(), "step__1".to_string()]);
   }
 
   #[test]

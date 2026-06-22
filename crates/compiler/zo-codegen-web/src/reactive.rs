@@ -276,6 +276,10 @@ impl<'a> ReactiveJs<'a> {
         ListItemCmd::TextFromItemField { .. } => {
           todo!("web list-item struct-field rendering")
         }
+        // Per-row events are not wired on the web path yet.
+        ListItemCmd::Event { .. } => {
+          todo!("web list-item per-row events")
+        }
       }
     }
 

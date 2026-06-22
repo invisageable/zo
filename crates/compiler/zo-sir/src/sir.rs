@@ -135,6 +135,16 @@ pub enum ListItemCmd {
     /// Field index into the item struct's serialized row.
     field: u16,
   },
+  /// Emit a `UiCommand::Event` on the enclosing element, one per
+  /// row with a row-unique widget id. A `<button @click={on_step}>`
+  /// inside a list-item component lowers to one of these so each
+  /// row's control dispatches the (shared) handler.
+  Event {
+    /// The event kind (`Click`, `Input`, …).
+    event_kind: zo_ui_protocol::EventKind,
+    /// The dispatched handler's synthesized function name.
+    handler: String,
+  },
 }
 
 /// One path literal inside a `#link { ... }` directive

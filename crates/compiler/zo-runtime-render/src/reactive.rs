@@ -488,7 +488,7 @@ pub fn apply_list_bindings(
       let mut out: Vec<UiCommand> =
         Vec::with_capacity(items.len() * recipe.len().max(1));
 
-      for item in items {
+      for (row_idx, item) in items.iter().enumerate() {
         for step in recipe {
           match step {
             ListItemCmd::Element { tag, attrs } => {
@@ -508,6 +508,14 @@ pub fn apply_list_bindings(
             ListItemCmd::TextFromItemField { .. } => {
               out.push(UiCommand::Text(String::new()));
             }
+            ListItemCmd::Event {
+              event_kind,
+              handler,
+            } => out.push(UiCommand::Event {
+              widget_id: format!("{handler}__{row_idx}"),
+              event_kind: event_kind.clone(),
+              handler: handler.clone(),
+            }),
           }
         }
       }
@@ -522,7 +530,7 @@ pub fn apply_list_bindings(
           let mut out: Vec<UiCommand> =
             Vec::with_capacity(rows.len() * recipe.len().max(1));
 
-          for row in rows {
+          for (row_idx, row) in rows.iter().enumerate() {
             for step in recipe {
               match step {
                 ListItemCmd::Element { tag, attrs } => {
@@ -545,6 +553,14 @@ pub fn apply_list_bindings(
                 ListItemCmd::TextFromItem => {
                   out.push(UiCommand::Text(row.join(" ")));
                 }
+                ListItemCmd::Event {
+                  event_kind,
+                  handler,
+                } => out.push(UiCommand::Event {
+                  widget_id: format!("{handler}__{row_idx}"),
+                  event_kind: event_kind.clone(),
+                  handler: handler.clone(),
+                }),
               }
             }
           }

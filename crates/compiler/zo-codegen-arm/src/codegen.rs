@@ -372,6 +372,15 @@ fn convert_list_recipe(recipe: &[ListItemCmd]) -> Vec<UiCommand> {
       ListItemCmd::TextFromItemField { field } => {
         UiCommand::Text(zo_ui_protocol::list_item_field_sentinel(*field))
       }
+      // The base widget id is per-row-unique-ized by `render_list`.
+      ListItemCmd::Event {
+        event_kind,
+        handler,
+      } => UiCommand::Event {
+        widget_id: handler.clone(),
+        event_kind: event_kind.clone(),
+        handler: handler.clone(),
+      },
     })
     .collect()
 }
