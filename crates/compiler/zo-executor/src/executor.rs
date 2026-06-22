@@ -26808,8 +26808,15 @@ impl<'a> Executor<'a> {
     // `{item.field}` needs the element struct's field order to map a
     // name to its index; empty for a scalar `[]str` list.
     let field_names = self.list_item_struct_fields(items_var);
+    let prop_map = HashMap::default();
 
-    match self.build_item_recipe(walk, body_end, item_param, &field_names) {
+    match self.build_item_recipe(
+      walk,
+      body_end,
+      item_param,
+      &field_names,
+      &prop_map,
+    ) {
       Ok(recipe) => ListItemBinding::Lowered(items_var, recipe),
       Err(node) => ListItemBinding::Unsupported(self.tree.spans[node]),
     }
@@ -26851,16 +26858,21 @@ impl<'a> Executor<'a> {
     }
   }
 
-  /// Walk the closure body's tree nodes and emit
-  /// `ListItemCmd`s. Returns `Err(node)` — the offending tree
-  /// node — when the body uses a shape not supported yet
-  /// (`{item.field}`, a component tag, nested `.map`).
+  /// Walk the closure body's tree nodes and emit `ListItemCmd`s.
+  /// Returns `Err(node)` — the offending tree node — when the body
+  /// uses a shape not supported yet.
+  ///
+  /// `prop_map` is empty at the top level. When inlining a component
+  /// body it maps each of the component's params to the item field
+  /// its `name={item.field}` prop binds, so a `{param}` interp in the
+  /// body resolves to that field.
   fn build_item_recipe(
     &self,
     start: usize,
     end: usize,
     item_param: Symbol,
     field_names: &[Symbol],
+    prop_map: &HashMap<Symbol, u16>,
   ) -> Result<Vec<ListItemCmd>, usize> {
     let mut recipe: Vec<ListItemCmd> = Vec::new();
     let mut idx = start;
@@ -26876,6 +26888,11 @@ impl<'a> Executor<'a> {
           idx += 1;
         }
         Token::TemplateFragmentEnd => {
+          idx += 1;
+        }
+        // A trailing `;` closes a component body's `return …;` —
+        // present in an inlined fragment range, no recipe output.
+        Token::Semicolon => {
           idx += 1;
         }
         Token::LAngle => {
@@ -26903,8 +26920,71 @@ impl<'a> Executor<'a> {
               attrs: Vec::new(),
             });
             idx += 3;
+          } else if idx + 1 < end
+            && nodes[idx + 1].token == Token::Ident
+            && let Some(NodeValue::Symbol(comp)) = self.node_value(idx + 1)
+            && let Some(range) =
+              self.component_fragments.get(&comp).map(|f| f.range)
+          {
+            // Component tag `<Comp name={item.field} …>` — inline its
+            // body with each prop mapped to the item field it binds.
+            let (frag_start, frag_end) = range;
+            let mut props: HashMap<Symbol, u16> = HashMap::default();
+            let mut a = idx + 2;
+
+            while a < end && nodes[a].token == Token::Ident {
+              let Some(NodeValue::Symbol(pname)) = self.node_value(a) else {
+                return Err(a);
+              };
+
+              // `name = { item field . }` — post-order field access.
+              if a + 6 >= end
+                || nodes[a + 1].token != Token::Eq
+                || nodes[a + 2].token != Token::LBrace
+                || nodes[a + 3].token != Token::Ident
+                || nodes[a + 4].token != Token::Ident
+                || nodes[a + 5].token != Token::Dot
+                || nodes[a + 6].token != Token::RBrace
+              {
+                return Err(a);
+              }
+
+              let Some(NodeValue::Symbol(recv)) = self.node_value(a + 3) else {
+                return Err(a + 3);
+              };
+
+              if recv != item_param {
+                return Err(a + 3);
+              }
+
+              let Some(NodeValue::Symbol(fname)) = self.node_value(a + 4)
+              else {
+                return Err(a + 4);
+              };
+              let Some(pos) = field_names.iter().position(|f| *f == fname)
+              else {
+                return Err(a + 4);
+              };
+
+              props.insert(pname, pos as u16);
+              a += 7;
+            }
+
+            let body = self.build_item_recipe(
+              frag_start,
+              frag_end,
+              item_param,
+              field_names,
+              &props,
+            )?;
+
+            recipe.extend(body);
+
+            // The component is the whole map body — its remaining
+            // `>` / `</Comp>` close tokens need no recipe output.
+            idx = end;
           } else {
-            // A component / attributed tag (`<todo task={…}>`):
+            // An attributed non-component tag (`<li class=…>`):
             // the recipe handles only a bare `<tag>`.
             return Err(idx);
           }
@@ -26920,8 +27000,19 @@ impl<'a> Executor<'a> {
           idx += 1;
         }
         Token::LBrace => {
-          // `{item}` — the whole scalar item.
+          // `{param}` inside an inlined component body — maps to the
+          // item field the prop bound.
           if idx + 2 < end
+            && nodes[idx + 1].token == Token::Ident
+            && nodes[idx + 2].token == Token::RBrace
+            && let Some(NodeValue::Symbol(p)) = self.node_value(idx + 1)
+            && let Some(&field) = prop_map.get(&p)
+          {
+            recipe.push(ListItemCmd::TextFromItemField { field });
+            idx += 3;
+          }
+          // `{item}` — the whole scalar item.
+          else if idx + 2 < end
             && nodes[idx + 1].token == Token::Ident
             && nodes[idx + 2].token == Token::RBrace
             && let Some(NodeValue::Symbol(s)) = self.node_value(idx + 1)

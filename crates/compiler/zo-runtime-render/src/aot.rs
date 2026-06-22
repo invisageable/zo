@@ -553,8 +553,41 @@ pub unsafe extern "C" fn zo_state_arr_row_field(slot: u32, ptr: *const u8) {
   } else {
     unsafe { read_length_prefixed(ptr) }
   };
-  let field = String::from_utf8_lossy(bytes).into_owned();
 
+  push_row_field(slot, String::from_utf8_lossy(bytes).into_owned());
+}
+
+/// Append an `int` field to the current row, formatted decimal.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_row_field_int(slot: u32, value: i64) {
+  push_row_field(slot, value.to_string());
+}
+
+/// Append a `bool` field to the current row (`true` / `false`).
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_row_field_bool(slot: u32, value: i64) {
+  push_row_field(slot, (value != 0).to_string());
+}
+
+/// Append a `float` field to the current row.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_row_field_float(slot: u32, value: f64) {
+  push_row_field(slot, value.to_string());
+}
+
+/// Append a `char` field (a Unicode scalar by code point) to the row.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_row_field_char(slot: u32, value: u32) {
+  let field = char::from_u32(value)
+    .map(|c| c.to_string())
+    .unwrap_or_default();
+
+  push_row_field(slot, field);
+}
+
+/// Append `field` to the current (last) row on slot `slot` — the
+/// shared tail of every `zo_state_arr_row_field*`.
+fn push_row_field(slot: u32, field: String) {
   let mut rows = arr_rows_state().lock().unwrap();
 
   if let Some(slot_rows) = rows.get_mut(slot as usize)
@@ -1783,6 +1816,35 @@ mod tests {
 
     // Empty array → the list collapses to nothing.
     assert!(render_list(&[], &recipe).is_empty());
+  }
+
+  #[test]
+  fn arr_row_field_typed_formatting() {
+    let _serial = state_lock();
+    // Slot 411 is unique to this test.
+    zo_state_init(420);
+
+    zo_state_arr_row_begin(411);
+    zo_state_arr_row_field_int(411, 42);
+
+    let s = encode_length_prefixed(b"wash");
+    unsafe { zo_state_arr_row_field(411, s.as_ptr()) };
+
+    zo_state_arr_row_field_bool(411, 0);
+    zo_state_arr_row_field_float(411, 3.5);
+    zo_state_arr_row_field_char(411, 'z' as u32);
+    zo_state_arr_row_end(411);
+
+    assert_eq!(
+      arr_slot_rows(411),
+      vec![vec![
+        "42".to_string(),
+        "wash".to_string(),
+        "false".to_string(),
+        "3.5".to_string(),
+        "z".to_string(),
+      ]]
+    );
   }
 
   #[test]

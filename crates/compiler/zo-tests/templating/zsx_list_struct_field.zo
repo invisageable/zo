@@ -7,7 +7,7 @@ fun main() {
 
   imu page ::= <>
     <button @click={fn() => todos.push(Todo { task = "wash" })}>add</button>
-    <ul>{todos.map(fn(t) => <li>{t.task}</li>)}</ul>
+    <ul>{todos.map(fn(todo) => <li>{todo.task}</li>)}</ul>
   </>;
 
   #render page;

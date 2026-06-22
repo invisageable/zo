@@ -1790,6 +1790,8 @@ fun main() {
 
 #[test]
 fn component_list_item_reports_unsupported() {
+  // `row` is not a component — an attributed unknown tag stays
+  // unsupported.
   assert_execution_error(
     r#"
 fun main() {
@@ -1800,6 +1802,28 @@ fun main() {
   #render page;
 }"#,
     ErrorKind::UnsupportedListItem,
+  );
+}
+
+#[test]
+fn component_list_item_inlines_with_field_props() {
+  // A component used per item inlines its body, mapping each
+  // `prop={t.field}` to the item field (phase 2).
+  assert_no_errors(
+    r#"
+struct Todo { task: str }
+
+fun todo(task: str) -> </> {
+  return <li>{task}</li>;
+}
+
+fun main() {
+  mut todos: []Todo = [];
+
+  imu page ::= <ul>{todos.map(fn(t) => <todo task={t.task}></todo>)}</ul>;
+
+  #render page;
+}"#,
   );
 }
 

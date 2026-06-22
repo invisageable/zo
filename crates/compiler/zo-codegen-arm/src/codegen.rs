@@ -298,6 +298,10 @@ const SYM_STATE_ARR_SET: &str = "_zo_state_arr_set";
 // sequence into the runtime's `ARR_ROWS_STATE`.
 const SYM_STATE_ARR_ROW_BEGIN: &str = "_zo_state_arr_row_begin";
 const SYM_STATE_ARR_ROW_FIELD: &str = "_zo_state_arr_row_field";
+const SYM_STATE_ARR_ROW_FIELD_INT: &str = "_zo_state_arr_row_field_int";
+const SYM_STATE_ARR_ROW_FIELD_BOOL: &str = "_zo_state_arr_row_field_bool";
+const SYM_STATE_ARR_ROW_FIELD_FLOAT: &str = "_zo_state_arr_row_field_float";
+const SYM_STATE_ARR_ROW_FIELD_CHAR: &str = "_zo_state_arr_row_field_char";
 const SYM_STATE_ARR_ROW_END: &str = "_zo_state_arr_row_end";
 // Struct-typed reactive slots (a `mut S` a handler mutates through a
 // `mut self` method, e.g. `Rng`) live in the runtime's `STRUCT_STATE`.
@@ -528,6 +532,10 @@ pub struct ARM64Gen<'a> {
   /// runtime's `ARR_STATE`) instead of the local realloc path,
   /// and scalar-state Load/Store skip them.
   reactive_arr_slots: HashSet<Symbol>,
+  /// Element count of each `Insn::ArrayLiteral`, keyed by its `dst`
+  /// value id. Lets a reactive list's non-empty initialiser seed the
+  /// runtime cell by unrolling one push per element at the store.
+  array_literal_lens: HashMap<u32, u32>,
   /// Per-template list bindings to emit into the
   /// `ZoRuntimeContext`'s `ListBindingAbi` array at `#render`.
   /// Built by the same pre-pass that populates `reactive_slots`.
@@ -1029,6 +1037,7 @@ impl<'a> ARM64Gen<'a> {
       reactive_slots: HashMap::default(),
       template_text_bindings: HashMap::default(),
       reactive_arr_slots: HashSet::default(),
+      array_literal_lens: HashMap::default(),
       template_list_bindings: HashMap::default(),
       template_conditional_bindings: HashMap::default(),
       template_attr_bindings: HashMap::default(),
@@ -4910,6 +4919,59 @@ impl<'a> ARM64Gen<'a> {
           self.local_tuple_elem_tys.insert(name.as_u32(), elems);
         }
 
+        // Reactive list seed: a non-empty array literal stored to a
+        // list var (`mut todos: []T = [a, b]`) seeds the runtime cell
+        // — one push per element — then stores the heap pointer as a
+        // normal local so it frees at scope exit. Without this the
+        // cell starts empty and a non-empty initial list renders
+        // nothing (the live render reads the cell, not the local).
+        if let Some(&slot) = self.reactive_slots.get(name)
+          && self.reactive_arr_slots.contains(name)
+          && let Some(&n) = self.array_literal_lens.get(&value.0)
+          && n > 0
+          && let Some(elem_ty) =
+            self.array_metas.get(&ty_id.0).map(|m| m.elem_ty)
+        {
+          let arr_reg = match self.alloc_reg(*value) {
+            Some(r) => r,
+            None => return,
+          };
+
+          // The seed's FFI calls clobber the caller-saved bank —
+          // spill the heap pointer, and store it to the local so the
+          // value still drops at scope exit.
+          let save = self.struct_base + self.next_struct_slot;
+          self.next_struct_slot += STACK_SLOT_SIZE;
+          self.emit_str_sp(arr_reg, save);
+
+          if let Some(&off) = self.mutable_slots.get(&name.as_u32()) {
+            self.emit_str_sp(arr_reg, off);
+          }
+
+          let is_struct = self.is_struct_ty(elem_ty);
+          let stride = if is_struct {
+            self.vec_elem_leaf_words(elem_ty) * STACK_SLOT_SIZE
+          } else {
+            STACK_SLOT_SIZE
+          };
+
+          for i in 0..n {
+            let elem_off = ARRAY_HEADER_SIZE as u32 + i * stride;
+
+            self.emit_ldr_sp(X9, save);
+
+            if is_struct {
+              self.emitter.emit_add_imm(X9, X9, elem_off as u16);
+              self.emit_state_arr_row_push(slot, X9, elem_ty);
+            } else {
+              self.emitter.emit_ldr(X1, X9, elem_off as i16);
+              self.emit_state_arr_push(slot, X1);
+            }
+          }
+
+          return;
+        }
+
         // Reactive `mut` write: route through the runtime
         // dylib's `zo_state_set(slot, value)` so closure
         // and main-thread updates both land in the
@@ -5120,8 +5182,15 @@ impl<'a> ARM64Gen<'a> {
       }
 
       Insn::ArrayLiteral {
-        elements, ty_id, ..
+        elements,
+        ty_id,
+        dst,
+        ..
       } => {
+        // Record the element count so a reactive list's store can
+        // seed the runtime cell from this literal.
+        self.array_literal_lens.insert(dst.0, elements.len() as u32);
+
         // Two paths, picked from `Insn::ArrayTyDef.size`:
         //
         // - `[N]T` static (size = Some): stack-allocate the
@@ -10175,12 +10244,12 @@ impl<'a> ARM64Gen<'a> {
   }
 
   /// Push one struct row onto reactive list slot `slot`: a
-  /// `row_begin`, one `row_field` per struct field, then a
-  /// `row_end`. A `str` field passes its value pointer (the runtime
-  /// copies the bytes); a non-`str` scalar field passes null for now
-  /// — it renders empty until per-field formatting lands. The live
-  /// struct is one 8-byte slot per field; its pointer is spilled
-  /// across the calls, which clobber the caller-saved bank.
+  /// `row_begin`, one `row_field*` per struct field, then a
+  /// `row_end`. Each field dispatches to its typed FFI — `str` passes
+  /// the value pointer, `int`/`bool`/`char` the word in `x1`, `float`
+  /// the bits in `d0` — and the runtime formats it. The live struct is
+  /// one 8-byte slot per field; its pointer is spilled across the
+  /// calls, which clobber the caller-saved bank.
   fn emit_state_arr_row_push(
     &mut self,
     slot: u32,
@@ -10199,17 +10268,31 @@ impl<'a> ARM64Gen<'a> {
     self.emit_extern_call(SYM_STATE_ARR_ROW_BEGIN);
 
     for (i, field_ty) in field_tys.iter().enumerate() {
-      if field_ty.0 == STR_TYPE_ID {
-        self.emit_ldr_sp(X16, save);
-        self
-          .emitter
-          .emit_ldr(X1, X16, (i as u32 * STACK_SLOT_SIZE) as i16);
+      let off = (i as u32 * STACK_SLOT_SIZE) as i16;
+      let is_float =
+        field_ty.0 >= FLOAT_TYPE_ID_MIN && field_ty.0 <= FLOAT_TYPE_ID_MAX;
+
+      // Reload the spilled struct base (the calls clobber X16), then
+      // read field `i` — one 8-byte slot each — into the argument
+      // register the field's FFI expects.
+      self.emit_ldr_sp(X16, save);
+
+      if is_float {
+        self.emitter.emit_ldr_fp(D0, X16, off as u16);
       } else {
-        self.emitter.emit_mov_imm(X1, 0);
+        self.emitter.emit_ldr(X1, X16, off);
       }
 
+      let sym = match field_ty.0 {
+        STR_TYPE_ID => SYM_STATE_ARR_ROW_FIELD,
+        BOOL_TYPE_ID => SYM_STATE_ARR_ROW_FIELD_BOOL,
+        CHAR_TYPE_ID => SYM_STATE_ARR_ROW_FIELD_CHAR,
+        _ if is_float => SYM_STATE_ARR_ROW_FIELD_FLOAT,
+        _ => SYM_STATE_ARR_ROW_FIELD_INT,
+      };
+
       self.emitter.emit_mov_imm(X0, slot as u16);
-      self.emit_extern_call(SYM_STATE_ARR_ROW_FIELD);
+      self.emit_extern_call(sym);
     }
 
     self.emitter.emit_mov_imm(X0, slot as u16);

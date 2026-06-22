@@ -1,0 +1,20 @@
+-- test-build-pass: component list item over a reactive []Struct.
+-- `<todo task={t.task}>` inlines the component body, mapping the
+-- prop to the item's field.
+
+struct Todo { task: str }
+
+fun todo(task: str) -> </> {
+  return <li>{task}</li>;
+}
+
+fun main() {
+  mut todos: []Todo = [];
+
+  imu page ::= <>
+    <button @click={fn() => todos.push(Todo { task = "wash" })}>add</button>
+    <ul>{todos.map(fn(t) => <todo task={t.task}></todo>)}</ul>
+  </>;
+
+  #render page;
+}

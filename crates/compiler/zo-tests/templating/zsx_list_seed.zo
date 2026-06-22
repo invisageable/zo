@@ -1,0 +1,15 @@
+-- test-build-pass: a non-empty initial reactive struct list seeds the
+-- runtime cell, so it renders without a push.
+
+struct Todo { task: str }
+
+fun main() {
+  mut todos: []Todo = [
+    Todo { task = "alpha" },
+    Todo { task = "beta" },
+  ];
+
+  imu page ::= <ul>{todos.map(fn(todo) => <li>{todo.task}</li>)}</ul>;
+
+  #render page;
+}
