@@ -36,6 +36,26 @@ pub fn list_item_field_index(text: &str) -> Option<u16> {
     .and_then(|n| n.parse().ok())
 }
 
+/// Handler-name prefix for a row control wired to the item's own
+/// closure field (`@change={t.on_click}` over a `Fn` field). The
+/// suffix is the field index; each row dispatches the closure stored
+/// at that field. Distinct from a synthesized parent-captured handler.
+pub const LIST_ITEM_CLOSURE_HANDLER_PREFIX: &str = "__zo_item_closure_";
+
+/// Encode the handler name for the item closure stored at field `N`.
+pub fn list_item_closure_handler(field: u16) -> String {
+  format!("{LIST_ITEM_CLOSURE_HANDLER_PREFIX}{field}")
+}
+
+/// Decode an item-closure handler name back to its field index, or
+/// `None` for an ordinary handler. The dispatcher reads the firing
+/// row's field-`N` value (the closure box pointer) and invokes it.
+pub fn list_item_closure_field(name: &str) -> Option<u16> {
+  name
+    .strip_prefix(LIST_ITEM_CLOSURE_HANDLER_PREFIX)
+    .and_then(|n| n.parse().ok())
+}
+
 /// Stylesheet scope.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub enum StyleScope {

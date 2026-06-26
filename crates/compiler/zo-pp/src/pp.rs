@@ -276,6 +276,9 @@ impl PrettyPrinter {
 
               format!("%{dst} = load local[{name}]")
             }
+            LoadSource::Capture(idx) => {
+              format!("%{dst} = load capture[{idx}]")
+            }
           };
 
           self.sir_instruction(&load);
@@ -459,6 +462,11 @@ impl PrettyPrinter {
           ..
         } => {
           let fs = format!("array_store %{array}[%{index}] = %{value}");
+
+          self.sir_instruction(&fs);
+        }
+        Insn::ArrayRemove { array, index, .. } => {
+          let fs = format!("array_remove %{array}[%{index}]");
 
           self.sir_instruction(&fs);
         }
@@ -686,6 +694,29 @@ impl PrettyPrinter {
           };
 
           let c = format!("%{dst} = fn.addr {name}");
+
+          self.sir_instruction(&c);
+        }
+        Insn::MakeClosure {
+          dst,
+          callee,
+          callee_pack,
+          captures,
+        } => {
+          let name = match callee_pack {
+            Some(p) => {
+              format!("{}::{}", interner.get(*p), interner.get(*callee))
+            }
+            None => interner.get(*callee).to_string(),
+          };
+
+          let caps = captures
+            .iter()
+            .map(|c| format!("%{c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+          let c = format!("%{dst} = make.closure {name} [{caps}]");
 
           self.sir_instruction(&c);
         }

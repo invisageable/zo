@@ -140,6 +140,13 @@ impl eframe::App for App {
             let key = (widget_id.to_string(), event_kind);
 
             if let Some(handler_name) = event_map.get(&key) {
+              // Decode the firing row from the widget id so a per-row
+              // handler (`fn(t, i) => … todos[i] …`) reads `i` via
+              // `zo_event_row`; `-1` for a top-level control.
+              zo_runtime_render::aot::set_event_row(
+                zo_runtime_render::aot::decode_row(widget_id),
+              );
+
               self.events.dispatch(handler_name, &payload);
             }
           }

@@ -1038,11 +1038,11 @@ impl<'a> Parser<'a> {
       }
     }
 
-    // Drain any pending unary ops that apply to the
-    // complete call/group result (e.g. `!f(x)`).
-    while let Some((tok, sp)) = self.unary_spans.pop() {
-      self.emit_node_internal(tok, sp, None);
-    }
+    // Drain any pending unary ops that apply to the complete
+    // call/group result (e.g. `!f(x)`) — held back when a postfix
+    // continuation follows so `!f(x).done` binds the `!` to the
+    // whole chain (`!(f(x).done)`, not `(!f(x)).done`).
+    self.drain_unary_after_postfix_close();
 
     // A closed paren is a value-producing context.
     self.last_was_value = true;
@@ -1171,6 +1171,26 @@ impl<'a> Parser<'a> {
     }
   }
 
+  /// Drain pending prefix-unary ops (`!`, unary `-`/`&`/`*`,
+  /// `await`) as nodes after a postfix group (`[i]` / `(args)`)
+  /// closes — but hold them back when another postfix continuation
+  /// (`.field`, `[i]`, `(args)`) follows, so the unary binds to the
+  /// whole chain: `!v[0].done` is `!(v[0].done)`, not
+  /// `(!v[0]).done`. The held ops drain at the chain's end via
+  /// `flush_expr`, mirroring the value-emission guard.
+  fn drain_unary_after_postfix_close(&mut self) {
+    if matches!(
+      self.peek(),
+      Some(Token::Dot | Token::LBracket | Token::LParen)
+    ) {
+      return;
+    }
+
+    while let Some((tok, sp)) = self.unary_spans.pop() {
+      self.emit_node_internal(tok, sp, None);
+    }
+  }
+
   fn handle_rbracket_closer(&mut self) {
     // Special case: in type annotation, ] is part of array type
     if self.state == ParserState::TypeAnnotation {
@@ -1206,11 +1226,11 @@ impl<'a> Parser<'a> {
           self.unary_spans = outer;
         }
 
-        // Drain pending unary ops that apply to the
-        // complete index result (e.g. `!v[0]`).
-        while let Some((tok, sp)) = self.unary_spans.pop() {
-          self.emit_node_internal(tok, sp, None);
-        }
+        // Drain pending unary ops that apply to the complete
+        // index result (e.g. `!v[0]`) — held back when a postfix
+        // continuation follows so `!v[0].done` binds the `!` to
+        // the whole chain (`!(v[0].done)`, not `(!v[0]).done`).
+        self.drain_unary_after_postfix_close();
       } else {
         // Mismatched delimiter - emit anyway
         self.emit_node(Token::RBracket);

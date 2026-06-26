@@ -14,7 +14,7 @@ use super::{
   UI_ENTRY_SYMBOL,
 };
 
-use zo_emitter_arm::{X0, X1, X2, X9};
+use zo_emitter_arm::{X0, X2, X9};
 use zo_interner::Symbol;
 use zo_ui_protocol::UiCommand;
 use zo_ui_protocol::codec;
@@ -37,6 +37,7 @@ impl<'a> ARM64Gen<'a> {
     id: ValueId,
     _name: Option<Symbol>,
     commands: &[UiCommand],
+    recipe_handlers: &[&str],
   ) {
     // postcard::Error here means the workspace-derived
     // Serialize impl panicked or hit an internal limit —
@@ -65,7 +66,7 @@ impl<'a> ARM64Gen<'a> {
     // interned by the executor at FunDef emission.
     let mut seen: std::collections::HashSet<String> =
       std::collections::HashSet::new();
-    let handlers: Vec<String> = commands
+    let mut handlers: Vec<String> = commands
       .iter()
       .filter_map(|cmd| match cmd {
         UiCommand::Event { handler, .. } => {
@@ -79,50 +80,52 @@ impl<'a> ARM64Gen<'a> {
       })
       .collect();
 
+    // Per-row controls live in the list recipe, not `commands`, so
+    // their dispatcher indices come AFTER the base handlers —
+    // `build_registry` chains `lists[].recipe` onto `base` the same
+    // way. The orders must match or clicks misroute.
+    for &handler in recipe_handlers {
+      if seen.insert(handler.to_string()) {
+        handlers.push(handler.to_string());
+      }
+    }
+
     self.template_data.push((template_symbol, bytes));
     self.template_handlers.insert(id, handlers);
     self.has_templates = true;
   }
 
-  /// Emit one `_zo_dispatch_<id>` function per template
-  /// that has at least one event handler. Body shape:
+  /// Emit one `_zo_dispatch_<id>` function per template that has at
+  /// least one event handler. Body shape:
   ///
   /// ```text
-  /// mov  x1, x2          ; param[1] for closure = &Event
-  /// cmp  w0, #0
+  /// cmp  x0, #0
   /// b.ne .next0
+  /// mov  x0, x2          ; &Event → handler arg 0
   /// adr  x9, handler_0   ; function_addr_fixup
-  /// br   x9              ; tail-call → handler returns to
-  ///                      ; runtime, skipping dispatcher
-  /// .next0: cmp w0, #1
+  /// br   x9              ; tail-call → handler returns to runtime
+  /// .next0: cmp x0, #1
   /// b.ne .next1
+  /// mov  x0, x2
   /// adr  x9, handler_1
   /// br   x9
   /// ...
   /// .nextN: ret          ; unknown idx, no-op
   /// ```
   ///
-  /// The `mov x1, x2` is the payload-forwarding hop. The
-  /// runtime invokes us as
-  /// `_zo_dispatch_<id>(widget_idx, kind, event_ptr)` —
-  /// `event_ptr` lands in x2 per AAPCS. The user closure's
-  /// `e: Event` parameter expects an Event-struct base
-  /// pointer in x1 (the closure's `param[1]` after the
-  /// captures `param[0]`); copying x2 → x1 satisfies it
-  /// without us needing a frame. The runtime side
-  /// allocates the 8-byte Event struct (a single
-  /// length-prefixed-string pointer) on its own stack so
-  /// the address stays valid for the closure body.
+  /// The runtime invokes us as
+  /// `_zo_dispatch_<id>(widget_idx, kind, event_ptr)`, so `event_ptr`
+  /// lands in x2 per AAPCS. A handler is a non-capturing closure, so
+  /// its `e: Event` parameter is arg 0 (x0); the per-block `mov x0,
+  /// x2` forwards the payload once the `cmp` matched, leaving x0 free
+  /// to hold the widget index for every preceding compare. The
+  /// runtime owns the 8-byte Event struct, so its pointer stays valid
+  /// for the handler body.
   ///
-  /// `br x9` stays a tail call — the handler returns
-  /// straight to the runtime, no dispatcher epilogue
-  /// needed. `function_addr_fixups` resolves each `ADR`
-  /// once all callee functions are laid out in
-  /// `self.functions`.
-  ///
-  /// Must run AFTER every user function (including
-  /// closure handlers) has been emitted — otherwise the
-  /// fixups won't find the callee offsets.
+  /// `br x9` is a tail call — the handler returns straight to the
+  /// runtime. `function_addr_fixups` resolves each `adr` once all
+  /// callees are laid out. Must run AFTER every user function is
+  /// emitted, or the fixups won't find the callee offsets.
   pub(super) fn generate_template_dispatchers(&mut self) {
     // Take to satisfy the borrow checker — we mutate
     // `self.emitter` etc. while walking the table.
@@ -141,19 +144,19 @@ impl<'a> ARM64Gen<'a> {
         .map(|(name, _pack)| (self.interner.get(name).to_string(), name))
         .collect();
 
-    // Per-block layout (from `cmp_imm`):
-    //   PC+0  : cmp_imm        (4 bytes)
-    //   PC+4  : b.ne <skip>    (4 bytes)
-    //   PC+8  : adr x9, <h>    (4 bytes)
-    //   PC+12 : br  x9         (4 bytes)
-    //   PC+16 : next block
+    // Per-block layout:
+    //   +0  : cmp x0, #i    (compare the widget index)
+    //   +4  : b.ne <next>   (mismatch → skip to the next block)
+    //   +8  : mov x0, x2    (payload pointer → handler arg 0)
+    //   +12 : adr x9, <h>   (handler address, fixed up later)
+    //   +16 : br  x9        (tail-call the handler)
+    //   +20 : next block
     //
-    // `b.ne` is PC-relative against its OWN address — to
-    // land at the next block we need offset 12 (skip the
-    // adr+br pair AND the bne itself's slot). Passing 8
-    // would land ON the `br x9` with an uninitialised
-    // X9 and segfault.
-    const SKIP_BYTES: i32 = 12;
+    // `b.ne` is PC-relative against its own address; `mov; adr; br`
+    // (12 bytes) plus the `b.ne` itself put the next block's `cmp` at
+    // +16. A short offset would land mid-block on an uninitialised x9
+    // and segfault.
+    const SKIP_BYTES: i32 = 16;
 
     for (id, names) in &handlers {
       if names.is_empty() {
@@ -166,37 +169,23 @@ impl<'a> ARM64Gen<'a> {
         .functions
         .insert((dispatcher_symbol, None), self.emitter.current_offset());
 
-      // One-time payload-forwarding: x1 (currently
-      // holding `event_kind`, which the dispatcher and
-      // user closures both ignore) gets overwritten with
-      // x2 (`event_ptr`) so the upcoming `br x9` lands
-      // in the closure with `param[1] = &Event` already
-      // set. Zero-cost when the program has no payload-
-      // bearing handlers — x2 is null in that case and
-      // the closure never reads param[1].
-      self.emitter.emit_mov_reg(X1, X2);
-
       for (i, handler_name) in names.iter().enumerate() {
         let Some(&handler_sym) = sym_by_name.get(handler_name) else {
-          // Handler missing — should never happen for a
-          // well-formed program (every Event command's
-          // handler was a closure that produced a
-          // FunDef). Skip the block so the dispatcher
-          // stays well-formed; this widget will simply
-          // not fire.
+          // Missing handler — unreachable for a well-formed program.
+          // Skip the block so the dispatcher stays valid; the widget
+          // just won't fire.
           continue;
         };
 
-        // `cmp w0/x0, #i` — runtime passes the
-        // widget_handler_index in x0. emit_cmp_imm uses
-        // the 64-bit form; upper bits are zero
-        // (handler_idx is u32) so the wider compare is
-        // equivalent.
+        // `cmp x0, #i` — the runtime passes the widget index in x0.
+        // It's a u32, so the 64-bit compare is equivalent.
         self.emitter.emit_cmp_imm(X0, i as u16);
 
-        // `b.ne +8` → jump past the adr+br pair to the
-        // next block.
         self.emitter.emit_bne(SKIP_BYTES);
+
+        // `mov x0, x2` — payload → handler arg 0 (`e: Event`). Must
+        // follow the `cmp`, which still needs the widget index in x0.
+        self.emitter.emit_mov_reg(X0, X2);
 
         // `adr x9, handler_i` — resolved post-emission
         // by `function_addr_fixups`.

@@ -347,6 +347,11 @@ pub struct Executor<'a> {
   pending_unop: Option<(UnOp, usize)>,
   /// Current function context (if we're inside a function)
   current_function: Option<FunCtx>,
+  /// Loaded `Fn`-typed parameters → their `(function, param-index)`.
+  /// Forwarding one to a C-ABI external sets its bit in
+  /// `FunDef::bare_fn_param_mask`. Keyed by the load value so a
+  /// *called* param isn't taken for a *forwarded* one.
+  fn_typed_param_loads: HashMap<ValueId, (Symbol, u32)>,
   /// Templates built as the body value of a `-> </>` function —
   /// the component registry. `<header />` in tag position resolves
   /// here after the local-variable lookup misses. Keyed by the
@@ -449,13 +454,19 @@ pub struct Executor<'a> {
     Option<(ValueId, u32, TyId, ValueId, BinOp, Symbol, Span)>,
   /// Array context stack — one entry per open `[ ... ]`.
   array_ctx: Vec<ArrayCtx>,
-  /// Root variable of the most recently closed index
-  /// expression (`arr` for `arr[i]`, `self` for `self.f[i]`).
-  /// The `Eq` store handler reads it O(1) to check the root's
-  /// mutability — the array operand is a field read or a
-  /// parameter, neither of which survives as a `Load(Local)`
-  /// to recover the name from after the fact.
+  /// Root variable of the most recently closed index expression
+  /// (`arr` for `arr[i]`). The `Eq` store handler reads it to check
+  /// the root's mutability, since the array operand may not survive
+  /// as a `Load(Local)` to recover the name from.
   last_index_root: Option<Symbol>,
+  /// The map index a list-item handler captures (the `i` in
+  /// `fn(t, i)`), set only while synthesizing that handler. A use of
+  /// it lowers to a `zo_event_row` call, not an undefined var.
+  list_item_index_param: Option<Symbol>,
+  /// `(item_param, items_var)` while synthesizing a list-item
+  /// handler, so `t` maps to `todos[zo_event_row()]`. `items_var` is
+  /// also the mutable root for `t.field`'s mutability check.
+  list_item_self: Option<(Symbol, Symbol)>,
   /// Pending array element assignment (deferred to Semicolon).
   /// (array_sir, index_sir, array_name, span)
   pending_array_assign: Option<(ValueId, ValueId, Symbol, Span)>,
@@ -842,6 +853,20 @@ pub struct Executor<'a> {
   /// closures (which the runtime DOES call with their
   /// captures) leave it clear.
   in_event_handler_closure: bool,
+  /// Outer mutable locals an event-handler closure writes. They
+  /// are kept FREE (reactive cell access), so each needs a state
+  /// cell — but one that no template binding displays (an
+  /// input-backed `mut text` only touched in `@input`) would
+  /// otherwise never get a slot allocated. Collected as handlers
+  /// lower; flushed into the template's `state_vars` so codegen's
+  /// slot pre-pass reserves a cell for each.
+  handler_state_vars: HashSet<Symbol>,
+  /// Captured-variable name → capture index, set only while a
+  /// capturing closure's BODY is lowered. A reference to one of
+  /// these names emits `Load Capture(i)` (read from the env box)
+  /// instead of `Load Local`, since captures are not parameters
+  /// under the env-last ABI.
+  active_closure_captures: HashMap<Symbol, u32>,
 }
 
 /// Deferred short-circuit operator, finalized when the RHS
@@ -1041,6 +1066,7 @@ impl<'a> Executor<'a> {
       pending_unop: None,
       local_scope: ScopedDenseMap::new(),
       current_function: None,
+      fn_typed_param_loads: HashMap::default(),
       component_templates: HashMap::default(),
       component_fragments: HashMap::default(),
       pending_slot: Vec::new(),
@@ -1062,6 +1088,8 @@ impl<'a> Executor<'a> {
       nursery_stack: Vec::with_capacity(4),
       pending_spawn: None,
       in_event_handler_closure: false,
+      handler_state_vars: HashSet::default(),
+      active_closure_captures: HashMap::default(),
       branch_result_counter: 0,
       skip_until: 0,
       pending_decl: None,
@@ -1071,6 +1099,8 @@ impl<'a> Executor<'a> {
       pending_compound_field: None,
       array_ctx: Vec::new(),
       last_index_root: None,
+      list_item_index_param: None,
+      list_item_self: None,
       pending_array_assign: None,
       pending_compound_array: None,
       pending_field_assign: None,
@@ -1334,6 +1364,36 @@ impl<'a> Executor<'a> {
     ) {
       (Some(v), Some(t), Some(s)) => Some((v, t, s)),
       _ => None,
+    }
+  }
+
+  /// Report `CapturingClosureAsFnPointer` for the `i`-th explicit
+  /// call argument. The argument's parse node sits at
+  /// `lparen_idx + 1 + i*2` (args interleave with commas); fall
+  /// back to the call's `(` span if it's out of range.
+  fn report_capturing_closure_arg(&mut self, i: usize, lparen_idx: usize) {
+    let arg_node = lparen_idx + 1 + i * 2;
+    let span = self
+      .tree
+      .spans
+      .get(arg_node)
+      .copied()
+      .unwrap_or(self.tree.spans[lparen_idx]);
+
+    self.report(ErrorKind::CapturingClosureAsFnPointer, span);
+  }
+
+  /// The element type of a `[]T` array type, or the type itself
+  /// when it isn't an array. Codegen's float/width selection keys
+  /// on the element type (a `Ty::Float`-range id), so array
+  /// mutators carry the element type, not the array type.
+  fn array_elem_ty(&mut self, arr_ty: TyId) -> TyId {
+    if let Ty::Array(aid) = self.ty_checker.kind_of(arr_ty)
+      && let Some(at) = self.ty_checker.ty_table.array(aid)
+    {
+      at.elem_ty
+    } else {
+      arr_ty
     }
   }
 
@@ -1625,26 +1685,39 @@ impl<'a> Executor<'a> {
     })
   }
 
+  /// Materialize a capturing closure VALUE — a tagged pointer to
+  /// a heap box `{ code_ptr, cap_0, … }` — via `Insn::MakeClosure`.
+  /// The captured SSA values are boxed alongside the code pointer,
+  /// so the closure is storable in a local / struct field / array
+  /// row and invoked through `CallIndirect`.
+  fn emit_make_closure(
+    &mut self,
+    callee: Symbol,
+    captures: Vec<ValueId>,
+  ) -> ValueId {
+    let dst = ValueId(self.sir.next_value_id);
+    self.sir.next_value_id += 1;
+
+    let callee_pack = self.callee_pack_of(callee);
+
+    self.sir.emit(Insn::MakeClosure {
+      dst,
+      callee,
+      callee_pack,
+      captures,
+    })
+  }
+
   /// True when `value` is a closure that captured at least
-  /// one variable. A capturing closure owns an environment,
-  /// so it cannot become a bare function pointer when a
-  /// `Fn()` operand flows into a real-pointer position (an
-  /// FFI argument or a non-monomorphizable call).
+  /// one variable. A capturing closure owns a heap environment
+  /// (the tagged box), so it cannot become a bare function
+  /// pointer when a `Fn()` operand flows into a real-address
+  /// position — a C-ABI external argument, where the runtime
+  /// calls it as `extern "C" fn()` with no tag-test and no env.
   fn is_capturing_closure(&self, value: ValueId) -> bool {
-    let idx = value.0 as usize;
-
-    if idx >= self.values.kinds.len()
-      || !matches!(self.values.kinds[idx], Value::Closure)
-    {
-      return false;
-    }
-
-    let ci = self.values.indices[idx] as usize;
-
     self
       .values
-      .closures
-      .get(ci)
+      .closure_of(value)
       .is_some_and(|cv| !cv.captures.is_empty())
   }
 
@@ -4921,7 +4994,11 @@ impl<'a> Executor<'a> {
 
                 self.sir.next_value_id += 1;
 
-                let src = if is_param {
+                let src = if let Some(&cap_idx) =
+                  self.active_closure_captures.get(&sym)
+                {
+                  LoadSource::Capture(cap_idx)
+                } else if is_param {
                   // Look up param index from the
                   // current function's param list.
                   // Match by name (not body_start) to
@@ -4941,9 +5018,24 @@ impl<'a> Executor<'a> {
                   LoadSource::Local(sym)
                 };
 
+                // Note a `Fn`-typed param's origin so a later forward
+                // into a C-ABI external can mark it a fn-pointer sink.
+                let fn_param_origin = match src {
+                  LoadSource::Param(idx)
+                    if matches!(self.ty_checker.kind_of(ty_id), Ty::Fun(_)) =>
+                  {
+                    self.current_function.as_ref().map(|c| (c.name, idx))
+                  }
+                  _ => None,
+                };
+
                 let sv = self.sir.emit(Insn::Load { dst, src, ty_id });
 
                 let rid = self.values.store_runtime(0);
+
+                if let Some(origin) = fn_param_origin {
+                  self.fn_typed_param_loads.insert(rid, origin);
+                }
 
                 self.value_stack.push(rid);
                 self.ty_stack.push(ty_id);
@@ -4954,11 +5046,12 @@ impl<'a> Executor<'a> {
                 let dst = ValueId(self.sir.next_value_id);
                 self.sir.next_value_id += 1;
 
-                let sv = self.sir.emit(Insn::Load {
-                  dst,
-                  src: LoadSource::Local(sym),
-                  ty_id,
-                });
+                let src = match self.active_closure_captures.get(&sym) {
+                  Some(&cap_idx) => LoadSource::Capture(cap_idx),
+                  None => LoadSource::Local(sym),
+                };
+
+                let sv = self.sir.emit(Insn::Load { dst, src, ty_id });
 
                 // For closure locals being passed as
                 // arguments, preserve the original
@@ -5154,6 +5247,90 @@ impl<'a> Executor<'a> {
               // FunDef — skip the undefined-variable report
               // here and let `execute_potential_call` route
               // the RParen through `execute_channel_builtin`.
+            } else if let Some((item, items)) = self.list_item_self
+              && sym == item
+            {
+              // `t` is the firing row `todos[zo_event_row()]`, so
+              // lower it as a reactive `ArrayIndex` on the list.
+              let items_ty = self
+                .lookup_local(items)
+                .map(|l| l.ty_id)
+                .unwrap_or_else(|| self.ty_checker.error_type());
+
+              let elem_ty = match self.ty_checker.kind_of_ro(items_ty) {
+                Ty::Array(aid) => self
+                  .ty_checker
+                  .ty_table
+                  .array(aid)
+                  .map(|arr| arr.elem_ty)
+                  .unwrap_or(items_ty),
+                _ => items_ty,
+              };
+
+              let arr_dst = ValueId(self.sir.next_value_id);
+              self.sir.next_value_id += 1;
+
+              let arr_sv = self.sir.emit(Insn::Load {
+                dst: arr_dst,
+                src: LoadSource::Local(items),
+                ty_id: items_ty,
+              });
+
+              let row_dst = ValueId(self.sir.next_value_id);
+              self.sir.next_value_id += 1;
+
+              let int_ty = self.ty_checker.int_type();
+              let event_row = self.interner.intern("zo_event_row");
+              let row_sv = self.sir.emit(Insn::Call {
+                dst: row_dst,
+                name: event_row,
+                callee_pack: None,
+                args: Vec::new(),
+                ty_id: int_ty,
+              });
+
+              let elem_dst = ValueId(self.sir.next_value_id);
+              self.sir.next_value_id += 1;
+
+              let elem_sv = self.sir.emit(Insn::ArrayIndex {
+                dst: elem_dst,
+                array: arr_sv,
+                index: row_sv,
+                ty_id: elem_ty,
+                owner: Some(items),
+              });
+
+              // Publish the list as the index root so `t.field = …`
+              // checks mutability on the (mutable) list, not `t`.
+              self.last_index_root = Some(items);
+
+              let rid = self.values.store_runtime(0);
+
+              self.value_stack.push(rid);
+              self.ty_stack.push(elem_ty);
+              self.sir_values.push(elem_sv);
+            } else if self.list_item_index_param == Some(sym) {
+              // The captured map index `i`: the map closure never
+              // runs per-row, so read the firing row via
+              // `zo_event_row()`.
+              let dst = ValueId(self.sir.next_value_id);
+
+              self.sir.next_value_id += 1;
+
+              let int_ty = self.ty_checker.int_type();
+              let event_row = self.interner.intern("zo_event_row");
+              let sv = self.sir.emit(Insn::Call {
+                dst,
+                name: event_row,
+                callee_pack: None,
+                args: Vec::new(),
+                ty_id: int_ty,
+              });
+              let rid = self.values.store_runtime(0);
+
+              self.value_stack.push(rid);
+              self.ty_stack.push(int_ty);
+              self.sir_values.push(sv);
             } else if !is_fun
               && !is_enum
               && !is_struct
@@ -5335,6 +5512,7 @@ impl<'a> Executor<'a> {
                   array: arr_sir,
                   index: idx_sir,
                   ty_id: elem_ty,
+                  owner: array_name,
                 });
 
                 let rid = self.values.store_runtime(0);
@@ -6279,12 +6457,12 @@ impl<'a> Executor<'a> {
             let field_idx = *index;
             let field_ty = *ty_id;
 
-            // The mutability check needs the root variable,
-            // not the immediate receiver. `recv_sir` already
-            // addresses the right struct at any depth (it is
-            // the read's base pointer), so a nested LHS like
-            // `a.b.c = …` only has to walk back to `a`.
-            let recv_name = self.field_assign_root(target_idx);
+            // The mutability check needs the root variable. A nested
+            // LHS (`a.b.c = …`) walks back to `a`; an indexed
+            // receiver (`todos[i].field = …`) ends at a `]`, so fall
+            // back to the index's array root.
+            let recv_name =
+              self.field_assign_root(target_idx).or(self.last_index_root);
 
             if let Some(name) = recv_name {
               self.value_stack.pop();
@@ -8209,20 +8387,23 @@ impl<'a> Executor<'a> {
   /// Scans closure body for identifiers that reference
   /// outer-scope locals (captures). Returns deduplicated list
   /// with type and mutability info.
+  /// Returns `(captures, written)` — the closure's captured outer
+  /// locals, plus (for an event handler) the outer mutables its
+  /// body writes. The caller reuses `written` to register
+  /// handler-driven state cells, so the body's node range is
+  /// walked once, not twice.
   fn identify_captures(
     &self,
     body_start: usize,
     body_end: usize,
     params: &[(Symbol, TyId)],
-  ) -> Vec<(Symbol, TyId, bool)> {
+  ) -> (Vec<(Symbol, TyId, bool)>, Vec<Symbol>) {
     let mut captures = Vec::new();
-    let mut seen = Vec::new();
+    let mut seen: HashSet<Symbol> = HashSet::default();
 
     // For an event handler, the mutables this body *writes* are reactive
     // state it drives — they must stay free regardless of where their
-    // `{binding}` sits in source. Computed once over the same node range
-    // the loop below scans (no extra source pass), since the reactive
-    // check otherwise depends on bindings registered so far.
+    // `{binding}` sits in source.
     let written = if self.in_event_handler_closure {
       self.writes_outer_locals(body_start, body_end)
     } else {
@@ -8254,32 +8435,32 @@ impl<'a> Executor<'a> {
         if let Some(local) = self.lookup_local(sym) {
           let is_mutable = local.mutability == Mutability::Yes;
 
-          // Event-handler closures are invoked by the runtime
-          // dispatcher with NO capture setup, so a reactive mutable
-          // must stay free — the body then reads it as `Load Local`
-          // (codegen rewrites to `_zo_state_get*`) instead of
-          // dereferencing an absent capture register. A mutable is
-          // reactive when this handler writes it (order-independent) or
-          // it's already a known binding. Scoped to event handlers —
-          // `.map` / computed `{expr}` closures ARE called with their
-          // captures.
+          // Event-handler closures run with NO capture setup, so a
+          // reactive mutable stays free: the body reads it as `Load
+          // Local` (codegen rewrites to `_zo_state_get*`), not a
+          // capture register. It's reactive if this handler writes it,
+          // it's a known binding, or another handler drives it as
+          // state (`add` reads the cell an `@input` handler writes,
+          // not a stale snapshot). Only event handlers — `.map` /
+          // `{expr}` closures DO receive their captures.
           if self.in_event_handler_closure
             && is_mutable
             && (written.contains(&sym)
-              || self.is_reactive_template_mutable(sym))
+              || self.is_reactive_template_mutable(sym)
+              || self.handler_state_vars.contains(&sym))
           {
-            seen.push(sym);
+            seen.insert(sym);
 
             continue;
           }
 
           captures.push((sym, local.ty_id, is_mutable));
-          seen.push(sym);
+          seen.insert(sym);
         }
       }
     }
 
-    captures
+    (captures, written)
   }
 
   /// The outer-local symbols `[body_start, body_end)` writes — a plain
@@ -8387,6 +8568,23 @@ impl<'a> Executor<'a> {
             note(sym, &mut written);
           }
         }
+        // Field write through a receiver chain (`todos[i].done = v`):
+        // the target ends at a `.`, so the cases above miss it. Walk
+        // back to the root binding, else the array/struct is captured
+        // by copy and the mutation is lost.
+        Token::Eq
+        | Token::PlusEq
+        | Token::MinusEq
+        | Token::StarEq
+        | Token::SlashEq
+        | Token::PercentEq
+          if idx > body_start
+            && self.tree.nodes[idx - 1].token == Token::Dot =>
+        {
+          if let Some(sym) = self.assign_target_root(idx - 1, body_start) {
+            note(sym, &mut written);
+          }
+        }
         // `recv.push(…)` / `recv.pop(…)` realloc the array in place.
         Token::Dot
           if idx >= body_start + 2
@@ -8396,7 +8594,7 @@ impl<'a> Executor<'a> {
           let is_mutator = matches!(
             self.node_value(idx - 1),
             Some(NodeValue::Symbol(method))
-              if matches!(self.interner.get(method), "push" | "pop")
+              if matches!(self.interner.get(method), "push" | "pop" | "remove")
           );
 
           if is_mutator
@@ -8410,6 +8608,71 @@ impl<'a> Executor<'a> {
     }
 
     written
+  }
+
+  /// Walk an assignment target's postorder subtree — ending at
+  /// `end_idx`, the node just before the `=` — back to its root
+  /// binding, stepping over `.field` accesses and `[index]` bracket
+  /// pairs. `p.field`, `arr[i]`, and `arr[i].field` all resolve to
+  /// their base ident; `None` for a non-ident base (`f()[i].x`).
+  fn assign_target_root(
+    &self,
+    end_idx: usize,
+    body_start: usize,
+  ) -> Option<Symbol> {
+    let mut probe = end_idx;
+
+    loop {
+      match self.tree.nodes[probe].token {
+        Token::Ident => {
+          return match self.node_value(probe) {
+            Some(NodeValue::Symbol(sym)) => Some(sym),
+            _ => None,
+          };
+        }
+        // `recv.field` — the field ident sits at `probe - 1`, so the
+        // receiver's last node is at `probe - 2`.
+        Token::Dot => {
+          if probe < body_start + 2 {
+            return None;
+          }
+
+          probe -= 2;
+        }
+        // `recv[index]` — skip the matching bracket pair; the
+        // receiver's last node sits just before the `[`.
+        Token::RBracket => {
+          let mut depth = 0usize;
+
+          loop {
+            match self.tree.nodes[probe].token {
+              Token::RBracket => depth += 1,
+              Token::LBracket => {
+                depth -= 1;
+
+                if depth == 0 {
+                  break;
+                }
+              }
+              _ => {}
+            }
+
+            if probe == body_start {
+              return None;
+            }
+
+            probe -= 1;
+          }
+
+          if probe == body_start {
+            return None;
+          }
+
+          probe -= 1;
+        }
+        _ => return None,
+      }
+    }
   }
 
   /// Executes a closure expression: `fn(params) { body }`
@@ -8583,6 +8846,14 @@ impl<'a> Executor<'a> {
       if let Ty::Fun(fun_ty_id) = ann
         && let Some(fun_ty) = self.ty_checker.ty_table.fun(&fun_ty_id).copied()
       {
+        // A `Fn`-typed local (`imu add: Fn() = fn() …`) is a declared
+        // callback. Lower it like an event handler so a reactive
+        // mutable it writes stays free (read through its cell), not
+        // captured by value — that keeps it a bare fn the dispatcher
+        // can call by name as a component prop, and avoids a stale
+        // captured snapshot.
+        self.in_event_handler_closure = true;
+
         let ann_params = self.ty_checker.ty_table.fun_params(&fun_ty).to_vec();
 
         // Unify each param type pairwise.
@@ -8667,25 +8938,41 @@ impl<'a> Executor<'a> {
 
     // -- 3. Capture analysis ---------------------------------
 
-    let captures =
+    let (captures, written) =
       self.identify_captures(body_start_idx, body_end_idx, &params);
 
-    // The event-handler flag is consumed exactly once — by this
-    // closure's own capture analysis. Clear it before executing
-    // the body so a nested `.map` / `{expr}` closure keeps its
-    // (legitimately runtime-invoked) captures.
-    self.in_event_handler_closure = false;
-
-    // -- 4. Build combined params: captures + user params ----
-
-    let capture_count = captures.len() as u32;
-    let mut combined_params = Vec::with_capacity(captures.len() + params.len());
-
-    for (name, ty_id, _is_mutable) in &captures {
-      combined_params.push((*name, *ty_id));
+    // Record the outer mutables this handler writes so the template
+    // reserves a state cell for each. A mutable touched only in
+    // handlers (`mut text` behind an `@input`) would otherwise get
+    // no slot, and the write/read would land out of bounds.
+    for sym in written {
+      if self
+        .lookup_local(sym)
+        .is_some_and(|l| l.mutability == Mutability::Yes)
+      {
+        self.handler_state_vars.insert(sym);
+      }
     }
 
-    combined_params.extend_from_slice(&params);
+    // Clear the flag before the body so a nested `.map` / `{expr}`
+    // closure keeps its captures.
+    self.in_event_handler_closure = false;
+
+    // -- 4. Build combined params: user params + env (env-last) --
+    //
+    // Captures are NOT params. A capturing closure takes the user
+    // params plus one synthetic env pointer (the box
+    // `{ code_ptr, cap_0, … }`); a non-capturing one stays a bare
+    // pointer. Env-LAST keeps the codegen prologue positional.
+
+    let capture_count = captures.len() as u32;
+    let mut combined_params = params.clone();
+
+    if capture_count > 0 {
+      let env_sym = self.interner.intern("__closure_env__");
+
+      combined_params.push((env_sym, self.ty_checker.int_type()));
+    }
 
     // -- 5. Generate unique closure name ---------------------
 
@@ -8739,6 +9026,7 @@ impl<'a> Executor<'a> {
       pubness: Pubness::No,
       type_params: Vec::new(),
       type_param_bounds: Vec::new(),
+      bare_fn_param_mask: 0,
       return_type_args: Vec::new(),
       self_kind: SelfKind::None,
       owning_pack: None,
@@ -8802,51 +9090,63 @@ impl<'a> Executor<'a> {
     self.push_scope();
 
     for (i, (pname, pty)) in combined_params.iter().enumerate() {
-      // For captured closure variables, reuse the outer
-      // ClosureValue so resolve_closure_call works inside
-      // the closure body. Regular params get Value::Runtime.
-      let value_id = if (i as u32) < capture_count {
-        self
-          .locals
-          .iter()
-          .rev()
-          .find(|l| l.name == *pname)
-          .filter(|l| {
-            let vi = l.value_id.0 as usize;
-
-            vi < self.values.kinds.len()
-              && matches!(self.values.kinds[vi], Value::Closure)
-          })
-          .map(|l| l.value_id)
-          .unwrap_or_else(|| self.values.store_runtime(i as u32))
-      } else {
-        self.values.store_runtime(i as u32)
-      };
-
-      // Captured mut variables retain their mutability
-      // inside the closure so `count -= 1` works.
-      let param_mutability = if (i as u32) < capture_count {
-        captures
-          .get(i)
-          .filter(|(_, _, is_mut)| *is_mut)
-          .map(|_| Mutability::Yes)
-          .unwrap_or(Mutability::No)
-      } else {
-        Mutability::No
-      };
+      let value_id = self.values.store_runtime(i as u32);
 
       self.push_local(Local {
         name: *pname,
         ty_id: *pty,
         value_id,
         pubness: Pubness::No,
-        mutability: param_mutability,
+        mutability: Mutability::No,
         sir_value: None,
         local_kind: LocalKind::Parameter,
         auto_drop: AutoDrop::No,
         owning_pack: None,
         span: Span::ZERO,
       });
+
+      if let Some(frame) = self.scope_stack.last_mut() {
+        frame.count += 1;
+      }
+    }
+
+    // Bring each captured name into scope and mark it a capture:
+    // a reference in the body lowers to `Load Capture(i)`, which
+    // reads `[env + 8 + 8*i]`. Saved/restored so a nested closure
+    // sees only its own captures. A captured `mut` stays mutable —
+    // its env copy is mutated locally (by-value capture).
+    let saved_captures = std::mem::take(&mut self.active_closure_captures);
+
+    for (i, (cname, cty, is_mut)) in captures.iter().enumerate() {
+      let dst = ValueId(self.sir.next_value_id);
+
+      self.sir.next_value_id += 1;
+
+      let cap_sir = self.sir.emit(Insn::Load {
+        dst,
+        src: LoadSource::Capture(i as u32),
+        ty_id: *cty,
+      });
+      let value_id = self.values.store_runtime(cap_sir.0);
+
+      self.push_local(Local {
+        name: *cname,
+        ty_id: *cty,
+        value_id,
+        pubness: Pubness::No,
+        mutability: if *is_mut {
+          Mutability::Yes
+        } else {
+          Mutability::No
+        },
+        sir_value: Some(cap_sir),
+        local_kind: LocalKind::Variable,
+        auto_drop: AutoDrop::No,
+        owning_pack: None,
+        span: Span::ZERO,
+      });
+
+      self.active_closure_captures.insert(*cname, i as u32);
 
       if let Some(frame) = self.scope_stack.last_mut() {
         frame.count += 1;
@@ -8946,6 +9246,8 @@ impl<'a> Executor<'a> {
 
     // -- 11. Tear down ---------------------------------------
 
+    self.active_closure_captures = saved_captures;
+
     self.pop_scope(); // Body scope.
     self.pop_scope(); // Param scope.
 
@@ -9012,20 +9314,20 @@ impl<'a> Executor<'a> {
 
     let is_capturing = !capture_infos.is_empty();
 
+    // Snapshot before `capture_infos` is moved into the `ClosureValue`.
+    let capture_sirs: Vec<ValueId> =
+      capture_infos.iter().map(|c| c.sir_value).collect();
+
     let closure_val = self.values.store_closure(ClosureValue {
       fun_name: closure_name,
       captures: capture_infos,
     });
 
-    // A non-capturing closure is a plain code pointer, so
-    // materialize its address — it can then flow into an FFI
-    // / binding like any `Fn()` value. A capturing closure
-    // has an environment a bare pointer cannot carry; keep
-    // the sentinel so a devirtualizable / monomorphizable
-    // site still works, and let the real-pointer use sites
-    // raise `CapturingClosureAsFnPointer` instead.
+    // A capturing closure is a first-class boxed value (tagged
+    // pointer to `{ code_ptr, cap_0, … }`); a non-capturing one
+    // stays a bare code pointer.
     let closure_sir = if is_capturing {
-      ValueId(u32::MAX)
+      self.emit_make_closure(closure_name, capture_sirs)
     } else {
       self.emit_fn_addr(closure_name)
     };
@@ -9622,6 +9924,7 @@ impl<'a> Executor<'a> {
         pubness,
         type_params: self.type_params.iter().map(|(_, ty)| *ty).collect(),
         type_param_bounds: self.collect_type_param_bounds(),
+        bare_fn_param_mask: 0,
         return_type_args: return_type_args
           .iter()
           .map(|t| self.ty_checker.resolve_ty(*t))
@@ -9783,6 +10086,7 @@ impl<'a> Executor<'a> {
         pubness,
         type_params: self.type_params.iter().map(|(_, ty)| *ty).collect(),
         type_param_bounds: self.collect_type_param_bounds(),
+        bare_fn_param_mask: 0,
         return_type_args: return_type_args
           .iter()
           .map(|t| self.ty_checker.resolve_ty(*t))
@@ -9822,6 +10126,7 @@ impl<'a> Executor<'a> {
       pubness,
       type_params: self.type_params.iter().map(|(_, ty)| *ty).collect(),
       type_param_bounds: self.collect_type_param_bounds(),
+      bare_fn_param_mask: 0,
       return_type_args: return_type_args
         .iter()
         .map(|t| self.ty_checker.resolve_ty(*t))
@@ -10401,7 +10706,13 @@ impl<'a> Executor<'a> {
         Token::SelfLower => return Some(Symbol::SELF_LOWER),
         Token::Ident => {
           return match self.node_value(recv_idx) {
-            Some(NodeValue::Symbol(sym)) => Some(sym),
+            // `t.field = …` in a list-item handler: `t` is the firing
+            // row (`todos[zo_event_row()]`), so the mutable root for
+            // the write is the list, not the non-local item param.
+            Some(NodeValue::Symbol(sym)) => match self.list_item_self {
+              Some((item, items)) if sym == item => Some(items),
+              _ => Some(sym),
+            },
             _ => None,
           };
         }
@@ -11061,6 +11372,7 @@ impl<'a> Executor<'a> {
             array: recv_sir,
             index: idx_dst,
             ty_id: elem_ty,
+            owner: None,
           });
         } else {
           self.sir.emit(Insn::TupleIndex {
@@ -11714,6 +12026,7 @@ impl<'a> Executor<'a> {
       pubness,
       type_params: self.type_params.iter().map(|(_, ty)| *ty).collect(),
       type_param_bounds: self.collect_type_param_bounds(),
+      bare_fn_param_mask: 0,
       return_type_args: type_args
         .iter()
         .map(|t| self.ty_checker.resolve_ty(*t))
@@ -12080,6 +12393,28 @@ impl<'a> Executor<'a> {
               // coercion in subsequent code, surfacing as
               // phantom `TypeMismatch` errors at unrelated
               // spans (often across preload pack boundaries).
+              // A closure bound to an `Fn`-typed field is a
+              // callback (`on_click = fn() => todos[i].x = …`).
+              // Lower it like an event handler so a reactive
+              // template mutable it writes stays FREE — reached
+              // through its state cell — instead of captured by
+              // value. Capturing the reactive list would store a
+              // stale heap pointer the dispatched closure then
+              // dereferences (a crash once the list reallocates).
+              let field_is_fn = field_idx
+                .map(|fi| {
+                  matches!(
+                    self.ty_checker.resolve_ty(field_defs[fi].ty_id),
+                    Ty::Fun(_)
+                  )
+                })
+                .unwrap_or(false);
+              let saved_event_ctx = self.in_event_handler_closure;
+
+              if field_is_fn {
+                self.in_event_handler_closure = true;
+              }
+
               let expr_start = idx;
               let mut depth: i32 = 0;
 
@@ -12122,6 +12457,8 @@ impl<'a> Executor<'a> {
                 self.execute_node(&node, idx);
                 idx += 1;
               }
+
+              self.in_event_handler_closure = saved_event_ctx;
 
               if idx > expr_start
                 && let Some(sir_val) = self.sir_values.pop()
@@ -12779,6 +13116,7 @@ impl<'a> Executor<'a> {
         pubness,
         type_params: vec![],
         type_param_bounds: Vec::new(),
+        bare_fn_param_mask: 0,
         return_type_args: vec![],
         self_kind: SelfKind::None,
         owning_pack: self.top_pack,
@@ -13007,6 +13345,7 @@ impl<'a> Executor<'a> {
       pubness,
       type_params: vec![],
       type_param_bounds: Vec::new(),
+      bare_fn_param_mask: 0,
       return_type_args: vec![],
       self_kind: SelfKind::None,
       owning_pack: self.top_pack,
@@ -13226,6 +13565,7 @@ impl<'a> Executor<'a> {
       array: arr_load_b,
       index: i_load_b,
       ty_id: elem_ty,
+      owner: None,
     });
 
     // elem_json = elem_builder(elem)
@@ -15425,7 +15765,7 @@ impl<'a> Executor<'a> {
       // ships as an `apply []$T { ... }` body in
       // `core/arr.zo` and falls through to the generic
       // dispatch below.
-      if ms == "push" || ms == "pop" {
+      if ms == "push" || ms == "pop" || ms == "remove" {
         return true;
       }
     }
@@ -15964,34 +16304,9 @@ impl<'a> Executor<'a> {
     arg_types.reverse();
     args.reverse();
 
-    // A capturing closure can't become a bare function
-    // pointer. A non-generic method never monomorphizes a
-    // closure argument into a direct call, so a `Fn()`-typed
-    // param treats the argument as a real address — reject a
-    // capturing closure with a clear diagnostic rather than
-    // forwarding the silent sentinel. (`self` is params[0],
-    // so explicit arg `i` maps to `func.params[i + 1]`.)
-    if func.type_params.is_empty() {
-      for (i, arg) in args.iter().enumerate() {
-        let Some((_, param_ty)) = func.params.get(i + 1) else {
-          continue;
-        };
-
-        if matches!(self.ty_checker.kind_of(*param_ty), Ty::Fun(_))
-          && self.is_capturing_closure(*arg)
-        {
-          let arg_node = lparen_idx + 1 + i * 2;
-          let span = self
-            .tree
-            .spans
-            .get(arg_node)
-            .copied()
-            .unwrap_or(self.tree.spans[lparen_idx]);
-
-          self.report(ErrorKind::CapturingClosureAsFnPointer, span);
-        }
-      }
-    }
+    // A capturing closure is now a first-class boxed value, so it
+    // passes where a `Fn()` param is expected — it flows as the
+    // tagged box and is invoked through `CallIndirect`.
 
     // Pop receiver (self) — it's before the explicit
     // args on the stack.
@@ -16239,7 +16554,23 @@ impl<'a> Executor<'a> {
       (sym, new_return)
     };
 
-    // Emit call.
+    // Receiver is `func.params[0]`, so explicit arg `i` binds
+    // `func.params[i + 1]`. A capturing closure bound to a
+    // parameter that forwards into a C-ABI external (e.g.
+    // `Pool::run`'s `task`, which feeds `zo_pool_spawn`) can't
+    // become the bare function pointer the runtime calls — it
+    // owns a heap environment. Reject with a clear diagnostic
+    // rather than mislowering to a misaligned address. Runs for
+    // every method call (the generic `'mono` block above breaks
+    // out before this for non-generic methods).
+    for (i, arg) in args.iter().enumerate() {
+      if func.bare_fn_param_mask & (1u64 << (i + 1)) != 0
+        && self.is_capturing_closure(*arg)
+      {
+        self.report_capturing_closure_arg(i, lparen_idx);
+      }
+    }
+
     let dst = ValueId(self.sir.next_value_id);
     self.sir.next_value_id += 1;
 
@@ -16439,6 +16770,40 @@ impl<'a> Executor<'a> {
     self.value_stack.push(rid);
     self.ty_stack.push(elem_ty);
     self.sir_values.push(sv);
+  }
+
+  /// Executes `arr.remove(index)` — emits `ArrayRemove` SIR.
+  /// Stack: [..., receiver, index]. One explicit arg (the index).
+  fn execute_array_remove(
+    &mut self,
+    lparen_idx: usize,
+    rparen_idx: usize,
+    owner: Option<Symbol>,
+  ) {
+    let has_content = lparen_idx + 1 < rparen_idx;
+
+    if !has_content {
+      let span = self.tree.spans[rparen_idx];
+
+      self.report(ErrorKind::ArgumentCountMismatch, span);
+
+      return;
+    }
+
+    let Some((_idx, _idx_ty, idx_sir)) = self.pop_stack_triple() else {
+      return;
+    };
+    let Some((_arr, arr_ty, arr_sir)) = self.pop_stack_triple() else {
+      return;
+    };
+    let elem_ty = self.array_elem_ty(arr_ty);
+
+    self.sir.emit(Insn::ArrayRemove {
+      array: arr_sir,
+      index: idx_sir,
+      ty_id: elem_ty,
+      owner,
+    });
   }
 
   /// Executes `tx.send(value)` — emits `ChannelSend` SIR.
@@ -19815,6 +20180,7 @@ impl<'a> Executor<'a> {
       array: arr_load2_sir,
       index: idx_load2_sir,
       ty_id: elem_ty,
+      owner: None,
     });
 
     self.sir.emit(Insn::Store {
@@ -20014,6 +20380,7 @@ impl<'a> Executor<'a> {
         array,
         index,
         ty_id,
+        ..
       }) = self.sir.instructions.last()
       {
         let old_val = *dst;
@@ -22010,6 +22377,17 @@ impl<'a> Executor<'a> {
 
                 return;
               }
+
+              if ms == "remove" {
+                let owner = self
+                  .dot_method_recv_ty
+                  .get(&method_idx)
+                  .and_then(|(_, sym)| *sym);
+
+                self.execute_array_remove(lparen_idx, rparen_idx, owner);
+
+                return;
+              }
             }
 
             // Channel built-in methods: `tx.send(value)` /
@@ -22414,6 +22792,41 @@ impl<'a> Executor<'a> {
       self.resolve_closure_call(fun_name)
     };
 
+    // A CAPTURING closure is a first-class boxed value (env-last
+    // ABI). Its captures live in the env box, not in prepended
+    // params, so route the call through the box pointer
+    // (`CallIndirect`) instead of the obsolete capture-prepend
+    // path below. The local holds the box; the `Fn` signature
+    // gives the user-param arity.
+    if capture_count > 0 {
+      let fn_sig = self.lookup_local(fun_name).and_then(|l| {
+        match self.ty_checker.resolve_ty(l.ty_id) {
+          Ty::Fun(fid) => self.ty_checker.ty_table.fun(&fid).map(|ft| {
+            (
+              self.ty_checker.ty_table.fun_params(ft).to_vec(),
+              ft.return_ty,
+            )
+          }),
+          _ => None,
+        }
+      });
+
+      if let Some((param_tys, return_ty)) = fn_sig {
+        let arg_count = self.count_call_args(lparen_idx, rparen_idx);
+
+        self.execute_indirect_call(IndirectCall {
+          callee_local: fun_name,
+          arg_count,
+          param_tys,
+          return_ty,
+          lparen_idx,
+          rparen_idx,
+        });
+
+        return;
+      }
+    }
+
     if let Some(func) = func {
       // Count arguments by commas at depth 0; a trailing
       // comma closes the last arg rather than adding one.
@@ -22467,6 +22880,36 @@ impl<'a> Executor<'a> {
       args.reverse();
       arg_types.reverse();
       arg_sirs.reverse();
+
+      // An FFI declaration is a C-ABI boundary (registered as an
+      // `Intrinsic` `FunDef`). A `Fn` value handed to one is
+      // forced to a bare function pointer, so:
+      //   - a `Fn`-typed parameter forwarded here taints its
+      //     `(function, index)` — every call site of that wrapper
+      //     (e.g. `Pool::run` feeding `zo_pool_spawn`) then
+      //     rejects capturing closures;
+      //   - a directly-passed capturing closure is rejected now.
+      // A free function has no receiver, so arg `i` binds
+      // `func.params[i]`.
+      let callee_is_ffi = matches!(func.kind, FunctionKind::Intrinsic);
+
+      for (i, arg) in args.iter().enumerate() {
+        if callee_is_ffi
+          && let Some(&(origin_fn, origin_idx)) =
+            self.fn_typed_param_loads.get(arg)
+          && let Some(FunIdx(fi)) = self.fun_by_name.get(origin_fn)
+        {
+          self.funs[fi as usize].bare_fn_param_mask |= 1u64 << origin_idx;
+        }
+
+        let bare = func.bare_fn_param_mask & (1u64 << i) != 0;
+        let rejected =
+          (callee_is_ffi || bare) && self.is_capturing_closure(*arg);
+
+        if rejected {
+          self.report_capturing_closure_arg(i, lparen_idx);
+        }
+      }
 
       // For closures, prepend capture values before user args.
       // By-copy: use the SIR values stored at closure
@@ -23274,9 +23717,16 @@ impl<'a> Executor<'a> {
       .map(|l| l.ty_id)
       .unwrap_or(return_ty);
 
+    // The callee may itself be a captured closure (e.g. a closure
+    // calling a closure it closed over) — read it from the env box.
+    let callee_src = match self.active_closure_captures.get(&callee_local) {
+      Some(&cap_idx) => LoadSource::Capture(cap_idx),
+      None => LoadSource::Local(callee_local),
+    };
+
     let callee = self.sir.emit(Insn::Load {
       dst: callee_dst,
-      src: LoadSource::Local(callee_local),
+      src: callee_src,
       ty_id: callee_ty,
     });
 
@@ -25370,7 +25820,8 @@ impl<'a> Executor<'a> {
 
           self.template_interp_counter += 1;
 
-          let captures = self.identify_captures(idx, close_idx, &[]);
+          let (captures, _written) =
+            self.identify_captures(idx, close_idx, &[]);
           let all_captures_immutable =
             captures.iter().all(|(_, _, is_mut)| !is_mut);
           let capture_count = captures.len() as u32;
@@ -25511,6 +25962,7 @@ impl<'a> Executor<'a> {
             pubness: Pubness::No,
             type_params: Vec::new(),
             type_param_bounds: Vec::new(),
+            bare_fn_param_mask: 0,
             return_type_args: Vec::new(),
             self_kind: SelfKind::None,
             owning_pack: None,
@@ -25675,6 +26127,15 @@ impl<'a> Executor<'a> {
     // prefix like "clicked " would be merged into the
     // binding's text and clobbered on every update.
     let mut bindings = std::mem::take(&mut self.template_bindings);
+
+    // Carry every event-handler-written mutable so codegen
+    // reserves a state cell for it — including ones no binding
+    // displays. A var already covered by a text/attr/list binding
+    // maps to its existing slot (the codegen lookup is
+    // idempotent), so the duplicate is harmless. Drained, not
+    // copied, so one template's handler-written mutables don't
+    // leak into the next template's `state_vars`.
+    bindings.state_vars = self.handler_state_vars.drain().collect();
 
     if !commands.is_empty() {
       let bound_indices: Vec<usize> = bindings
@@ -26774,14 +27235,42 @@ impl<'a> Executor<'a> {
 
     walk += 1;
 
-    // Skip optional `: type` on the param — for `fn(t)`
-    // (no annotation), the next token is `)`. For
-    // `fn(t: str)`, it's `str` (a type token), then `)`.
-    if nodes[walk].token != Token::RParen {
+    // Skip an optional `: type` on the first param — for `fn(t)` the
+    // next token is `)` or `,`; for `fn(t: str)` it's the type, then
+    // `)` or `,`.
+    while walk < close_idx
+      && nodes[walk].token != Token::RParen
+      && nodes[walk].token != Token::Comma
+    {
       walk += 1;
     }
 
-    if nodes[walk].token != Token::RParen {
+    // Optional second param `fn(t, i)` — the captured map index a
+    // per-row handler reads via `zo_event_row` (`… todos[i] …`).
+    let index_param = if walk < close_idx && nodes[walk].token == Token::Comma {
+      walk += 1;
+
+      let captured = match nodes.get(walk).map(|n| n.token) {
+        Some(Token::Ident) => match self.node_value(walk) {
+          Some(NodeValue::Symbol(s)) => Some(s),
+          _ => None,
+        },
+        _ => None,
+      };
+
+      walk += 1;
+
+      // Skip its optional `: type` up to `)`.
+      while walk < close_idx && nodes[walk].token != Token::RParen {
+        walk += 1;
+      }
+
+      captured
+    } else {
+      None
+    };
+
+    if walk >= close_idx || nodes[walk].token != Token::RParen {
       return ListItemBinding::NotAList;
     }
 
@@ -26811,14 +27300,26 @@ impl<'a> Executor<'a> {
     let prop_map = HashMap::default();
     let prop_handlers = HashMap::default();
 
-    match self.build_item_recipe(
+    // An inline `@click={fn() => …}` handler reads the firing row:
+    // `t.field` maps to `todos[zo_event_row()].field`, and a captured
+    // map index `i` reads `zo_event_row` directly. Scope both to the
+    // recipe build so they never leak into ordinary closures.
+    self.list_item_index_param = index_param;
+    self.list_item_self = Some((item_param, items_var));
+
+    let built = self.build_item_recipe(
       walk,
       body_end,
       item_param,
       &field_names,
       &prop_map,
       &prop_handlers,
-    ) {
+    );
+
+    self.list_item_index_param = None;
+    self.list_item_self = None;
+
+    match built {
       Ok(recipe) => ListItemBinding::Lowered(items_var, recipe),
       Err(node) => ListItemBinding::Unsupported(self.tree.spans[node]),
     }
@@ -26916,6 +27417,51 @@ impl<'a> Executor<'a> {
               attrs: Vec::new(),
             });
             idx += 3;
+          } else if idx + 6 < end
+            && self.tree.nodes[idx + 1].token == Token::Ident
+            && self.tree.nodes[idx + 2].token == Token::At
+            && self.tree.nodes[idx + 4].token == Token::Eq
+            && self.tree.nodes[idx + 5].token == Token::LBrace
+            && self.tree.nodes[idx + 6].token == Token::Fn
+          {
+            // `<tag @event={fn() => …}>` — an inline handler on a
+            // list-item control. Synthesize it now (the closure body
+            // lowers here, a captured map index `i` reading
+            // `zo_event_row`); the runtime dispatches each row's
+            // control to it.
+            //   At Ident(event) Eq LBrace Fn(…) RBrace RAngle
+            let tag = self.recipe_element_tag(idx + 1)?;
+
+            let Some(NodeValue::Symbol(event_sym)) = self.node_value(idx + 3)
+            else {
+              return Err(idx + 3);
+            };
+
+            let mut k = idx + 6;
+            let handler = self.closure_attr_handler_name(&mut k);
+
+            if k + 1 >= end
+              || self.tree.nodes[k].token != Token::RBrace
+              || self.tree.nodes[k + 1].token != Token::RAngle
+            {
+              return Err(idx + 6);
+            }
+
+            let event_kind = zo_ui_protocol::EventKind::from_name(
+              self.interner.get(event_sym),
+            )
+            .unwrap_or(zo_ui_protocol::EventKind::Click);
+
+            recipe.push(ListItemCmd::Element {
+              tag,
+              attrs: Vec::new(),
+            });
+            recipe.push(ListItemCmd::Event {
+              event_kind,
+              handler,
+            });
+
+            idx = k + 2;
           } else if idx + 8 < end
             && self.tree.nodes[idx + 1].token == Token::Ident
             && self.tree.nodes[idx + 2].token == Token::At
@@ -27049,9 +27595,145 @@ impl<'a> Executor<'a> {
             // The component is the whole map body — its remaining
             // `>` / `</Comp>` close tokens need no recipe output.
             idx = end;
+          } else if idx + 1 < end
+            && self.tree.nodes[idx + 1].token == Token::Ident
+          {
+            // A general attributed element — any mix of static attrs
+            // (`class="…"`), item-field-bound attrs (`checked={delete}`)
+            // and `@event={callback}`, self-closing or not. The simpler
+            // branches above stay as fast paths for bare and
+            // single-event tags; this one reuses the same `Attr`
+            // builders and `prop_map` / `prop_handlers` they do, so a
+            // row control lowers identically whether it stands alone or
+            // sits among other attributes.
+            let tag = self.recipe_element_tag(idx + 1)?;
+            let mut attrs: Vec<zo_ui_protocol::Attr> = Vec::new();
+            let mut events: Vec<ListItemCmd> = Vec::new();
+            let mut self_closing = false;
+            let mut a = idx + 2;
+
+            loop {
+              if a >= end {
+                return Err(idx);
+              }
+
+              match self.tree.nodes[a].token {
+                Token::RAngle => {
+                  a += 1;
+                  break;
+                }
+                Token::Slash2 => {
+                  self_closing = true;
+                  a += 1;
+                  if a < end && self.tree.nodes[a].token == Token::RAngle {
+                    a += 1;
+                  }
+                  break;
+                }
+                // `@event={callback}` — bound to a parent-captured
+                // handler prop (`prop_handlers`) or to the item's own
+                // closure field (`prop_map`), in which case each row
+                // dispatches its own stored callback.
+                Token::At => {
+                  if a + 5 >= end
+                    || self.tree.nodes[a + 1].token != Token::Ident
+                    || self.tree.nodes[a + 2].token != Token::Eq
+                    || self.tree.nodes[a + 3].token != Token::LBrace
+                    || self.tree.nodes[a + 4].token != Token::Ident
+                    || self.tree.nodes[a + 5].token != Token::RBrace
+                  {
+                    return Err(a);
+                  }
+
+                  let Some(NodeValue::Symbol(event_sym)) =
+                    self.node_value(a + 1)
+                  else {
+                    return Err(a + 1);
+                  };
+                  let Some(NodeValue::Symbol(param)) = self.node_value(a + 4)
+                  else {
+                    return Err(a + 4);
+                  };
+
+                  let event_kind = zo_ui_protocol::EventKind::from_name(
+                    self.interner.get(event_sym),
+                  )
+                  .unwrap_or(zo_ui_protocol::EventKind::Click);
+
+                  let handler = if let Some(handler) = prop_handlers.get(&param)
+                  {
+                    handler.clone()
+                  } else if let Some(&field) = prop_map.get(&param) {
+                    zo_ui_protocol::list_item_closure_handler(field)
+                  } else {
+                    return Err(a + 4);
+                  };
+
+                  events.push(ListItemCmd::Event {
+                    event_kind,
+                    handler,
+                  });
+                  a += 6;
+                }
+                Token::Ident => {
+                  let Some(NodeValue::Symbol(name_sym)) = self.node_value(a)
+                  else {
+                    return Err(a);
+                  };
+                  let name = self.interner.get(name_sym).to_string();
+
+                  a += 1;
+
+                  if a < end && self.tree.nodes[a].token == Token::Eq {
+                    a += 1;
+                  }
+
+                  if a < end && self.tree.nodes[a].token == Token::String {
+                    let Some(NodeValue::Symbol(val_sym)) = self.node_value(a)
+                    else {
+                      return Err(a);
+                    };
+
+                    let raw = self.interner.get(val_sym).to_string();
+                    let value = self.normalise_attr_value(&name, raw);
+
+                    attrs.push(zo_ui_protocol::Attr::parse_prop(&name, &value));
+                    a += 1;
+                  } else if a + 2 < end
+                    && self.tree.nodes[a].token == Token::LBrace
+                    && self.tree.nodes[a + 1].token == Token::Ident
+                    && self.tree.nodes[a + 2].token == Token::RBrace
+                    && let Some(NodeValue::Symbol(param)) =
+                      self.node_value(a + 1)
+                    && let Some(&field) = prop_map.get(&param)
+                  {
+                    // `name={param}` bound to an item field
+                    // (`checked={delete}`) — carry the field index as a
+                    // sentinel value, swapped per row exactly as
+                    // `{item.field}` text is.
+                    attrs.push(zo_ui_protocol::Attr::str_prop(
+                      &name,
+                      &zo_ui_protocol::list_item_field_sentinel(field),
+                    ));
+
+                    a += 3;
+                  } else {
+                    return Err(a);
+                  }
+                }
+                _ => return Err(a),
+              }
+            }
+
+            recipe.push(ListItemCmd::Element { tag, attrs });
+            recipe.extend(events);
+
+            if self_closing {
+              recipe.push(ListItemCmd::EndElement);
+            }
+
+            idx = a;
           } else {
-            // An attributed non-component tag (`<li class=…>`):
-            // the recipe handles only a bare `<tag>`.
             return Err(idx);
           }
         }
@@ -27294,6 +27976,21 @@ impl<'a> Executor<'a> {
   }
 
   fn make_attr_from_local(&self, name: &str, sym: Symbol) -> Attr {
+    // A callback passed BY NAME — a top-level `fun` or a
+    // non-capturing fn-typed local closure (`on_click={add}`).
+    // Carry the function's dispatchable name as the prop value so
+    // the component body's `@event={param}` resolves it to the
+    // real handler, exactly as an inline `on_click={fn() => …}`
+    // does. Without this the symbol stringifies to empty (a
+    // function is not a `lookup_local`) and the callback is a
+    // dead no-op.
+    if let Some(handler) = self.prop_callback_name(sym) {
+      return Attr::Prop {
+        name: name.to_string(),
+        value: PropValue::Str(handler),
+      };
+    }
+
     let raw = self.resolve_local_for_template(sym);
     let value_str = self.normalise_attr_value(name, raw);
     let initial = PropValue::parse(&value_str);
@@ -27310,6 +28007,39 @@ impl<'a> Executor<'a> {
         value: initial,
       }
     }
+  }
+
+  /// The dispatchable handler name when `sym` names a callback
+  /// passed by reference, or `None` for any other symbol.
+  ///
+  /// A bare function pointer is what the event dispatcher calls,
+  /// so only callbacks that ARE one qualify: a top-level `fun`,
+  /// or a non-capturing fn-typed local closure. A *capturing*
+  /// closure owns a heap environment a bare-name dispatch can't
+  /// supply — it is not resolved here (the per-row stored-closure
+  /// path handles those via the tagged box).
+  fn prop_callback_name(&self, sym: Symbol) -> Option<String> {
+    // A local shadows a function. A fn-typed local holding a
+    // non-capturing closure dispatches by its lowered name; any
+    // other local is data, not a callback.
+    if let Some(local) = self.lookup_local(sym) {
+      // A non-capturing closure dispatches by its lowered name; a
+      // capturing one owns an environment a bare-name dispatch
+      // can't supply, and a non-closure local is data, not a
+      // callback.
+      return self.values.closure_of(local.value_id).and_then(|cv| {
+        cv.captures
+          .is_empty()
+          .then(|| self.interner.get(cv.fun_name).to_string())
+      });
+    }
+
+    // A top-level function referenced by name.
+    if self.has_fun(sym) {
+      return Some(self.interner.get(sym).to_string());
+    }
+
+    None
   }
 
   /// Resolve a `Token::InterpString` template attribute value

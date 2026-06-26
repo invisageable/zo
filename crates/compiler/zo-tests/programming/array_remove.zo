@@ -1,0 +1,37 @@
+-- tests-run-pass: `[]T.remove(idx)` on a non-reactive heap array —
+-- shift the tail down one slot and decrement len. The reactive
+-- list-render path uses the same method but routes to the runtime
+-- (removing the firing row); this exercises the plain heap path.
+-- @cmd — zo run array_remove.zo
+
+fun main() {
+  mut xs: []int = [10, 20, 30, 40];
+
+  -- remove the middle element (index 1 = 20).
+  xs.remove(1);
+
+  for x := xs {
+    showln(x);
+  }
+
+  -- remove the new first element (index 0 = 10).
+  xs.remove(0);
+
+  showln("--");
+
+  for x := xs {
+    showln(x);
+  }
+
+  showln("DONE");
+  flush();
+}
+
+-- EXPECTED OUTPUT:
+-- 10
+-- 30
+-- 40
+-- --
+-- 30
+-- 40
+-- DONE

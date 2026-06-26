@@ -830,6 +830,7 @@ mod tests {
       computed: Vec::new(),
       list: Vec::new(),
       conditional: Vec::new(),
+      state_vars: Vec::new(),
     };
 
     let js = ReactiveJs::new(&sir, &interner)
@@ -909,6 +910,7 @@ mod tests {
         },
       )],
       conditional: Vec::new(),
+      state_vars: Vec::new(),
     };
 
     let js = ReactiveJs::new(&sir, &interner)

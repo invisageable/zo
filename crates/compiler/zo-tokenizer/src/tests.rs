@@ -879,3 +879,42 @@ fn test_template_fat_arrow_inside_interp() {
     ],
   );
 }
+
+#[test]
+fn test_template_self_close_outermost_in_interp() {
+  assert_tokens_stream(
+    r#"imu view: </> ::= <ul>{x.map(fn(t) => <li />)}</ul>;"#,
+    &[
+      (Token::Imu, "imu"),
+      (Token::Ident, "view"),
+      (Token::Colon, ":"),
+      (Token::TemplateType, "</>"),
+      (Token::TemplateAssign, "::="),
+      (Token::LAngle, "<"),
+      (Token::Ident, "ul"),
+      (Token::RAngle, ">"),
+      (Token::LBrace, "{"),
+      (Token::Ident, "x"),
+      (Token::Dot, "."),
+      (Token::Ident, "map"),
+      (Token::LParen, "("),
+      (Token::Fn, "fn"),
+      (Token::LParen, "("),
+      (Token::Ident, "t"),
+      (Token::RParen, ")"),
+      (Token::FatArrow, "=>"),
+      (Token::LAngle, "<"),
+      (Token::Ident, "li"),
+      (Token::Slash2, "/"),
+      (Token::RAngle, ">"),
+      (Token::RParen, ")"),
+      (Token::RBrace, "}"),
+      (Token::LAngle, "<"),
+      (Token::Slash2, "/"),
+      (Token::Ident, "ul"),
+      (Token::RAngle, ">"),
+      (Token::Semicolon, ";"),
+      (Token::Eof, ""),
+    ],
+  );
+}

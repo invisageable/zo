@@ -3,36 +3,53 @@ load core::zsx::*;
 struct Todo {
   task: str,
   delete: bool,
-  on_click: Fn() -> unit,
+  on_click: Fn(),
 }
 
-fun todo(task: str, delete: bool, on_click: Fn() -> unit) -> </> {
+fun todo(task: str, delete: bool, on_click: Fn()) -> </> {
   return <li class="list-group-item">
     {task}
     <input type="checkbox" checked={delete} @change={on_click} />
   </li>;
 }
 
-fun noop() {}
-
-fun prompt(on_click: Fn() -> unit) -> </> {
+fun prompt(on_click: Fn(), on_input: Fn(Event)) -> </> {
   return <>
     <button type="button" @click={on_click}>Add</button>
-    <input type="text" />
+    <input type="text" @input={on_input} />
   </>;
 }
 
 fun main() {
   mut todos: []Todo = [];
+  mut text: str = "";
+
+  imu on_input: Fn(Event) = fn(e) => text = e.value;
+
+  imu add: Fn() = fn() => {
+    imu index: int = todos.len;
+
+    todos.push(Todo {
+      task = text,
+      delete = false,
+      on_click = fn() => todos.remove(index),
+    });
+  };
 
   imu app: </> ::= <>
     <fieldset>
       <legend>Todo List:</legend>
       <ul>
-        {todos.map(fn(t) => <todo task={t.task} delete={t.delete} on_click={t.on_click}></todo>)}
+        {
+          todos.map(fn(todo) => <todo
+            task={todo.task}
+            delete={todo.delete}
+            on_click={todo.on_click}>
+          </todo>)
+        }
       </ul>
     </fieldset>
-    <prompt on_click={noop} />
+    <prompt on_click={add} on_input={on_input} />
   </>;
 
   #render app;

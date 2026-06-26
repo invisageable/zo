@@ -425,6 +425,7 @@ fn check_insn(insn: &Insn, idx: usize, ctx: &mut ValidatorCtx<'_>) {
     | Insn::ArrayLiteral { ty_id, .. }
     | Insn::ArrayIndex { ty_id, .. }
     | Insn::ArrayStore { ty_id, .. }
+    | Insn::ArrayRemove { ty_id, .. }
     | Insn::ArrayLen { ty_id, .. }
     | Insn::ArrayPush { ty_id, .. }
     | Insn::ArrayPop { ty_id, .. }
@@ -535,7 +536,8 @@ fn check_insn(insn: &Insn, idx: usize, ctx: &mut ValidatorCtx<'_>) {
     Insn::TestBegin { .. } | Insn::TestRun { .. } | Insn::TestSummary => {}
     // `FnAddr` carries no `TyId` (its result is always a
     // code pointer), so there is nothing to placeholder-check.
-    Insn::FnAddr { .. } => {}
+    // `MakeClosure` is likewise an 8-byte pointer value.
+    Insn::FnAddr { .. } | Insn::MakeClosure { .. } => {}
   }
 }
 
@@ -577,6 +579,7 @@ fn placeholder_context(insn: &Insn) -> &'static str {
     Insn::ArrayLiteral { .. } => "ArrayLiteral.ty_id",
     Insn::ArrayIndex { .. } => "ArrayIndex.ty_id",
     Insn::ArrayStore { .. } => "ArrayStore.ty_id",
+    Insn::ArrayRemove { .. } => "ArrayRemove.ty_id",
     Insn::ArrayLen { .. } => "ArrayLen.ty_id",
     Insn::ArrayPush { .. } => "ArrayPush.ty_id",
     Insn::ArrayPop { .. } => "ArrayPop.ty_id",

@@ -306,6 +306,10 @@ impl HandlerEvaluator {
                   .unwrap_or(Val::Unit)
               }
             }
+            // Closure-environment captures are read by compiled
+            // closure bodies, not this reactive-binding
+            // interpreter — no env is threaded here.
+            LoadSource::Capture(_) => Val::Unit,
           };
 
           self.regs.insert(dst.0, val);

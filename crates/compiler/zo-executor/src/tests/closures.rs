@@ -369,8 +369,8 @@ fn test_closure_multi_capture() {
 
         assert_eq!(
           params.len(),
-          3,
-          "expected 3 total params, got {}",
+          2,
+          "expected 2 params (x + env), got {}",
           params.len()
         );
       } else {
@@ -707,15 +707,6 @@ fn test_closure_call_uses_generated_name() {
   );
 }
 
-/// Passing a named function to a `Fn(T) -> R` parameter —
-/// `ho(direct)`. The Ident handler pushes a synthetic
-/// `Value::Closure` with zero captures, and the existing
-/// closure-param monomorphization pipeline (line ~10025 in
-/// executor.rs) creates `ho__cl<N>` whose body calls `direct`
-/// directly. Before this path existed the ident was silently
-/// skipped — `ho(direct)` became `call ho()` with no args
-/// and the binary hung trying to dispatch through an empty
-/// function-pointer slot.
 #[test]
 fn test_named_fun_as_fn_param_argument() {
   assert_sir_structure(
@@ -787,14 +778,6 @@ fun main() {
   );
 }
 
-/// Related shape — binding a named fun to a local of
-/// `Fn(...) -> R` type and calling THROUGH the local:
-/// `imu g: Fn() -> int = f; g()`. The Ident handler pushes
-/// a synthetic `Value::Closure` for `f` (no call-target
-/// context), the `imu` binding stores that closure value in
-/// `g`, and the call through `g` resolves via the existing
-/// closure-call path. Regression guard: both the declaration
-/// AND the call-through must compile without errors.
 #[test]
 fn test_named_fun_bound_to_local_then_called() {
   assert_no_errors(
@@ -806,12 +789,6 @@ fun main() {
   );
 }
 
-/// Both `@click` handlers write `count`; one precedes the `{count}`
-/// binding, one follows it. Neither captures `count` — a mutable an
-/// event handler writes is reactive state, so it stays free regardless
-/// of where it sits relative to its binding. (Before the fix the
-/// leading `-` handler captured `count` and the trailing `+` left it
-/// free — an order-dependent split.)
 #[test]
 fn event_handlers_leave_written_mutable_free_regardless_of_order() {
   assert_sir_structure(
@@ -846,10 +823,6 @@ fn event_handlers_leave_written_mutable_free_regardless_of_order() {
   );
 }
 
-/// `items.push(...)` mutates `items` in place, so the `@click` handler
-/// (declared before the `{items.map}` binding) must leave `items` free
-/// — the method-mutation case of the same order-independence rule. The
-/// first closure is the handler; the `.map` closure follows it.
 #[test]
 fn event_handler_pushing_to_list_leaves_it_free() {
   assert_sir_structure(

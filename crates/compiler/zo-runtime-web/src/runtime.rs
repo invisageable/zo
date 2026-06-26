@@ -173,6 +173,14 @@ impl Runtime {
           .cloned();
 
         if let Some(name) = handler_name {
+          // Decode the firing row from the widget id (the DOM
+          // `data-id` is the encoded decimal) so a per-row handler
+          // (`fn(t, i) => … todos[i] …`) reads `i` via `zo_event_row`;
+          // `-1` for a top-level control.
+          zo_runtime_render::aot::set_event_row(
+            zo_runtime_render::aot::decode_row(widget_id.parse().unwrap_or(0)),
+          );
+
           self.events.dispatch(&name, &payload);
 
           // Read updated commands from shared buffer.

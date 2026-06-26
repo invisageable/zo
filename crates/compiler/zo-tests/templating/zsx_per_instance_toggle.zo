@@ -1,0 +1,34 @@
+-- test-build-pass: per-instance component callback — each row stores its
+-- OWN closure (capturing its index) in a `Fn` field; checking the row's
+-- box dispatches that stored closure to toggle its own `delete`.
+
+struct Todo { task: str, delete: bool, on_click: Fn() -> unit }
+
+fun todo(task: str, delete: bool, on_click: Fn() -> unit) -> </> {
+  return <li class="item">
+    {task}
+    <input type="checkbox" checked={delete} @change={on_click} />
+  </li>;
+}
+
+fun main() {
+  mut todos: []Todo = [];
+
+  imu i0: int = 0;
+  todos.push(Todo {
+    task = "wash",
+    delete = false,
+    on_click = fn() => todos[i0].delete = !todos[i0].delete,
+  });
+
+  imu i1: int = 1;
+  todos.push(Todo {
+    task = "cook",
+    delete = false,
+    on_click = fn() => todos[i1].delete = !todos[i1].delete,
+  });
+
+  imu app: </> ::= <ul>{todos.map(fn(t) => <todo task={t.task} delete={t.delete} on_click={t.on_click} />)}</ul>;
+
+  #render app;
+}

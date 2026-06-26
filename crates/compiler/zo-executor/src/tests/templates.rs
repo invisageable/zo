@@ -1854,6 +1854,69 @@ fun main() {
 }
 
 #[test]
+fn list_item_captured_index_handler_lowers() {
+  assert_no_errors(
+    r#"
+struct Todo { id: int, task: str, done: bool }
+
+fun main() {
+  mut todos: []Todo = [];
+
+  imu page ::= <ul>{todos.map(fn(t, i) =>
+    <li>{t.task}<button @click={fn() => todos[i].done = !todos[i].done}>x</button></li>
+  )}</ul>;
+
+  #render page;
+}"#,
+  );
+}
+
+#[test]
+fn list_item_self_field_handler_lowers() {
+  assert_no_errors(
+    r#"
+struct Todo { id: int, task: str, done: bool }
+
+fun main() {
+  mut todos: []Todo = [];
+
+  imu page ::= <ul>{todos.map(fn(t) =>
+    <li>{t.task}<button @click={fn() => t.done = !t.done}>x</button></li>
+  )}</ul>;
+
+  #render page;
+}"#,
+  );
+}
+
+#[test]
+fn array_elem_field_assign_carries_owner() {
+  assert_sir_structure(
+    r#"
+struct Todo { id: int, task: str, done: bool }
+
+fun main() {
+  mut todos: []Todo = [Todo { id = 1, task = "a", done = false }];
+
+  todos[0].done = !todos[0].done;
+}"#,
+    |sir| {
+      let owned_index = sir
+        .iter()
+        .any(|insn| matches!(insn, Insn::ArrayIndex { owner: Some(_), .. }));
+
+      assert!(owned_index, "todos[0] should carry its array root as owner");
+
+      let field_store = sir
+        .iter()
+        .any(|insn| matches!(insn, Insn::FieldStore { .. }));
+
+      assert!(field_store, "todos[0].done = … should emit a FieldStore");
+    },
+  );
+}
+
+#[test]
 fn tier2_conditional_compiles_both_branches() {
   assert_sir_structure(
     r#"

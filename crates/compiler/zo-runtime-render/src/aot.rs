@@ -17,10 +17,11 @@ use crate::reactive::{
 use crate::render::{EventHandler, EventRegistry};
 
 use zo_ui_protocol::codec::{self, CodecError};
-use zo_ui_protocol::{ConditionalPayload, LIST_ITEM_SENTINEL, UiCommand};
+use zo_ui_protocol::{Attr, ConditionalPayload, LIST_ITEM_SENTINEL, UiCommand};
 
 use std::collections::HashSet;
 use std::slice;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// The global reactive state, one `Vec<i64>` per program.
@@ -30,35 +31,116 @@ static STATE: OnceLock<Mutex<Vec<i64>>> = OnceLock::new();
 static STR_STATE: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
 
 /// The array-typed reactive state — one `Vec<String>` per slot,
-/// backing `mut []str` reactive arrays (the list-binding
-/// `items_var`). A compiled handler's `todos.push(x)` lowers to
-/// `zo_state_arr_push`, which the list refresh reads to re-render
-/// the `<ul>`. Slots share the one id space with `STATE` /
-/// `STR_STATE`; a given slot is only ever one kind.
+/// backing a `mut []str` reactive list. Slots share one id space
+/// with the scalar stores; a slot is only ever one kind.
 static ARR_STATE: OnceLock<Mutex<Vec<Vec<String>>>> = OnceLock::new();
 
-/// The struct-typed reactive state — the raw bytes of one struct
-/// value per slot, backing a `mut S` (a user struct) that a handler
-/// captures and mutates through a `mut self` method (e.g. a `Rng` the
-/// handler advances with `rng.range(…)`). Unlike a scalar, the value
-/// has no UI binding; `zo_state_get_struct` hands back a *stable*
-/// pointer into the slot so the method mutates it in place and the
-/// next event sees the advanced state. Slots share the one id space
-/// with `STATE` / `STR_STATE` / `ARR_STATE`.
+/// The struct-typed reactive state — raw bytes of one struct per
+/// slot, backing a `mut S` a handler mutates through a `mut self`
+/// method. `zo_state_get_struct` returns a stable pointer into the
+/// slot, so the mutation persists into the next event. Shares the
+/// one id space; a slot is only ever one kind.
 static STRUCT_STATE: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
 
-/// The struct-row reactive state — one `Vec<Vec<String>>` per slot
-/// (rows × fields), backing a `mut []Struct` reactive list. Each row
-/// is its fields stringified at push time, so the row outlives the
-/// frame the way `ARR_STATE`'s items do. The list refresh reads
-/// `row[field]` for each field placeholder. Slots share the one id
-/// space with the other stores; a slot is only ever one kind.
-static ARR_ROWS_STATE: OnceLock<Mutex<Vec<Vec<Vec<String>>>>> = OnceLock::new();
+/// One typed field of a reactive struct row. Stored typed, not
+/// stringified, so the list formats it on demand and a per-row event
+/// can hand it to its handler.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FieldVal {
+  /// An `int` / `uint` field.
+  Int(i64),
+  /// A `str` field.
+  Str(String),
+  /// A `bool` field.
+  Bool(bool),
+  /// A `float` field.
+  Float(f64),
+  /// A `char` field.
+  Char(char),
+}
 
-/// Slots written since the last drain. A state write marks its
-/// slot here; `drain_dirty` empties it after each event so the
-/// runtime refreshes only the bindings that actually changed.
+impl FieldVal {
+  /// Format the field as the text replacing its `{item.field}`
+  /// placeholder.
+  pub fn display(&self) -> String {
+    match self {
+      FieldVal::Int(value) => value.to_string(),
+      FieldVal::Str(text) => text.clone(),
+      FieldVal::Bool(flag) => flag.to_string(),
+      FieldVal::Float(value) => value.to_string(),
+      FieldVal::Char(value) => value.to_string(),
+    }
+  }
+
+  /// The field as an `i64` event argument. `str` is not a scalar, so
+  /// it yields 0.
+  pub fn as_i64(&self) -> i64 {
+    match self {
+      FieldVal::Int(value) => *value,
+      FieldVal::Bool(flag) => *flag as i64,
+      FieldVal::Char(value) => *value as i64,
+      FieldVal::Float(value) => *value as i64,
+      FieldVal::Str(_) => 0,
+    }
+  }
+}
+
+/// The struct-row reactive state — one `Vec<Vec<FieldVal>>` per slot
+/// (rows × typed fields), backing a `mut []Struct` reactive list.
+/// Shares the one id space; a slot is only ever one kind.
+static ARR_ROWS_STATE: OnceLock<Mutex<Vec<Vec<Vec<FieldVal>>>>> =
+  OnceLock::new();
+
+/// Slots written since the last drain, so the runtime refreshes only
+/// the bindings that changed. `drain_dirty` empties it.
 static DIRTY: OnceLock<Mutex<DirtySet>> = OnceLock::new();
+
+/// Flag bit marking a `u32` widget id as a per-row list control. A
+/// top-level id is a small dense counter below this bit, so the two
+/// id spaces never overlap.
+pub const LIST_WIDGET_FLAG: u32 = 0x8000_0000;
+
+/// Row bits in the low end of a per-row widget id — 65 536 rows per
+/// list.
+const LIST_ROW_BITS: u32 = 16;
+
+/// Mask selecting the row out of a per-row widget id.
+const LIST_ROW_MASK: u32 = (1 << LIST_ROW_BITS) - 1;
+
+/// Pack a per-row widget id: `flag | base | row`. `base` (the event's
+/// ordinal in its list) sits above the row, so every `(event, row)`
+/// pair gets a distinct `u32`. Overflowing rows saturate into
+/// aliasing rather than corrupt another control.
+pub fn encode_list_widget(base: u32, row: usize) -> u32 {
+  LIST_WIDGET_FLAG | (base << LIST_ROW_BITS) | (row as u32 & LIST_ROW_MASK)
+}
+
+/// The row carried by a per-row widget id, or `-1` for a top-level
+/// control.
+pub fn decode_row(widget_id: u32) -> i64 {
+  if widget_id & LIST_WIDGET_FLAG != 0 {
+    (widget_id & LIST_ROW_MASK) as i64
+  } else {
+    -1
+  }
+}
+
+/// The list row currently dispatching, or `-1` outside a per-row
+/// event. Dispatch is synchronous on the UI thread, so a relaxed
+/// atomic suffices.
+static CURRENT_EVENT_ROW: AtomicI64 = AtomicI64::new(-1);
+
+/// Record the row about to dispatch, or `-1` for a non-row event.
+pub fn set_event_row(row: i64) {
+  CURRENT_EVENT_ROW.store(row, Ordering::Relaxed);
+}
+
+/// The list row currently dispatching, or `-1` outside a per-row
+/// event.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_event_row() -> i64 {
+  CURRENT_EVENT_ROW.load(Ordering::Relaxed)
+}
 
 fn state() -> &'static Mutex<Vec<i64>> {
   STATE.get_or_init(|| Mutex::new(Vec::new()))
@@ -76,7 +158,7 @@ fn struct_state() -> &'static Mutex<Vec<Vec<u8>>> {
   STRUCT_STATE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn arr_rows_state() -> &'static Mutex<Vec<Vec<Vec<String>>>> {
+fn arr_rows_state() -> &'static Mutex<Vec<Vec<Vec<FieldVal>>>> {
   ARR_ROWS_STATE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
@@ -373,13 +455,10 @@ pub unsafe extern "C" fn zo_state_set_str(slot: u32, ptr: *const u8) {
   dirty().lock().unwrap().mark(slot);
 }
 
-/// Return a pointer to `slot`'s length-prefixed bytes.
-/// The pointer dangles only if a subsequent
-/// `zo_state_set_str` overwrites the same slot — same
-/// hazard the Rust borrow checker would reject for
-/// `let r = &v; v = ...; *r`. Out-of-range reads return a
-/// static empty length-prefixed buffer (never null), so
-/// codegen can unconditionally dereference.
+/// Return a pointer to `slot`'s length-prefixed bytes; it dangles if
+/// a later `zo_state_set_str` overwrites the slot. Out-of-range reads
+/// return a static empty buffer (never null) so codegen can
+/// dereference unconditionally.
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_get_str(slot: u32) -> *const u8 {
   // Matches `encode_length_prefixed(b"")` byte-for-byte;
@@ -394,13 +473,9 @@ pub extern "C" fn zo_state_get_str(slot: u32) -> *const u8 {
   }
 }
 
-/// Write the 8 bytes of `val` into struct slot `slot` — the seed
-/// write for a reactive `mut S` whose value lives in a register
-/// (a struct up to 8 bytes, like `Rng { bits }`, which AAPCS64
-/// returns by value). `main`'s `mut rng = Rng::new(seed)` lowers
-/// to this so the cell owns the bytes before any event reads them;
-/// the slot's address (from `zo_state_get_struct`) is then handed
-/// to the `mut self` method, which mutates these bytes in place.
+/// Seed-write the 8 bytes of `val` into struct slot `slot` — a
+/// reactive `mut S` up to 8 bytes (AAPCS64 returns it by value). The
+/// cell owns the bytes before any event reads the slot.
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_set_struct_word(slot: u32, val: i64) {
   {
@@ -416,15 +491,11 @@ pub extern "C" fn zo_state_set_struct_word(slot: u32, val: i64) {
   dirty().lock().unwrap().mark(slot);
 }
 
-/// Return a *stable* pointer to struct slot `slot`'s bytes. Unlike a
-/// scalar read, the caller mutates the struct in place through this
-/// pointer — a `mut self` method (`rng.range(…)`) writes the slot's
-/// fields directly, so the next event sees the advanced state. The
-/// slot Vec is pre-sized and never reallocated between events (only
-/// `set_struct` resizes it, and that runs in `main` before any
-/// event), so the pointer stays valid for the handler's duration.
-/// Out-of-range / unseeded reads return a static zeroed buffer so a
-/// stray dereference reads zeros instead of crashing.
+/// Return a stable pointer to struct slot `slot`'s bytes, so a `mut
+/// self` method mutates the struct in place and the next event sees
+/// the result. The slot Vec is never reallocated between events, so
+/// the pointer stays valid. Out-of-range reads return a static zeroed
+/// buffer.
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_get_struct(slot: u32) -> *const u8 {
   static EMPTY: [u8; 16] = [0; 16];
@@ -437,11 +508,9 @@ pub extern "C" fn zo_state_get_struct(slot: u32) -> *const u8 {
   }
 }
 
-/// Push the length-prefixed string at `ptr` onto array slot
-/// `slot`, marking the slot dirty. The compiled `todos.push(x)`
-/// on a reactive `[]str` lowers to this — the runtime copies the
-/// bytes, so they outlive the closure frame, and the dirty mark
-/// drives the list re-render.
+/// Push the length-prefixed string at `ptr` onto array slot `slot`
+/// and mark it dirty. The runtime copies the bytes, so they outlive
+/// the closure frame; the dirty mark drives the list re-render.
 ///
 /// # Safety
 ///
@@ -469,11 +538,9 @@ pub unsafe extern "C" fn zo_state_arr_push(slot: u32, ptr: *const u8) {
   dirty().lock().unwrap().mark(slot);
 }
 
-/// Assign one item of a reactive `[]str` slot in place — the
-/// sibling of `zo_state_arr_push` for `todos[i] = v`. The value
-/// pointer is a length-prefixed string; an out-of-range index or
-/// slot is a no-op (never panic across the FFI boundary). Marks
-/// the slot dirty so the bound list re-renders.
+/// Assign one item of a reactive `[]str` slot in place — `todos[i] =
+/// v`. An out-of-range index or slot is a no-op (no panic across the
+/// FFI boundary). Marks the slot dirty so the list re-renders.
 ///
 /// # Safety
 ///
@@ -554,40 +621,44 @@ pub unsafe extern "C" fn zo_state_arr_row_field(slot: u32, ptr: *const u8) {
     unsafe { read_length_prefixed(ptr) }
   };
 
-  push_row_field(slot, String::from_utf8_lossy(bytes).into_owned());
+  push_row_field(
+    slot,
+    FieldVal::Str(String::from_utf8_lossy(bytes).into_owned()),
+  );
 }
 
-/// Append an `int` field to the current row, formatted decimal.
+/// Append an `int` field to the current row.
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_arr_row_field_int(slot: u32, value: i64) {
-  push_row_field(slot, value.to_string());
+  push_row_field(slot, FieldVal::Int(value));
 }
 
-/// Append a `bool` field to the current row (`true` / `false`).
+/// Append a `bool` field to the current row.
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_arr_row_field_bool(slot: u32, value: i64) {
-  push_row_field(slot, (value != 0).to_string());
+  push_row_field(slot, FieldVal::Bool(value != 0));
 }
 
 /// Append a `float` field to the current row.
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_arr_row_field_float(slot: u32, value: f64) {
-  push_row_field(slot, value.to_string());
+  push_row_field(slot, FieldVal::Float(value));
 }
 
 /// Append a `char` field (a Unicode scalar by code point) to the row.
+/// An invalid scalar falls back to an empty `str` field.
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_arr_row_field_char(slot: u32, value: u32) {
   let field = char::from_u32(value)
-    .map(|c| c.to_string())
-    .unwrap_or_default();
+    .map(FieldVal::Char)
+    .unwrap_or_else(|| FieldVal::Str(String::new()));
 
   push_row_field(slot, field);
 }
 
 /// Append `field` to the current (last) row on slot `slot` — the
 /// shared tail of every `zo_state_arr_row_field*`.
-fn push_row_field(slot: u32, field: String) {
+fn push_row_field(slot: u32, field: FieldVal) {
   let mut rows = arr_rows_state().lock().unwrap();
 
   if let Some(slot_rows) = rows.get_mut(slot as usize)
@@ -604,34 +675,191 @@ pub extern "C" fn zo_state_arr_row_end(slot: u32) {
   dirty().lock().unwrap().mark(slot);
 }
 
+/// Row count of the reactive `[]Struct` slot — `todos.len()` over a
+/// list state cell. Out-of-range / unset slots are length 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_rows_len(slot: u32) -> i64 {
+  let rows = arr_rows_state().lock().unwrap();
+
+  rows.get(slot as usize).map(Vec::len).unwrap_or(0) as i64
+}
+
+/// Read `row[field]` of the reactive `[]Struct` slot as an `i64` —
+/// `todos[row].field` for a scalar field (`int`/`uint`/`bool`/`char`).
+/// An out-of-range row or field yields 0 (`str` is not a scalar — it
+/// reads back as 0; rendering still uses the typed value).
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_row_field_get(
+  slot: u32,
+  row: u32,
+  field: u32,
+) -> i64 {
+  let rows = arr_rows_state().lock().unwrap();
+
+  rows
+    .get(slot as usize)
+    .and_then(|slot_rows| slot_rows.get(row as usize))
+    .and_then(|row| row.get(field as usize))
+    .map(FieldVal::as_i64)
+    .unwrap_or(0)
+}
+
+/// Write `row[field] = value` of the reactive `[]Struct` slot and
+/// mark it dirty so the bound list re-renders — `todos[row].field = v`
+/// for an `int` field. Out-of-range row/field no-op.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_row_field_set_int(
+  slot: u32,
+  row: u32,
+  field: u32,
+  value: i64,
+) {
+  set_row_field(slot, row, field, FieldVal::Int(value));
+}
+
+/// Write a `bool` field — `todos[row].field = v`.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_row_field_set_bool(
+  slot: u32,
+  row: u32,
+  field: u32,
+  value: i64,
+) {
+  set_row_field(slot, row, field, FieldVal::Bool(value != 0));
+}
+
+/// Write a `float` field — `todos[row].field = v`.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_row_field_set_float(
+  slot: u32,
+  row: u32,
+  field: u32,
+  value: f64,
+) {
+  set_row_field(slot, row, field, FieldVal::Float(value));
+}
+
+/// Write a `char` field — `todos[row].field = v`. An invalid scalar
+/// falls back to an empty `str` field.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_row_field_set_char(
+  slot: u32,
+  row: u32,
+  field: u32,
+  value: u32,
+) {
+  let field_val = char::from_u32(value)
+    .map(FieldVal::Char)
+    .unwrap_or_else(|| FieldVal::Str(String::new()));
+
+  set_row_field(slot, row, field, field_val);
+}
+
+/// Write a `str` field — `todos[row].field = v`.
+///
+/// # Safety
+///
+/// `ptr` must be null (empty field) or a valid length-prefixed
+/// string pointer that lives for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zo_state_arr_row_field_set_str(
+  slot: u32,
+  row: u32,
+  field: u32,
+  ptr: *const u8,
+) {
+  let bytes: &[u8] = if ptr.is_null() {
+    b""
+  } else {
+    unsafe { read_length_prefixed(ptr) }
+  };
+
+  set_row_field(
+    slot,
+    row,
+    field,
+    FieldVal::Str(String::from_utf8_lossy(bytes).into_owned()),
+  );
+}
+
+/// Overwrite `row[field]` on slot `slot` with `value` and mark the
+/// slot dirty — the shared tail of every `zo_state_arr_row_field_set_*`.
+fn set_row_field(slot: u32, row: u32, field: u32, value: FieldVal) {
+  let mut rows = arr_rows_state().lock().unwrap();
+
+  if let Some(slot_rows) = rows.get_mut(slot as usize)
+    && let Some(row_fields) = slot_rows.get_mut(row as usize)
+    && let Some(cell) = row_fields.get_mut(field as usize)
+  {
+    *cell = value;
+  }
+
+  drop(rows);
+  dirty().lock().unwrap().mark(slot);
+}
+
+/// Remove row `row` from the reactive `[]Struct` slot and mark it
+/// dirty so the bound list re-renders without it — `todos.remove(i)`.
+/// An out-of-range row no-ops. The caller (a per-row event handler)
+/// passes the FIRING row, so repeated deletes stay correct even as
+/// earlier removals shift later rows down.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_row_remove(slot: u32, row: u32) {
+  let mut rows = arr_rows_state().lock().unwrap();
+
+  if let Some(slot_rows) = rows.get_mut(slot as usize)
+    && (row as usize) < slot_rows.len()
+  {
+    slot_rows.remove(row as usize);
+  }
+
+  drop(rows);
+  dirty().lock().unwrap().mark(slot);
+}
+
 /// Snapshot the struct rows of slot `slot` for the list re-render —
 /// cloned so the renderer never holds the `ARR_ROWS_STATE` lock
 /// while it walks the recipe. Empty for an unset / out-of-range slot.
-pub fn arr_slot_rows(slot: u32) -> Vec<Vec<String>> {
+pub fn arr_slot_rows(slot: u32) -> Vec<Vec<FieldVal>> {
   let rows = arr_rows_state().lock().unwrap();
 
   rows.get(slot as usize).cloned().unwrap_or_default()
 }
 
 /// Render `recipe` once per element of `items`, substituting the
-/// element value for each sentinel `Text` placeholder. The
-/// per-item building block the list re-render splices over a
-/// placeholder command. An empty `items` yields no commands —
-/// the list collapses to nothing, as it should.
-pub fn render_list(items: &[String], recipe: &[UiCommand]) -> Vec<UiCommand> {
+/// element value for each sentinel `Text` placeholder. An empty
+/// `items` yields no commands.
+pub fn render_list(
+  items: &[String],
+  recipe: &[UiCommand],
+  slot: u32,
+) -> Vec<UiCommand> {
   let mut out = Vec::with_capacity(items.len() * recipe.len());
 
   for (row_idx, item) in items.iter().enumerate() {
+    let mut event_ordinal = 0u32;
+
     for cmd in recipe {
       match cmd {
         UiCommand::Text(text) if text == LIST_ITEM_SENTINEL => {
           out.push(UiCommand::Text(item.clone()));
         }
         UiCommand::Event {
-          widget_id,
           event_kind,
           handler,
-        } => out.push(per_row_event(widget_id, event_kind, handler, row_idx)),
+          ..
+        } => {
+          push_per_row_event(
+            &mut out,
+            slot,
+            event_ordinal,
+            event_kind,
+            handler,
+            row_idx,
+          );
+
+          event_ordinal += 1;
+        }
         other => out.push(other.clone()),
       }
     }
@@ -640,19 +868,34 @@ pub fn render_list(items: &[String], recipe: &[UiCommand]) -> Vec<UiCommand> {
   out
 }
 
-/// Clone a list-recipe `Event` with a row-unique widget id, so the
-/// event registry maps each row's control to the shared handler.
-fn per_row_event(
-  widget_id: &str,
+/// Emit a per-row event and tag its control with a `u32`-encoded
+/// `data-id` (`flag | base | row`). `base` (the slot and the event's
+/// ordinal) keeps one list's controls distinct from another's; the
+/// platform decodes the row at dispatch.
+fn push_per_row_event(
+  out: &mut Vec<UiCommand>,
+  slot: u32,
+  event_ordinal: u32,
   event_kind: &zo_ui_protocol::EventKind,
   handler: &str,
   row_idx: usize,
-) -> UiCommand {
-  UiCommand::Event {
-    widget_id: format!("{widget_id}__{row_idx}"),
+) {
+  let base = (slot << 8) | (event_ordinal & 0xFF);
+  let widget = encode_list_widget(base, row_idx).to_string();
+
+  if let Some(UiCommand::Element { attrs, .. }) = out
+    .iter_mut()
+    .rev()
+    .find(|cmd| matches!(cmd, UiCommand::Element { .. }))
+  {
+    attrs.push(Attr::str_prop("data-id", &widget));
+  }
+
+  out.push(UiCommand::Event {
+    widget_id: widget,
     event_kind: event_kind.clone(),
     handler: handler.to_string(),
-  }
+  });
 }
 
 /// `true` when `recipe` is a struct-row recipe — it carries at least
@@ -669,18 +912,24 @@ pub fn recipe_is_rows(recipe: &[UiCommand]) -> bool {
 /// for each field placeholder. The `mut []Struct` analogue of
 /// [`render_list`]; an out-of-range field renders empty.
 pub fn render_list_rows(
-  rows: &[Vec<String>],
+  rows: &[Vec<FieldVal>],
   recipe: &[UiCommand],
+  slot: u32,
 ) -> Vec<UiCommand> {
   let mut out = Vec::with_capacity(rows.len() * recipe.len());
 
   for (row_idx, row) in rows.iter().enumerate() {
+    let mut event_ordinal = 0u32;
+
     for cmd in recipe {
       match cmd {
         UiCommand::Text(text) => {
           match zo_ui_protocol::list_item_field_index(text) {
             Some(field) => {
-              let value = row.get(field as usize).cloned().unwrap_or_default();
+              let value = row
+                .get(field as usize)
+                .map(FieldVal::display)
+                .unwrap_or_default();
 
               out.push(UiCommand::Text(value));
             }
@@ -688,10 +937,59 @@ pub fn render_list_rows(
           }
         }
         UiCommand::Event {
-          widget_id,
           event_kind,
           handler,
-        } => out.push(per_row_event(widget_id, event_kind, handler, row_idx)),
+          ..
+        } => {
+          push_per_row_event(
+            &mut out,
+            slot,
+            event_ordinal,
+            event_kind,
+            handler,
+            row_idx,
+          );
+
+          event_ordinal += 1;
+        }
+        UiCommand::Element {
+          tag,
+          attrs,
+          self_closing,
+        } if attrs.iter().any(|attr| {
+          attr
+            .as_str()
+            .and_then(zo_ui_protocol::list_item_field_index)
+            .is_some()
+        }) =>
+        {
+          // A per-row dynamic attr (`checked={t.delete}`) encodes its
+          // item-field index as a sentinel — swap in this row's field.
+          let attrs = attrs
+            .iter()
+            .map(|attr| {
+              match attr
+                .as_str()
+                .and_then(zo_ui_protocol::list_item_field_index)
+              {
+                Some(field) => zo_ui_protocol::Attr::str_prop(
+                  attr.name(),
+                  &row
+                    .get(field as usize)
+                    .map(FieldVal::display)
+                    .unwrap_or_default(),
+                ),
+                None => attr.clone(),
+              }
+            })
+            .collect();
+
+          out.push(UiCommand::Element {
+            tag: tag.clone(),
+            attrs,
+            self_closing: *self_closing,
+          });
+        }
         other => out.push(other.clone()),
       }
     }
@@ -982,9 +1280,17 @@ pub unsafe fn rebuild_with_regions(
     // A struct-row recipe (`{item.field}`) reads the row store; a
     // scalar recipe (`{item}`) reads the string store.
     let rendered = if recipe_is_rows(&list.recipe) {
-      render_list_rows(&arr_slot_rows(list.items_slot), &list.recipe)
+      render_list_rows(
+        &arr_slot_rows(list.items_slot),
+        &list.recipe,
+        list.items_slot,
+      )
     } else {
-      render_list(&arr_slot_items(list.items_slot), &list.recipe)
+      render_list(
+        &arr_slot_items(list.items_slot),
+        &list.recipe,
+        list.items_slot,
+      )
     };
     let new_len = rendered.len();
 
@@ -1167,9 +1473,6 @@ fn state_slot_text(slot: u32, is_str: bool) -> Option<String> {
   }
 }
 
-/// Per-program inputs threaded into [`build_registry`] beyond the
-/// dispatcher and shared buffer — grouped so the call stays
-/// within the argument budget.
 /// What the last event's refresh did to the shared stream. A
 /// retained-mode view layer (iOS) patches exactly this instead of
 /// re-diffing the whole stream; immediate-mode targets ignore it.
@@ -1204,6 +1507,9 @@ pub struct AppendedItems {
   pub count: usize,
 }
 
+/// Per-program inputs threaded into [`build_registry`] beyond the
+/// dispatcher and shared buffer — grouped so the call stays within
+/// the argument budget.
 pub struct RegistryInputs {
   /// The static template (placeholders unbaked). The dedup walk
   /// reads it for `Event` commands, and the handler rebuilds the
@@ -1275,7 +1581,17 @@ pub fn build_registry(
   let lists = Arc::new(lists);
   let attrs = Arc::new(attrs);
 
-  for cmd in base.iter() {
+  // Register handlers from the base stream AND every list item recipe —
+  // a per-row control's `@click` handler lives in the list recipe, not
+  // the base, so a base-only scan left it unregistered and its dispatch
+  // a silent no-op.
+  let base_handlers = base.iter().map(|cmd| (cmd, None));
+  let list_handlers = lists.iter().flat_map(|list| {
+    let slot = list.items_slot;
+    list.recipe.iter().map(move |cmd| (cmd, Some(slot)))
+  });
+
+  for (cmd, list_slot) in base_handlers.chain(list_handlers) {
     let UiCommand::Event {
       handler,
       event_kind,
@@ -1288,6 +1604,11 @@ pub fn build_registry(
     if !seen.insert(handler.clone()) {
       continue;
     }
+
+    // `__zo_item_closure_<field>` handlers invoke the firing row's own
+    // stored closure (boxed at field `N`), not a compiled named handler.
+    let closure_field = zo_ui_protocol::list_item_closure_field(handler);
+    let closure_slot = list_slot.unwrap_or(0);
 
     let idx = handler_idx;
     let kind_u32 = *event_kind as u32;
@@ -1321,15 +1642,61 @@ pub fn build_registry(
       let payload_buf = encode_length_prefixed(payload.value.as_bytes());
       let event_holder: u64 = payload_buf.as_ptr() as u64;
 
-      // Dispatcher's `mov x1, x2` forwards `&event_holder`
-      // into the closure's `param[1]`, then tail-calls.
-      unsafe {
-        (dispatch_send.0)(
-          idx,
-          kind_u32,
-          &event_holder as *const u64 as *const u8,
-        )
-      };
+      match closure_field {
+        Some(field) => {
+          let row = zo_event_row();
+
+          if row >= 0 {
+            let box_ptr = arr_rows_state()
+              .lock()
+              .unwrap()
+              .get(closure_slot as usize)
+              .and_then(|rows| rows.get(row as usize))
+              .and_then(|fields| fields.get(field as usize))
+              .map(|fv| fv.as_i64())
+              .unwrap_or(0) as u64;
+
+            // Tag-test the stored `Fn` value, mirroring codegen's
+            // `CallIndirect`: a capturing closure is a heap box with
+            // the low bit set; a non-capturing closure / `fun` ref is
+            // a bare, even code pointer.
+            if box_ptr & 1 != 0 {
+              let env = box_ptr & !1u64;
+
+              // SAFETY: `env` is a program-allocated closure box
+              // (this dylib shares the program's address space).
+              // Its first word is the closure's code pointer,
+              // emitted by codegen's `MakeClosure` with an
+              // `extern "C" fn(u64)` (env-last) signature; the box
+              // outlives this call (it lives in the row's `Fn`
+              // field). The tag bit guaranteed `env != 0`.
+              unsafe {
+                let code_ptr = *(env as *const u64);
+                let invoke: extern "C" fn(u64) = std::mem::transmute(code_ptr);
+
+                invoke(env);
+              }
+            } else if box_ptr != 0 {
+              // SAFETY: a non-capturing closure / `fun` reference
+              // lowers to a bare, even code pointer with an
+              // `extern "C" fn()` signature (no environment). The
+              // `!= 0` guard rules out an unset field.
+              unsafe {
+                let invoke: extern "C" fn() = std::mem::transmute(box_ptr);
+
+                invoke();
+              }
+            }
+          }
+        }
+        None => unsafe {
+          (dispatch_send.0)(
+            idx,
+            kind_u32,
+            &event_holder as *const u64 as *const u8,
+          )
+        },
+      }
 
       // The dispatcher's `zo_state_set` / `zo_state_arr_push`
       // calls marked every written slot. Drain them: a write to a
@@ -1828,7 +2195,7 @@ mod tests {
     let items = vec!["a".to_string(), "b".to_string()];
 
     assert_eq!(
-      render_list(&items, &recipe),
+      render_list(&items, &recipe, 0),
       vec![
         li(),
         UiCommand::Text("a".into()),
@@ -1840,7 +2207,7 @@ mod tests {
     );
 
     // Empty array → the list collapses to nothing.
-    assert!(render_list(&[], &recipe).is_empty());
+    assert!(render_list(&[], &recipe, 0).is_empty());
   }
 
   #[test]
@@ -1863,13 +2230,63 @@ mod tests {
     assert_eq!(
       arr_slot_rows(411),
       vec![vec![
-        "42".to_string(),
-        "wash".to_string(),
-        "false".to_string(),
-        "3.5".to_string(),
-        "z".to_string(),
+        FieldVal::Int(42),
+        FieldVal::Str("wash".to_string()),
+        FieldVal::Bool(false),
+        FieldVal::Float(3.5),
+        FieldVal::Char('z'),
       ]]
     );
+  }
+
+  #[test]
+  fn arr_row_field_get_set_len_roundtrip() {
+    let _serial = state_lock();
+    zo_state_init(420);
+
+    zo_state_arr_row_begin(412);
+    zo_state_arr_row_field_int(412, 1);
+    zo_state_arr_row_field_bool(412, 0);
+    zo_state_arr_row_end(412);
+
+    zo_state_arr_row_begin(412);
+    zo_state_arr_row_field_int(412, 2);
+    zo_state_arr_row_field_bool(412, 0);
+    zo_state_arr_row_end(412);
+
+    assert_eq!(zo_state_arr_rows_len(412), 2);
+    assert_eq!(zo_state_arr_row_field_get(412, 1, 0), 2);
+    assert_eq!(zo_state_arr_row_field_get(412, 1, 1), 0);
+
+    zo_state_arr_row_field_set_bool(412, 1, 1, 1);
+    assert_eq!(zo_state_arr_row_field_get(412, 1, 1), 1);
+    assert_eq!(zo_state_arr_row_field_get(412, 0, 1), 0);
+    assert_eq!(arr_slot_rows(412)[1][1], FieldVal::Bool(true));
+
+    assert_eq!(zo_state_arr_row_field_get(412, 9, 0), 0);
+    assert_eq!(zo_state_arr_rows_len(999_999), 0);
+    zo_state_arr_row_field_set_int(999_999, 0, 0, 7);
+  }
+
+  #[test]
+  fn list_widget_id_encodes_row_and_roundtrips() {
+    let a = encode_list_widget(3, 0);
+    let b = encode_list_widget(3, 7);
+    let c = encode_list_widget(4, 7);
+
+    assert_eq!(decode_row(a), 0);
+    assert_eq!(decode_row(b), 7);
+    assert_eq!(decode_row(c), 7);
+    assert_ne!(b, c);
+    assert_ne!(a, b);
+
+    assert_eq!(decode_row(0), -1);
+    assert_eq!(decode_row(42), -1);
+
+    set_event_row(5);
+    assert_eq!(zo_event_row(), 5);
+    set_event_row(-1);
+    assert_eq!(zo_event_row(), -1);
   }
 
   #[test]
@@ -1893,12 +2310,12 @@ mod tests {
     assert!(recipe_is_rows(&recipe));
 
     let rows = vec![
-      vec!["wash".to_string(), "true".to_string()],
-      vec!["cook".to_string(), "false".to_string()],
+      vec![FieldVal::Str("wash".into()), FieldVal::Bool(true)],
+      vec![FieldVal::Str("cook".into()), FieldVal::Bool(false)],
     ];
 
     assert_eq!(
-      render_list_rows(&rows, &recipe),
+      render_list_rows(&rows, &recipe, 0),
       vec![
         li(),
         UiCommand::Text("wash".into()),
@@ -1913,13 +2330,48 @@ mod tests {
       ]
     );
 
-    assert!(render_list_rows(&[], &recipe).is_empty());
+    assert!(render_list_rows(&[], &recipe, 0).is_empty());
+  }
+
+  #[test]
+  fn render_list_rows_substitutes_field_bound_attrs_per_row() {
+    use zo_ui_protocol::{Attr, list_item_field_sentinel};
+
+    let input = |checked: &str| UiCommand::Element {
+      tag: ElementTag::Input,
+      attrs: vec![
+        Attr::str_prop("type", "checkbox"),
+        Attr::str_prop("checked", checked),
+      ],
+      self_closing: false,
+    };
+    let recipe = vec![
+      UiCommand::Element {
+        tag: ElementTag::Input,
+        attrs: vec![
+          Attr::str_prop("type", "checkbox"),
+          Attr::str_prop("checked", &list_item_field_sentinel(0)),
+        ],
+        self_closing: false,
+      },
+      UiCommand::EndElement,
+    ];
+
+    let rows = vec![vec![FieldVal::Bool(true)], vec![FieldVal::Bool(false)]];
+
+    assert_eq!(
+      render_list_rows(&rows, &recipe, 0),
+      vec![
+        input("true"),
+        UiCommand::EndElement,
+        input("false"),
+        UiCommand::EndElement,
+      ]
+    );
   }
 
   #[test]
   fn render_list_rows_gives_each_row_event_a_unique_widget() {
-    // `<li>{t.task}<button @click={on_step}/></li>` — each row's
-    // event gets a row-unique widget id mapping to the shared handler.
     let recipe = vec![
       UiCommand::Element {
         tag: ElementTag::Li,
@@ -1935,17 +2387,121 @@ mod tests {
       UiCommand::EndElement,
     ];
 
-    let rows = vec![vec!["a".to_string()], vec!["b".to_string()]];
+    let rows = vec![
+      vec![FieldVal::Str("a".into())],
+      vec![FieldVal::Str("b".into())],
+    ];
+    let rendered = render_list_rows(&rows, &recipe, 7);
 
-    let widgets: Vec<String> = render_list_rows(&rows, &recipe)
-      .into_iter()
-      .filter_map(|c| match c {
-        UiCommand::Event { widget_id, .. } => Some(widget_id),
+    let widgets: Vec<u32> = rendered
+      .iter()
+      .filter_map(|cmd| match cmd {
+        UiCommand::Event { widget_id, .. } => widget_id.parse().ok(),
         _ => None,
       })
       .collect();
 
-    assert_eq!(widgets, vec!["step__0".to_string(), "step__1".to_string()]);
+    assert_eq!(widgets.len(), 2);
+    assert_eq!(decode_row(widgets[0]), 0);
+    assert_eq!(decode_row(widgets[1]), 1);
+    assert_ne!(widgets[0], widgets[1]);
+
+    let data_ids: Vec<u32> = rendered
+      .iter()
+      .filter_map(|cmd| match cmd {
+        UiCommand::Element { attrs, .. } => attrs.iter().find_map(|a| {
+          (a.name() == "data-id")
+            .then(|| a.as_str()?.parse().ok())
+            .flatten()
+        }),
+        _ => None,
+      })
+      .collect();
+
+    assert_eq!(data_ids, widgets);
+  }
+
+  #[test]
+  fn per_row_toggle_round_trips_through_the_live_path() {
+    let _serial = state_lock();
+    zo_state_init(440);
+    let slot = 433;
+
+    for (id, task) in [(1i64, "wash"), (2, "cook")] {
+      zo_state_arr_row_begin(slot);
+      zo_state_arr_row_field_int(slot, id);
+      let s = encode_length_prefixed(task.as_bytes());
+      unsafe { zo_state_arr_row_field(slot, s.as_ptr()) };
+      zo_state_arr_row_field_bool(slot, 0);
+      zo_state_arr_row_end(slot);
+    }
+
+    let recipe = vec![
+      UiCommand::Element {
+        tag: ElementTag::Li,
+        attrs: vec![],
+        self_closing: false,
+      },
+      UiCommand::Text(zo_ui_protocol::list_item_field_sentinel(1)),
+      UiCommand::Text(" ".into()),
+      UiCommand::Text(zo_ui_protocol::list_item_field_sentinel(2)),
+      UiCommand::Element {
+        tag: ElementTag::Button,
+        attrs: vec![],
+        self_closing: false,
+      },
+      UiCommand::Event {
+        widget_id: "toggle".into(),
+        event_kind: zo_ui_protocol::EventKind::Click,
+        handler: "toggle".into(),
+      },
+      UiCommand::EndElement,
+      UiCommand::EndElement,
+    ];
+
+    let rendered = render_list_rows(&arr_slot_rows(slot), &recipe, slot);
+
+    let dones: Vec<&String> = rendered
+      .iter()
+      .filter_map(|c| match c {
+        UiCommand::Text(t) if t == "false" || t == "true" => Some(t),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(dones, vec!["false", "false"]);
+
+    let widgets: Vec<u32> = rendered
+      .iter()
+      .filter_map(|c| match c {
+        UiCommand::Event { widget_id, .. } => widget_id.parse().ok(),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(widgets.len(), 2);
+    let row1 = decode_row(widgets[1]);
+    assert_eq!(row1, 1);
+
+    set_event_row(decode_row(widgets[1]));
+    let cur = zo_state_arr_row_field_get(slot, zo_event_row() as u32, 2);
+    zo_state_arr_row_field_set_bool(
+      slot,
+      zo_event_row() as u32,
+      2,
+      (cur == 0) as i64,
+    );
+
+    assert_eq!(zo_state_arr_row_field_get(slot, 0, 2), 0);
+    assert_eq!(zo_state_arr_row_field_get(slot, 1, 2), 1);
+
+    let after = render_list_rows(&arr_slot_rows(slot), &recipe, slot);
+    let dones_after: Vec<&String> = after
+      .iter()
+      .filter_map(|c| match c {
+        UiCommand::Text(t) if t == "false" || t == "true" => Some(t),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(dones_after, vec!["false", "true"]);
   }
 
   #[test]
@@ -2267,8 +2823,6 @@ mod tests {
     drain_dirty(&mut drained);
     drained.clear();
 
-    // Way past the initialized range — write is dropped, so
-    // no slot is marked.
     zo_state_set(900_001, 1);
 
     drain_dirty(&mut drained);
@@ -2286,12 +2840,6 @@ mod tests {
   }
 
   // --- dispatcher index assignment ---
-  //
-  // We can't easily test the dispatcher itself (cross-thread
-  // fn-ptr call without a real runtime), but we CAN verify
-  // the index-assignment logic that has to mirror codegen's
-  // dedupe scheme. If these diverge the dispatcher routes
-  // events to wrong handlers.
 
   unsafe extern "C" fn noop_dispatch(
     _idx: u32,
@@ -2370,6 +2918,197 @@ mod tests {
     assert_eq!(
       names,
       vec!["__closure_0".to_string(), "__closure_1".to_string()]
+    );
+  }
+
+  #[test]
+  fn build_registry_registers_list_recipe_handlers() {
+    let recipe = vec![
+      li(),
+      UiCommand::Text(zo_ui_protocol::list_item_field_sentinel(0)),
+      UiCommand::Element {
+        tag: ElementTag::Button,
+        attrs: vec![],
+        self_closing: false,
+      },
+      UiCommand::Event {
+        widget_id: "__row_toggle".into(),
+        event_kind: EventKind::Click,
+        handler: "__row_toggle".into(),
+      },
+      UiCommand::EndElement,
+      UiCommand::EndElement,
+    ];
+
+    let registry = build_registry(
+      SendPtr(noop_dispatch as _),
+      Arc::new(Mutex::new(vec![])),
+      RegistryInputs {
+        base: Vec::new(),
+        lists: vec![ListBindingDecoded {
+          cmd_idx: 0,
+          items_slot: 1,
+          recipe,
+        }],
+        attrs: Vec::new(),
+        bindings_ptr: SendPtr(std::ptr::null()),
+        bindings_count: 0,
+        report: Arc::new(Mutex::new(UpdateReport::default())),
+        conditionals: Vec::new(),
+      },
+    );
+
+    assert!(
+      registry.has("__row_toggle"),
+      "the list recipe's per-row handler must be registered"
+    );
+  }
+
+  #[test]
+  fn per_instance_stored_closure_dispatches_through_the_box() {
+    extern "C" fn toggle_captured_row(env: u64) {
+      let slot = unsafe { *((env as *const u64).add(1)) } as u32;
+      let row = unsafe { *((env as *const u64).add(2)) } as u32;
+      let done = zo_state_arr_row_field_get(slot, row, 1);
+
+      zo_state_arr_row_field_set_bool(slot, row, 1, (done == 0) as i64);
+    }
+
+    let _serial = state_lock();
+    zo_state_init(460);
+    let slot: u32 = 451;
+
+    for row in 0u64..2 {
+      zo_state_arr_row_begin(slot);
+      let task = encode_length_prefixed(b"x");
+      unsafe { zo_state_arr_row_field(slot, task.as_ptr()) };
+      zo_state_arr_row_field_bool(slot, 0);
+
+      let code_ptr = toggle_captured_row as *const () as u64;
+      let boxed = Box::into_raw(Box::new([code_ptr, slot as u64, row]));
+      let tagged = (boxed as u64) | 1;
+      zo_state_arr_row_field_int(slot, tagged as i64);
+      zo_state_arr_row_end(slot);
+    }
+
+    let recipe = vec![
+      li(),
+      UiCommand::Element {
+        tag: ElementTag::Input,
+        attrs: vec![],
+        self_closing: true,
+      },
+      UiCommand::Event {
+        widget_id: "c".into(),
+        event_kind: EventKind::Change,
+        handler: zo_ui_protocol::list_item_closure_handler(2),
+      },
+      UiCommand::EndElement,
+    ];
+
+    let registry = build_registry(
+      SendPtr(noop_dispatch as _),
+      Arc::new(Mutex::new(vec![])),
+      RegistryInputs {
+        base: Vec::new(),
+        lists: vec![ListBindingDecoded {
+          cmd_idx: 0,
+          items_slot: slot,
+          recipe,
+        }],
+        attrs: Vec::new(),
+        bindings_ptr: SendPtr(std::ptr::null()),
+        bindings_count: 0,
+        report: Arc::new(Mutex::new(UpdateReport::default())),
+        conditionals: Vec::new(),
+      },
+    );
+
+    set_event_row(1);
+    let fired = registry.dispatch(
+      &zo_ui_protocol::list_item_closure_handler(2),
+      &crate::render::EventPayload::with_value(""),
+    );
+    set_event_row(-1);
+
+    assert!(fired, "the per-row closure handler must be registered");
+    assert_eq!(
+      zo_state_arr_row_field_get(slot, 0, 1),
+      0,
+      "row 0's closure must NOT run"
+    );
+    assert_eq!(
+      zo_state_arr_row_field_get(slot, 1, 1),
+      1,
+      "row 1's OWN stored closure ran and toggled its `done`"
+    );
+  }
+
+  #[test]
+  fn per_instance_bare_closure_dispatches_directly() {
+    extern "C" fn toggle_row_zero() {
+      let done = zo_state_arr_row_field_get(453, 0, 1);
+      zo_state_arr_row_field_set_bool(453, 0, 1, (done == 0) as i64);
+    }
+
+    let _serial = state_lock();
+    zo_state_init(460);
+    let slot: u32 = 453;
+
+    zo_state_arr_row_begin(slot);
+    let task = encode_length_prefixed(b"x");
+    unsafe { zo_state_arr_row_field(slot, task.as_ptr()) };
+    zo_state_arr_row_field_bool(slot, 0);
+    let bare = toggle_row_zero as *const () as i64;
+    assert_eq!(bare & 1, 0, "a function pointer must be even");
+    zo_state_arr_row_field_int(slot, bare);
+    zo_state_arr_row_end(slot);
+
+    let recipe = vec![
+      li(),
+      UiCommand::Element {
+        tag: ElementTag::Input,
+        attrs: vec![],
+        self_closing: true,
+      },
+      UiCommand::Event {
+        widget_id: "c".into(),
+        event_kind: EventKind::Change,
+        handler: zo_ui_protocol::list_item_closure_handler(2),
+      },
+      UiCommand::EndElement,
+    ];
+
+    let registry = build_registry(
+      SendPtr(noop_dispatch as _),
+      Arc::new(Mutex::new(vec![])),
+      RegistryInputs {
+        base: Vec::new(),
+        lists: vec![ListBindingDecoded {
+          cmd_idx: 0,
+          items_slot: slot,
+          recipe,
+        }],
+        attrs: Vec::new(),
+        bindings_ptr: SendPtr(std::ptr::null()),
+        bindings_count: 0,
+        report: Arc::new(Mutex::new(UpdateReport::default())),
+        conditionals: Vec::new(),
+      },
+    );
+
+    set_event_row(0);
+    let fired = registry.dispatch(
+      &zo_ui_protocol::list_item_closure_handler(2),
+      &crate::render::EventPayload::with_value(""),
+    );
+    set_event_row(-1);
+
+    assert!(fired);
+    assert_eq!(
+      zo_state_arr_row_field_get(slot, 0, 1),
+      1,
+      "the bare (non-capturing) closure ran and flipped its row"
     );
   }
 }

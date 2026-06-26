@@ -933,6 +933,7 @@ fn translate_body(
         array,
         index,
         ty_id,
+        ..
       } => {
         // Runtime-indexed read: `arr[i]`. Data starts at
         // offset 8 because of the length prefix; compute the
@@ -1395,6 +1396,9 @@ fn translate_body(
         let var = match src {
           LoadSource::Param(idx) => ctx.params.get(*idx as usize).copied(),
           LoadSource::Local(sym) => ctx.vars.get(sym).copied(),
+          // Capturing closures are an AArch64-backend feature; the
+          // cranelift path does not lower them.
+          LoadSource::Capture(_) => None,
         };
         let Some(var) = var else {
           emit_exit_1(tctx, builder);
