@@ -513,7 +513,7 @@ pub fn apply_list_bindings(
               handler,
             } => out.push(UiCommand::Event {
               widget_id: format!("{handler}__{row_idx}"),
-              event_kind: event_kind.clone(),
+              event_kind: *event_kind,
               handler: handler.clone(),
             }),
           }
@@ -558,7 +558,7 @@ pub fn apply_list_bindings(
                   handler,
                 } => out.push(UiCommand::Event {
                   widget_id: format!("{handler}__{row_idx}"),
-                  event_kind: event_kind.clone(),
+                  event_kind: *event_kind,
                   handler: handler.clone(),
                 }),
               }

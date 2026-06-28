@@ -16,6 +16,7 @@ use crate::reactive::{
 };
 use crate::render::{EventHandler, EventRegistry};
 
+use zo_ui_protocol::closure_box;
 use zo_ui_protocol::codec::{self, CodecError};
 use zo_ui_protocol::{Attr, ConditionalPayload, LIST_ITEM_SENTINEL, UiCommand};
 
@@ -171,7 +172,10 @@ fn dirty() -> &'static Mutex<DirtySet> {
 /// caller's reused scratch buffer — no allocation on the event
 /// path.
 pub fn drain_dirty(into: &mut Vec<u32>) {
-  dirty().lock().unwrap().drain_into(into);
+  dirty()
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .drain_into(into);
 }
 
 /// Encode `bytes` into `[len: u64][bytes][null]` layout — mirrors
@@ -239,6 +243,23 @@ pub struct ConditionalBindingAbi {
   pub _pad: u32,
   pub payload_ptr: *const u8,
   pub payload_len: usize,
+}
+
+/// One reactive computed `{expr}` binding (`<p>{n * 2}</p>`). The
+/// runtime invokes `code_ptr` — the bare, no-capture `__interp_N`
+/// recompute closure (`extern "C" fn() -> i64`) — takes the returned
+/// length-prefixed `str`, and sets `commands[cmd_idx]`'s `Text`. The
+/// blob at `(deps_ptr, deps_len)` is a postcard `Vec<u32>` of the
+/// state slots the closure reads, so the dirty path re-fires only
+/// when one of them changes. Field order + sizes are ABI: `cmd_idx`@0,
+/// `_pad`@4, `code_ptr`@8, `deps_ptr`@16, `deps_len`@24 (32 bytes).
+#[repr(C)]
+pub struct ComputedBindingAbi {
+  pub cmd_idx: u32,
+  pub _pad: u32,
+  pub code_ptr: *const (),
+  pub deps_ptr: *const u8,
+  pub deps_len: usize,
 }
 
 /// One reactive attribute binding (`<input value={input_val}>`).
@@ -320,6 +341,12 @@ pub struct ZoRuntimeContext {
   /// Number of `ConditionalBindingAbi`s at
   /// `conditional_bindings_ptr`.
   pub conditional_bindings_count: usize,
+  /// Pointer to an array of `ComputedBindingAbi` records —
+  /// reactive `{expr}` text (`<p>{n * 2}</p>`). Null / count 0 =
+  /// none. Read only when the program ships computed bindings.
+  pub computed_bindings_ptr: *const ComputedBindingAbi,
+  /// Number of `ComputedBindingAbi`s at `computed_bindings_ptr`.
+  pub computed_bindings_count: usize,
 }
 
 /// Send wrapper for a raw pointer or fn pointer. The exe's
@@ -356,31 +383,33 @@ pub unsafe fn decode_template(
 /// valid empty-string pointer rather than crashing.
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_init(count: u32) {
-  let mut state = state().lock().unwrap();
+  let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
 
   if state.len() < count as usize {
     state.resize(count as usize, 0);
   }
 
-  let mut str_state = str_state().lock().unwrap();
+  let mut str_state = str_state().lock().unwrap_or_else(|e| e.into_inner());
 
   if str_state.len() < count as usize {
     str_state.resize_with(count as usize, || encode_length_prefixed(b""));
   }
 
-  let mut arr_state = arr_state().lock().unwrap();
+  let mut arr_state = arr_state().lock().unwrap_or_else(|e| e.into_inner());
 
   if arr_state.len() < count as usize {
     arr_state.resize_with(count as usize, Vec::new);
   }
 
-  let mut struct_state = struct_state().lock().unwrap();
+  let mut struct_state =
+    struct_state().lock().unwrap_or_else(|e| e.into_inner());
 
   if struct_state.len() < count as usize {
     struct_state.resize_with(count as usize, Vec::new);
   }
 
-  let mut arr_rows_state = arr_rows_state().lock().unwrap();
+  let mut arr_rows_state =
+    arr_rows_state().lock().unwrap_or_else(|e| e.into_inner());
 
   if arr_rows_state.len() < count as usize {
     arr_rows_state.resize_with(count as usize, Vec::new);
@@ -388,7 +417,10 @@ pub extern "C" fn zo_state_init(count: u32) {
 
   // Size the dirty set in lockstep (grow-only) so every
   // declared slot has a bit before the first write.
-  dirty().lock().unwrap().ensure(count as usize);
+  dirty()
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .ensure(count as usize);
 }
 
 /// Read state slot `slot`. Returns 0 for out-of-range
@@ -397,7 +429,7 @@ pub extern "C" fn zo_state_init(count: u32) {
 /// against a newer runtime should fail soft, not crash).
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_get(slot: u32) -> i64 {
-  let state = state().lock().unwrap();
+  let state = state().lock().unwrap_or_else(|e| e.into_inner());
 
   state.get(slot as usize).copied().unwrap_or(0)
 }
@@ -408,7 +440,7 @@ pub extern "C" fn zo_state_get(slot: u32) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_set(slot: u32, value: i64) {
   {
-    let mut state = state().lock().unwrap();
+    let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(s) = state.get_mut(slot as usize) else {
       return;
     };
@@ -418,7 +450,7 @@ pub extern "C" fn zo_state_set(slot: u32, value: i64) {
 
   // Mark dirty only after a successful write — a dropped
   // out-of-range write changes nothing, so it stays clean.
-  dirty().lock().unwrap().mark(slot);
+  dirty().lock().unwrap_or_else(|e| e.into_inner()).mark(slot);
 }
 
 /// Copy the length-prefixed string at `ptr` into the
@@ -444,7 +476,7 @@ pub unsafe extern "C" fn zo_state_set_str(slot: u32, ptr: *const u8) {
   let encoded = encode_length_prefixed(bytes);
 
   {
-    let mut str_state = str_state().lock().unwrap();
+    let mut str_state = str_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(slot_buf) = str_state.get_mut(slot as usize) else {
       return;
     };
@@ -452,7 +484,7 @@ pub unsafe extern "C" fn zo_state_set_str(slot: u32, ptr: *const u8) {
     *slot_buf = encoded;
   }
 
-  dirty().lock().unwrap().mark(slot);
+  dirty().lock().unwrap_or_else(|e| e.into_inner()).mark(slot);
 }
 
 /// Return a pointer to `slot`'s length-prefixed bytes; it dangles if
@@ -465,7 +497,7 @@ pub extern "C" fn zo_state_get_str(slot: u32) -> *const u8 {
   // `empty_static_matches_encoded_empty` enforces lockstep.
   static EMPTY: [u8; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0];
 
-  let str_state = str_state().lock().unwrap();
+  let str_state = str_state().lock().unwrap_or_else(|e| e.into_inner());
 
   match str_state.get(slot as usize) {
     Some(buf) => buf.as_ptr(),
@@ -479,7 +511,8 @@ pub extern "C" fn zo_state_get_str(slot: u32) -> *const u8 {
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_set_struct_word(slot: u32, val: i64) {
   {
-    let mut struct_state = struct_state().lock().unwrap();
+    let mut struct_state =
+      struct_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(slot_buf) = struct_state.get_mut(slot as usize) else {
       return;
     };
@@ -488,7 +521,7 @@ pub extern "C" fn zo_state_set_struct_word(slot: u32, val: i64) {
     slot_buf.extend_from_slice(&val.to_le_bytes());
   }
 
-  dirty().lock().unwrap().mark(slot);
+  dirty().lock().unwrap_or_else(|e| e.into_inner()).mark(slot);
 }
 
 /// Return a stable pointer to struct slot `slot`'s bytes, so a `mut
@@ -500,7 +533,7 @@ pub extern "C" fn zo_state_set_struct_word(slot: u32, val: i64) {
 pub extern "C" fn zo_state_get_struct(slot: u32) -> *const u8 {
   static EMPTY: [u8; 16] = [0; 16];
 
-  let struct_state = struct_state().lock().unwrap();
+  let struct_state = struct_state().lock().unwrap_or_else(|e| e.into_inner());
 
   match struct_state.get(slot as usize) {
     Some(buf) if !buf.is_empty() => buf.as_ptr(),
@@ -527,7 +560,7 @@ pub unsafe extern "C" fn zo_state_arr_push(slot: u32, ptr: *const u8) {
   let item = String::from_utf8_lossy(bytes).into_owned();
 
   {
-    let mut arr_state = arr_state().lock().unwrap();
+    let mut arr_state = arr_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(slot_vec) = arr_state.get_mut(slot as usize) else {
       return;
     };
@@ -535,7 +568,7 @@ pub unsafe extern "C" fn zo_state_arr_push(slot: u32, ptr: *const u8) {
     slot_vec.push(item);
   }
 
-  dirty().lock().unwrap().mark(slot);
+  dirty().lock().unwrap_or_else(|e| e.into_inner()).mark(slot);
 }
 
 /// Assign one item of a reactive `[]str` slot in place — `todos[i] =
@@ -559,7 +592,7 @@ pub unsafe extern "C" fn zo_state_arr_set(
   let item = String::from_utf8_lossy(bytes).into_owned();
 
   {
-    let mut arr_state = arr_state().lock().unwrap();
+    let mut arr_state = arr_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(slot_vec) = arr_state.get_mut(slot as usize) else {
       return;
     };
@@ -570,14 +603,14 @@ pub unsafe extern "C" fn zo_state_arr_set(
     *entry = item;
   }
 
-  dirty().lock().unwrap().mark(slot);
+  dirty().lock().unwrap_or_else(|e| e.into_inner()).mark(slot);
 }
 
 /// Number of elements in array slot `slot` (0 for an unset /
 /// out-of-range slot). The reactive `todos.len` read.
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_arr_len(slot: u32) -> u64 {
-  let arr_state = arr_state().lock().unwrap();
+  let arr_state = arr_state().lock().unwrap_or_else(|e| e.into_inner());
 
   arr_state.get(slot as usize).map_or(0, |v| v.len() as u64)
 }
@@ -587,7 +620,7 @@ pub extern "C" fn zo_state_arr_len(slot: u32) -> u64 {
 /// `ARR_STATE` lock while it walks the recipe. Empty for an
 /// unset / out-of-range slot.
 pub fn arr_slot_items(slot: u32) -> Vec<String> {
-  let arr_state = arr_state().lock().unwrap();
+  let arr_state = arr_state().lock().unwrap_or_else(|e| e.into_inner());
 
   arr_state.get(slot as usize).cloned().unwrap_or_default()
 }
@@ -598,7 +631,7 @@ pub fn arr_slot_items(slot: u32) -> Vec<String> {
 /// `zo_state_arr_push`. Out-of-range slots no-op.
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_arr_row_begin(slot: u32) {
-  let mut rows = arr_rows_state().lock().unwrap();
+  let mut rows = arr_rows_state().lock().unwrap_or_else(|e| e.into_inner());
 
   if let Some(slot_rows) = rows.get_mut(slot as usize) {
     slot_rows.push(Vec::new());
@@ -659,7 +692,7 @@ pub extern "C" fn zo_state_arr_row_field_char(slot: u32, value: u32) {
 /// Append `field` to the current (last) row on slot `slot` — the
 /// shared tail of every `zo_state_arr_row_field*`.
 fn push_row_field(slot: u32, field: FieldVal) {
-  let mut rows = arr_rows_state().lock().unwrap();
+  let mut rows = arr_rows_state().lock().unwrap_or_else(|e| e.into_inner());
 
   if let Some(slot_rows) = rows.get_mut(slot as usize)
     && let Some(row) = slot_rows.last_mut()
@@ -672,14 +705,14 @@ fn push_row_field(slot: u32, field: FieldVal) {
 /// bound list re-renders.
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_arr_row_end(slot: u32) {
-  dirty().lock().unwrap().mark(slot);
+  dirty().lock().unwrap_or_else(|e| e.into_inner()).mark(slot);
 }
 
 /// Row count of the reactive `[]Struct` slot — `todos.len()` over a
 /// list state cell. Out-of-range / unset slots are length 0.
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_arr_rows_len(slot: u32) -> i64 {
-  let rows = arr_rows_state().lock().unwrap();
+  let rows = arr_rows_state().lock().unwrap_or_else(|e| e.into_inner());
 
   rows.get(slot as usize).map(Vec::len).unwrap_or(0) as i64
 }
@@ -694,7 +727,7 @@ pub extern "C" fn zo_state_arr_row_field_get(
   row: u32,
   field: u32,
 ) -> i64 {
-  let rows = arr_rows_state().lock().unwrap();
+  let rows = arr_rows_state().lock().unwrap_or_else(|e| e.into_inner());
 
   rows
     .get(slot as usize)
@@ -785,7 +818,7 @@ pub unsafe extern "C" fn zo_state_arr_row_field_set_str(
 /// Overwrite `row[field]` on slot `slot` with `value` and mark the
 /// slot dirty — the shared tail of every `zo_state_arr_row_field_set_*`.
 fn set_row_field(slot: u32, row: u32, field: u32, value: FieldVal) {
-  let mut rows = arr_rows_state().lock().unwrap();
+  let mut rows = arr_rows_state().lock().unwrap_or_else(|e| e.into_inner());
 
   if let Some(slot_rows) = rows.get_mut(slot as usize)
     && let Some(row_fields) = slot_rows.get_mut(row as usize)
@@ -795,7 +828,7 @@ fn set_row_field(slot: u32, row: u32, field: u32, value: FieldVal) {
   }
 
   drop(rows);
-  dirty().lock().unwrap().mark(slot);
+  dirty().lock().unwrap_or_else(|e| e.into_inner()).mark(slot);
 }
 
 /// Remove row `row` from the reactive `[]Struct` slot and mark it
@@ -805,7 +838,7 @@ fn set_row_field(slot: u32, row: u32, field: u32, value: FieldVal) {
 /// earlier removals shift later rows down.
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_arr_row_remove(slot: u32, row: u32) {
-  let mut rows = arr_rows_state().lock().unwrap();
+  let mut rows = arr_rows_state().lock().unwrap_or_else(|e| e.into_inner());
 
   if let Some(slot_rows) = rows.get_mut(slot as usize)
     && (row as usize) < slot_rows.len()
@@ -814,14 +847,14 @@ pub extern "C" fn zo_state_arr_row_remove(slot: u32, row: u32) {
   }
 
   drop(rows);
-  dirty().lock().unwrap().mark(slot);
+  dirty().lock().unwrap_or_else(|e| e.into_inner()).mark(slot);
 }
 
 /// Snapshot the struct rows of slot `slot` for the list re-render —
 /// cloned so the renderer never holds the `ARR_ROWS_STATE` lock
 /// while it walks the recipe. Empty for an unset / out-of-range slot.
 pub fn arr_slot_rows(slot: u32) -> Vec<Vec<FieldVal>> {
-  let rows = arr_rows_state().lock().unwrap();
+  let rows = arr_rows_state().lock().unwrap_or_else(|e| e.into_inner());
 
   rows.get(slot as usize).cloned().unwrap_or_default()
 }
@@ -893,7 +926,7 @@ fn push_per_row_event(
 
   out.push(UiCommand::Event {
     widget_id: widget,
-    event_kind: event_kind.clone(),
+    event_kind: *event_kind,
     handler: handler.to_string(),
   });
 }
@@ -1140,6 +1173,53 @@ pub unsafe fn decode_attr_bindings(
     .collect()
 }
 
+/// One computed `{expr}` binding decoded from the AOT context: the
+/// placeholder `Text` command it fills, the bare recompute-closure
+/// address, and the state slots it reads.
+pub struct ComputedBindingDecoded {
+  pub cmd_idx: usize,
+  pub code_ptr: u64,
+  pub dep_slots: Vec<u32>,
+}
+
+/// Decode the context's `ComputedBindingAbi` array. Null pointer →
+/// no bindings.
+///
+/// # Safety
+///
+/// `ctx.computed_bindings_ptr` must be null or point to
+/// `ctx.computed_bindings_count` valid entries whose `deps_ptr`
+/// ranges hold postcard-encoded `Vec<u32>` slot lists.
+pub unsafe fn decode_computed_bindings(
+  ctx: &ZoRuntimeContext,
+) -> Vec<ComputedBindingDecoded> {
+  if ctx.computed_bindings_ptr.is_null() {
+    return Vec::new();
+  }
+
+  let abis = unsafe {
+    slice::from_raw_parts(
+      ctx.computed_bindings_ptr,
+      ctx.computed_bindings_count,
+    )
+  };
+  let mut out = Vec::with_capacity(abis.len());
+
+  for abi in abis {
+    let bytes = unsafe { slice::from_raw_parts(abi.deps_ptr, abi.deps_len) };
+    let dep_slots =
+      codec::decode_payload::<Vec<u32>>(bytes).unwrap_or_default();
+
+    out.push(ComputedBindingDecoded {
+      cmd_idx: abi.cmd_idx as usize,
+      code_ptr: abi.code_ptr as u64,
+      dep_slots,
+    });
+  }
+
+  out
+}
+
 /// Re-apply each attribute binding whose slot passes `should_fire`
 /// — read the slot's current value and `set_attr` it on the bound
 /// element's attribute. The element already carries the attr name
@@ -1176,6 +1256,42 @@ fn apply_attr_bindings(
   }
 }
 
+/// Recompute each computed `{expr}` whose dep slots pass `should_fire`
+/// — invoke its bare closure, read the returned length-prefixed `str`,
+/// and write it into the bound `Text`. The closure reads its deps from
+/// the state cells, so it takes no arguments.
+fn apply_computed_bindings(
+  cmds: &mut [UiCommand],
+  computed: &[ComputedBindingDecoded],
+  should_fire: impl Fn(u32) -> bool,
+) {
+  for binding in computed {
+    if !binding.dep_slots.iter().any(|&slot| should_fire(slot)) {
+      continue;
+    }
+
+    // SAFETY: `code_ptr` is the bare, even code pointer of a
+    // no-capture `__interp_N` closure emitted by codegen
+    // (`extern "C" fn() -> i64`); it returns a pointer to a
+    // length-prefixed `str` buffer that outlives the call.
+    let text = unsafe {
+      let invoke: extern "C" fn() -> i64 =
+        std::mem::transmute(binding.code_ptr);
+      let ptr = invoke() as *const u8;
+
+      if ptr.is_null() {
+        continue;
+      }
+
+      String::from_utf8_lossy(read_length_prefixed(ptr)).into_owned()
+    };
+
+    if let Some(UiCommand::Text(text_cmd)) = cmds.get_mut(binding.cmd_idx) {
+      *text_cmd = text;
+    }
+  }
+}
+
 /// Rebuild the command stream from the static `base` template:
 /// bake every text binding from the global state, re-apply every
 /// attribute binding, then splice each list's rendered items over
@@ -1201,6 +1317,7 @@ pub unsafe fn rebuild_with_regions(
     attrs,
     lists,
     conditionals,
+    computed,
   } = inputs;
   let mut cmds = base.to_vec();
 
@@ -1216,6 +1333,10 @@ pub unsafe fn rebuild_with_regions(
   // commands (e.g. the `<input>`), all of which sit before any
   // region in the current shapes.
   apply_attr_bindings(&mut cmds, attrs, |_| true);
+
+  // Computed text applies before splices too — `<p>{n * 2}</p>` sits
+  // in the base, ahead of any region in the current shapes.
+  apply_computed_bindings(&mut cmds, computed, |_| true);
 
   // Conditional regions splice FIRST, against base coordinates;
   // their deltas shift every later list anchor — the same order
@@ -1310,6 +1431,7 @@ pub struct RebuildInputs<'a> {
   pub attrs: &'a [AttrBindingDecoded],
   pub lists: &'a [ListBindingDecoded],
   pub conditionals: &'a [ConditionalDecoded],
+  pub computed: &'a [ComputedBindingDecoded],
 }
 
 /// Refresh every reactive `commands[cmd_idx]` from
@@ -1393,8 +1515,8 @@ pub unsafe fn refresh_bindings_from_global(
   bindings_count: usize,
   commands: &mut [UiCommand],
 ) {
-  let state = state().lock().unwrap();
-  let str_state = str_state().lock().unwrap();
+  let state = state().lock().unwrap_or_else(|e| e.into_inner());
+  let str_state = str_state().lock().unwrap_or_else(|e| e.into_inner());
 
   unsafe {
     refresh_bindings(&state, &str_state, bindings_ptr, bindings_count, commands)
@@ -1452,7 +1574,7 @@ unsafe fn build_text_binding_graph(
 /// the per-event `refresh_dirty` reads.
 fn state_slot_text(slot: u32, is_str: bool) -> Option<String> {
   if is_str {
-    let str_state = str_state().lock().unwrap();
+    let str_state = str_state().lock().unwrap_or_else(|e| e.into_inner());
     let buf = str_state.get(slot as usize)?;
 
     if buf.len() < 8 {
@@ -1467,7 +1589,7 @@ fn state_slot_text(slot: u32, is_str: bool) -> Option<String> {
 
     Some(String::from_utf8_lossy(&buf[8..8 + len]).into_owned())
   } else {
-    let state = state().lock().unwrap();
+    let state = state().lock().unwrap_or_else(|e| e.into_inner());
 
     Some(state.get(slot as usize)?.to_string())
   }
@@ -1526,6 +1648,8 @@ pub struct RegistryInputs {
   pub report: Arc<Mutex<UpdateReport>>,
   /// Decoded tier-2 conditionals (empty when none).
   pub conditionals: Vec<ConditionalDecoded>,
+  /// Decoded computed `{expr}` bindings (empty when none).
+  pub computed: Vec<ComputedBindingDecoded>,
 }
 
 /// Build an `EventRegistry` whose callbacks dispatch through
@@ -1555,6 +1679,7 @@ pub fn build_registry(
     bindings_count,
     report,
     conditionals,
+    computed,
   } = inputs;
   let mut registry = EventRegistry::new();
 
@@ -1568,6 +1693,7 @@ pub fn build_registry(
       .collect(),
   ));
   let conditionals = Arc::new(conditionals);
+  let computed = Arc::new(computed);
   let mut seen: HashSet<String> = HashSet::new();
   let mut handler_idx: u32 = 0;
 
@@ -1626,6 +1752,7 @@ pub fn build_registry(
     let report = Arc::clone(&report);
     let list_keys = Arc::clone(&list_keys);
     let conditionals = Arc::clone(&conditionals);
+    let computed = Arc::clone(&computed);
     let cb: EventHandler = Box::new(move |payload| {
       // RFC 2229 disjoint captures would otherwise pull
       // `dispatch_send.0` / `bindings_send.0` directly into the
@@ -1660,18 +1787,18 @@ pub fn build_registry(
             // `CallIndirect`: a capturing closure is a heap box with
             // the low bit set; a non-capturing closure / `fun` ref is
             // a bare, even code pointer.
-            if box_ptr & 1 != 0 {
-              let env = box_ptr & !1u64;
+            if box_ptr & closure_box::TAG != 0 {
+              let env = box_ptr & !closure_box::TAG;
 
               // SAFETY: `env` is a program-allocated closure box
               // (this dylib shares the program's address space).
-              // Its first word is the closure's code pointer,
-              // emitted by codegen's `MakeClosure` with an
-              // `extern "C" fn(u64)` (env-last) signature; the box
-              // outlives this call (it lives in the row's `Fn`
-              // field). The tag bit guaranteed `env != 0`.
+              // Its code-pointer slot holds an `extern "C" fn(u64)`
+              // (env-last), emitted by codegen's `MakeClosure`; the box
+              // outlives this call (it lives in the row's `Fn` field).
+              // The tag bit guaranteed `env != 0`.
               unsafe {
-                let code_ptr = *(env as *const u64);
+                let code_ptr =
+                  *((env + closure_box::CODE_PTR_OFFSET as u64) as *const u64);
                 let invoke: extern "C" fn(u64) = std::mem::transmute(code_ptr);
 
                 invoke(env);
@@ -1710,7 +1837,7 @@ pub fn build_registry(
       let hits_list = lists.iter().any(|l| written.contains(&l.items_slot));
       let hits_conditional =
         conditionals.iter().any(|c| written.contains(&c.slot));
-      let mut cmds = cmds_arc.lock().unwrap();
+      let mut cmds = cmds_arc.lock().unwrap_or_else(|e| e.into_inner());
 
       if hits_list || hits_conditional {
         // Keyed diff per written list: same item count means the
@@ -1720,7 +1847,7 @@ pub fn build_registry(
         // shifts every index after the splice; report it
         // structural and carry the edit script for view layers
         // that can apply it.
-        let mut keys = list_keys.lock().unwrap();
+        let mut keys = list_keys.lock().unwrap_or_else(|e| e.into_inner());
         let mut edits = Vec::new();
         let mut shape_kept = true;
 
@@ -1753,10 +1880,11 @@ pub fn build_registry(
             attrs: attrs.as_slice(),
             lists: lists.as_slice(),
             conditionals: conditionals.as_slice(),
+            computed: computed.as_slice(),
           })
         };
 
-        let mut report = report.lock().unwrap();
+        let mut report = report.lock().unwrap_or_else(|e| e.into_inner());
 
         // The push fast path: one list, all edits tail inserts,
         // existing items to anchor on — the appended command
@@ -1823,7 +1951,19 @@ pub fn build_registry(
           }
         }
 
-        let mut report = report.lock().unwrap();
+        // Recompute each computed `{expr}` whose dep slot the handler
+        // wrote, then mark the bound command touched.
+        apply_computed_bindings(&mut cmds, computed.as_slice(), |slot| {
+          written.contains(&slot)
+        });
+
+        for binding in computed.iter() {
+          if binding.dep_slots.iter().any(|s| written.contains(s)) {
+            touched.mark(binding.cmd_idx as u32);
+          }
+        }
+
+        let mut report = report.lock().unwrap_or_else(|e| e.into_inner());
 
         report.structural = false;
         report.appended = None;
@@ -1869,6 +2009,8 @@ mod tests {
       attr_bindings_count: 0,
       conditional_bindings_ptr: std::ptr::null(),
       conditional_bindings_count: 0,
+      computed_bindings_ptr: std::ptr::null(),
+      computed_bindings_count: 0,
     }
   }
 
@@ -2597,6 +2739,7 @@ mod tests {
         bindings_count: 0,
         report: Arc::clone(&report),
         conditionals: Vec::new(),
+        computed: Vec::new(),
       },
     );
 
@@ -2614,7 +2757,7 @@ mod tests {
     registry.dispatch("__push", &EventPayload::default());
 
     {
-      let report = report.lock().unwrap();
+      let report = report.lock().unwrap_or_else(|e| e.into_inner());
 
       assert!(report.structural, "a push changes the item count");
       assert_eq!(
@@ -2631,7 +2774,7 @@ mod tests {
     unsafe { zo_state_arr_push(460, d.as_ptr()) };
     registry.dispatch("__push", &EventPayload::default());
 
-    let report = report.lock().unwrap();
+    let report = report.lock().unwrap_or_else(|e| e.into_inner());
 
     assert_eq!(
       report.list_edits,
@@ -2640,7 +2783,7 @@ mod tests {
     );
 
     // The stream itself grew by one recipe stride per push.
-    let cmds = shared.lock().unwrap();
+    let cmds = shared.lock().unwrap_or_else(|e| e.into_inner());
     let li_count = cmds
       .iter()
       .filter(
@@ -2693,6 +2836,8 @@ mod tests {
       attr_bindings_count: 0,
       conditional_bindings_ptr: std::ptr::null(),
       conditional_bindings_count: 0,
+      computed_bindings_ptr: std::ptr::null(),
+      computed_bindings_count: 0,
     };
 
     let decoded = unsafe { decode_list_bindings(&ctx) };
@@ -2740,6 +2885,7 @@ mod tests {
         attrs: &[],
         lists: &lists,
         conditionals: &[],
+        computed: &[],
       })
     };
 
@@ -2860,6 +3006,7 @@ mod tests {
         bindings_count: 0,
         report: Arc::new(Mutex::new(UpdateReport::default())),
         conditionals: Vec::new(),
+        computed: Vec::new(),
       },
     );
     let mut out: Vec<String> = cmds
@@ -2955,6 +3102,7 @@ mod tests {
         bindings_count: 0,
         report: Arc::new(Mutex::new(UpdateReport::default())),
         conditionals: Vec::new(),
+        computed: Vec::new(),
       },
     );
 
@@ -2966,9 +3114,15 @@ mod tests {
 
   #[test]
   fn per_instance_stored_closure_dispatches_through_the_box() {
+    // Reads its captures at the layout codegen emits — the same
+    // `closure_box` offsets the runtime untags and dispatches through.
     extern "C" fn toggle_captured_row(env: u64) {
-      let slot = unsafe { *((env as *const u64).add(1)) } as u32;
-      let row = unsafe { *((env as *const u64).add(2)) } as u32;
+      let slot = unsafe {
+        *((env + closure_box::capture_offset(0) as u64) as *const u64)
+      } as u32;
+      let row = unsafe {
+        *((env + closure_box::capture_offset(1) as u64) as *const u64)
+      } as u32;
       let done = zo_state_arr_row_field_get(slot, row, 1);
 
       zo_state_arr_row_field_set_bool(slot, row, 1, (done == 0) as i64);
@@ -2986,7 +3140,7 @@ mod tests {
 
       let code_ptr = toggle_captured_row as *const () as u64;
       let boxed = Box::into_raw(Box::new([code_ptr, slot as u64, row]));
-      let tagged = (boxed as u64) | 1;
+      let tagged = (boxed as u64) | closure_box::TAG;
       zo_state_arr_row_field_int(slot, tagged as i64);
       zo_state_arr_row_end(slot);
     }
@@ -3021,6 +3175,7 @@ mod tests {
         bindings_count: 0,
         report: Arc::new(Mutex::new(UpdateReport::default())),
         conditionals: Vec::new(),
+        computed: Vec::new(),
       },
     );
 
@@ -3060,7 +3215,11 @@ mod tests {
     unsafe { zo_state_arr_row_field(slot, task.as_ptr()) };
     zo_state_arr_row_field_bool(slot, 0);
     let bare = toggle_row_zero as *const () as i64;
-    assert_eq!(bare & 1, 0, "a function pointer must be even");
+    assert_eq!(
+      bare & closure_box::TAG as i64,
+      0,
+      "a bare fn must be untagged"
+    );
     zo_state_arr_row_field_int(slot, bare);
     zo_state_arr_row_end(slot);
 
@@ -3094,6 +3253,7 @@ mod tests {
         bindings_count: 0,
         report: Arc::new(Mutex::new(UpdateReport::default())),
         conditionals: Vec::new(),
+        computed: Vec::new(),
       },
     );
 

@@ -1008,7 +1008,9 @@ fn translate_body(
           .ins()
           .store(MemFlags::new(), v, addr, AGG_SLOT_SIZE as i32);
       }
-      Insn::ArrayLen { dst, array, ty_id } => {
+      Insn::ArrayLen {
+        dst, array, ty_id, ..
+      } => {
         // Length is the u64 LE prefix at offset 0. Load at the
         // SIR-declared return width (often `s32` / `int`) so
         // downstream ops that compare `i < len` see matched

@@ -266,12 +266,12 @@ impl StateCell {
 
   /// Read the current value.
   pub fn get(&self) -> StateValue {
-    self.value.lock().unwrap().clone()
+    self.value.lock().unwrap_or_else(|e| e.into_inner()).clone()
   }
 
   /// Set a new value, marking the cell's slot dirty.
   pub fn set(&self, value: StateValue) {
-    *self.value.lock().unwrap() = value;
+    *self.value.lock().unwrap_or_else(|e| e.into_inner()) = value;
     self.mark_dirty();
   }
 
@@ -281,7 +281,7 @@ impl StateCell {
   /// `Vec<String>` per event. Returns `None` when the cell
   /// is some other variant.
   pub fn with_strs<R>(&self, f: impl FnOnce(&[String]) -> R) -> Option<R> {
-    let guard = self.value.lock().unwrap();
+    let guard = self.value.lock().unwrap_or_else(|e| e.into_inner());
 
     match &*guard {
       StateValue::Strs(v) => Some(f(v)),
@@ -293,7 +293,7 @@ impl StateCell {
   /// lock — the `Rows` sibling of `with_strs` for the
   /// `{item.field}` list path. `None` for any other variant.
   pub fn with_rows<R>(&self, f: impl FnOnce(&[Vec<String>]) -> R) -> Option<R> {
-    let guard = self.value.lock().unwrap();
+    let guard = self.value.lock().unwrap_or_else(|e| e.into_inner());
 
     match &*guard {
       StateValue::Rows(v) => Some(f(v)),
@@ -306,20 +306,23 @@ impl StateCell {
   /// param-binding decision (lets us pick `StrArrRef`
   /// without cloning the `Vec`).
   pub fn is_strs(&self) -> bool {
-    matches!(*self.value.lock().unwrap(), StateValue::Strs(_))
+    matches!(
+      *self.value.lock().unwrap_or_else(|e| e.into_inner()),
+      StateValue::Strs(_)
+    )
   }
 
   /// Apply a mutation function to the value, marking the cell's
   /// slot dirty.
   pub fn mutate(&self, f: impl FnOnce(&mut StateValue)) {
-    f(&mut self.value.lock().unwrap());
+    f(&mut self.value.lock().unwrap_or_else(|e| e.into_inner()));
     self.mark_dirty();
   }
 
   /// Mark this cell's slot in the shared dirty set, when wired.
   fn mark_dirty(&self) {
     if let Some((dirty, slot)) = &self.dirty {
-      dirty.lock().unwrap().mark(*slot);
+      dirty.lock().unwrap_or_else(|e| e.into_inner()).mark(*slot);
     }
   }
 }
@@ -394,7 +397,10 @@ mod tests {
     });
 
     let mut drained = Vec::new();
-    dirty.lock().unwrap().drain_into(&mut drained);
+    dirty
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .drain_into(&mut drained);
 
     // Both writes mark slot 3; the set de-duplicates.
     assert_eq!(drained, vec![3]);

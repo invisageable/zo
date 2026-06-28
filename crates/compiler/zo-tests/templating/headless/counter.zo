@@ -1,0 +1,43 @@
+-- tests-headless-pass: a control wired DIRECTLY to a local closure
+-- (`@click={inc}`, not through a component prop) dispatches — the
+-- handler resolves to the closure's lowered name, not the bare
+-- variable, so the dispatcher has a block for it.
+
+load core::zsx::*;
+
+fun main() {
+  mut count: int = 0;
+
+  imu inc: Fn() = fn() => count += 1;
+
+  imu app: </> ::= <>
+    <button @click={inc}>+</button>
+    {count}
+  </>;
+
+  #render app;
+}
+
+-- SCRIPT: click:0: ; click:0:
+-- EXPECTED RENDER:
+-- @@ZO_HEADLESS_STEP 0
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT +
+-- /ELEM
+-- TEXT 0
+-- @@ZO_HEADLESS_END 0
+-- @@ZO_HEADLESS_STEP 1
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT +
+-- /ELEM
+-- TEXT 1
+-- @@ZO_HEADLESS_END 1
+-- @@ZO_HEADLESS_STEP 2
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT +
+-- /ELEM
+-- TEXT 2
+-- @@ZO_HEADLESS_END 2

@@ -1,0 +1,47 @@
+-- tests-headless-pass: a reactive computed `{n * 2}` text binding.
+-- The `<p>` holds a derived string recomputed from `n`'s state cell
+-- on every change — initial render bakes 0, each click doubles the
+-- bumped count (0 -> 2 -> 4).
+
+load core::zsx::*;
+
+fun main() {
+  mut n: int = 0;
+
+  imu app: </> ::= <>
+    <button @click={fn() => n += 1}>+</button>
+    <p>{n * 2}</p>
+  </>;
+
+  #render app;
+}
+
+-- SCRIPT: click:0: ; click:0:
+-- EXPECTED RENDER:
+-- @@ZO_HEADLESS_STEP 0
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT +
+-- /ELEM
+-- ELEM P
+-- TEXT 0
+-- /ELEM
+-- @@ZO_HEADLESS_END 0
+-- @@ZO_HEADLESS_STEP 1
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT +
+-- /ELEM
+-- ELEM P
+-- TEXT 2
+-- /ELEM
+-- @@ZO_HEADLESS_END 1
+-- @@ZO_HEADLESS_STEP 2
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT +
+-- /ELEM
+-- ELEM P
+-- TEXT 4
+-- /ELEM
+-- @@ZO_HEADLESS_END 2

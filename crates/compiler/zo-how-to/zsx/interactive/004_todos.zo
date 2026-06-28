@@ -3,7 +3,6 @@ load core::zsx::*;
 struct Todo {
   task: str,
   delete: bool,
-  on_click: Fn(),
 }
 
 fun todo(task: str, delete: bool, on_click: Fn()) -> </> {
@@ -24,27 +23,18 @@ fun main() {
   mut todos: []Todo = [];
   mut text: str = "";
 
-  imu on_input: Fn(Event) = fn(e) => text = e.value;
-
-  imu add: Fn() = fn() => {
-    imu index: int = todos.len;
-
-    todos.push(Todo {
-      task = text,
-      delete = false,
-      on_click = fn() => todos.remove(index),
-    });
-  };
+  imu on_input: Fn(Event) = fn(event) => text = event.value;
+  imu add: Fn() = fn() => todos.push(Todo { task = text, delete = false });
 
   imu app: </> ::= <>
     <fieldset>
       <legend>Todo List:</legend>
       <ul>
         {
-          todos.map(fn(todo) => <todo
+          todos.map(fn(todo, index) => <todo
             task={todo.task}
             delete={todo.delete}
-            on_click={todo.on_click}>
+            on_click={fn() => todos.remove(index)}>
           </todo>)
         }
       </ul>

@@ -1,0 +1,60 @@
+-- tests-headless-pass: a multi-dep computed `{a + b}` binding. Bumping
+-- only `a`, then only `b`, each refreshes the derived text — proof the
+-- binding graph registers an edge per dependency slot (0 -> 1 -> 2).
+
+load core::zsx::*;
+
+fun main() {
+  mut a: int = 0;
+  mut b: int = 0;
+
+  imu app: </> ::= <>
+    <button @click={fn() => a += 1}>a</button>
+    <button @click={fn() => b += 1}>b</button>
+    <p>{a + b}</p>
+  </>;
+
+  #render app;
+}
+
+-- SCRIPT: click:0: ; click:1:
+-- EXPECTED RENDER:
+-- @@ZO_HEADLESS_STEP 0
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT a
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT b
+-- /ELEM
+-- ELEM P
+-- TEXT 0
+-- /ELEM
+-- @@ZO_HEADLESS_END 0
+-- @@ZO_HEADLESS_STEP 1
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT a
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT b
+-- /ELEM
+-- ELEM P
+-- TEXT 1
+-- /ELEM
+-- @@ZO_HEADLESS_END 1
+-- @@ZO_HEADLESS_STEP 2
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT a
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT b
+-- /ELEM
+-- ELEM P
+-- TEXT 2
+-- /ELEM
+-- @@ZO_HEADLESS_END 2

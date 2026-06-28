@@ -84,6 +84,13 @@ enum Category {
   /// spawns, sleeps `WINDOW_KILL_AFTER`, kills, and passes
   /// iff the process was still alive at kill time.
   WindowRun,
+  /// Reactive UI program driven headlessly: build, run under
+  /// `ZO_HEADLESS` with the `-- SCRIPT:` event sequence, and
+  /// match the per-step render snapshot against
+  /// `-- EXPECTED RENDER:`. Exercises the real compiled
+  /// dispatcher → state FFIs → re-render loop with no window,
+  /// so it runs in CI.
+  HeadlessUi,
 }
 
 struct TestResult {
@@ -186,6 +193,17 @@ fn main() {
     &ctx,
     &tests_dir.join("templating"),
     Category::WindowRun,
+    &mut results,
+  );
+
+  // templating/headless/ — reactive UI driven by a scripted event
+  // sequence, with each step's render snapshot checked. The real
+  // compiled dispatcher, state FFIs, and re-render all run headlessly,
+  // so this is genuine end-to-end coverage that works in CI.
+  run_dir(
+    &ctx,
+    &tests_dir.join("templating/headless"),
+    Category::HeadlessUi,
     &mut results,
   );
 
@@ -946,6 +964,58 @@ fn build_run_capture(
   }
 }
 
+/// Build a reactive-UI program, run it under `ZO_HEADLESS` with the
+/// `-- SCRIPT:` event sequence, and return its stdout render dump. The
+/// compiled `_zo_dispatch`, the runtime state FFIs, and the re-render
+/// all run for real — only the eframe window is replaced by the
+/// scripted driver, so this is a genuine end-to-end check with no
+/// display, safe for CI.
+fn run_headless_ui(
+  file: &Path,
+  name: &str,
+  out: &Path,
+  zo: &Path,
+  target: Option<&str>,
+) -> Result<String, TestResult> {
+  let status = build_cmd(zo, target)
+    .arg(&*file.to_string_lossy())
+    .arg("-o")
+    .arg(out)
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .status();
+
+  match status {
+    Ok(s) if !s.success() => return Err(fail(name, "compilation failed")),
+    Err(e) => return Err(fail(name, &format!("build exec error: {e}"))),
+    _ => {}
+  }
+
+  let mut run_cmd = Command::new(out);
+
+  run_cmd
+    .env("ZO_HEADLESS", "1")
+    .env("ZO_HEADLESS_SCRIPT", extract_script(file))
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .current_dir(file.parent().unwrap_or(file));
+
+  match run_with_timeout(run_cmd, RUN_TIMEOUT) {
+    Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+      Err(fail(name, "headless timeout (10s) — did it open a window?"))
+    }
+    Ok(output) if !output.status.success() => Err(fail(
+      name,
+      &format!(
+        "runtime crash (exit {})",
+        output.status.code().unwrap_or(-1)
+      ),
+    )),
+    Ok(output) => Ok(String::from_utf8_lossy(&output.stdout).to_string()),
+    Err(e) => Err(fail(name, &format!("run exec error: {e}"))),
+  }
+}
+
 /// Compare trimmed program output to its expected text. Returns
 /// `Some(fail)` with a located reason on mismatch, `None` when they
 /// match. `prefix` tags the reason with the build mode.
@@ -1003,6 +1073,21 @@ fn run_test(
   match category {
     Category::WindowRun => {
       run_window_test(file, name, &out, zo, target, run_all)
+    }
+
+    Category::HeadlessUi => {
+      let actual = match run_headless_ui(file, name, &out, zo, target) {
+        Ok(actual) => actual,
+        Err(result) => return result,
+      };
+
+      let expected = extract_block(file, "EXPECTED RENDER:");
+
+      if expected.is_empty() {
+        return fail(name, "no -- EXPECTED RENDER: block");
+      }
+
+      compare_output(name, &actual, &expected, "").unwrap_or_else(|| ok(name))
     }
 
     Category::Fail => {
@@ -1255,23 +1340,29 @@ fn run_window_test(
   }
 }
 
-/// Strip ANSI escape codes from a string.
-/// Extract expected output from `-- EXPECTED OUTPUT:` marker.
+/// Extract expected output from the `-- EXPECTED OUTPUT:` marker.
 fn extract_expected(file: &Path) -> String {
+  extract_block(file, "EXPECTED OUTPUT:")
+}
+
+/// Read a `-- <marker>` block from a test source: the lines after the
+/// header marker, each a `-- <line>` continuation, joined by newlines.
+/// A trailing `  (comment)` parenthetical and trailing whitespace are
+/// stripped from each line. Shared by `-- EXPECTED OUTPUT:` and the
+/// reactive-UI `-- EXPECTED RENDER:` block.
+fn extract_block(file: &Path, marker: &str) -> String {
   let content = fs::read_to_string(file).unwrap_or_default();
   let mut lines = Vec::new();
-  let mut in_expected = false;
+  let mut in_block = false;
 
   for line in content.lines() {
-    if line.contains("EXPECTED OUTPUT:") {
-      in_expected = true;
+    if line.contains(marker) {
+      in_block = true;
 
       continue;
     }
 
-    if in_expected && let Some(rest) = line.strip_prefix("-- ") {
-      // Strip trailing parenthetical comments and
-      // any trailing whitespace.
+    if in_block && let Some(rest) = line.strip_prefix("-- ") {
       let trimmed = if let Some(pos) = rest.find("  (") {
         rest[..pos].trim_end()
       } else {
@@ -1283,6 +1374,19 @@ fn extract_expected(file: &Path) -> String {
   }
 
   lines.join("\n")
+}
+
+/// Read the single-line `-- SCRIPT:` directive — the event sequence
+/// (`kind:ordinal:payload ; …`) fed to a headless reactive-UI program
+/// via `ZO_HEADLESS_SCRIPT`. Empty when absent.
+fn extract_script(file: &Path) -> String {
+  let content = fs::read_to_string(file).unwrap_or_default();
+
+  content
+    .lines()
+    .find_map(|line| line.split_once("SCRIPT:"))
+    .map(|(_, script)| script.trim().to_string())
+    .unwrap_or_default()
 }
 
 /// Reads an `EXPECTED ERROR:` directive from a fail-mode

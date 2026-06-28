@@ -1,0 +1,128 @@
+-- tests-headless-pass: two interactive reactive lists side by side.
+-- Each row deletes itself by its live map index. Deleting a row in the
+-- SECOND list must drop from that list, not the first — the per-row
+-- handler index space stays in lockstep between codegen and runtime
+-- across multiple lists.
+
+load core::zsx::*;
+
+struct Item {
+  label: str,
+}
+
+fun main() {
+  mut xs: []Item = [
+    Item { label = "a1" },
+    Item { label = "a2" },
+  ];
+
+  mut ys: []Item = [
+    Item { label = "b1" },
+    Item { label = "b2" },
+  ];
+
+  imu app: </> ::= <>
+    <ul>
+      {
+        xs.map(fn(item, index) => <li>
+          {item.label}
+          <button @click={fn() => xs.remove(index)}>x</button>
+        </li>)
+      }
+    </ul>
+    <ul>
+      {
+        ys.map(fn(item, index) => <li>
+          {item.label}
+          <button @click={fn() => ys.remove(index)}>x</button>
+        </li>)
+      }
+    </ul>
+  </>;
+
+  #render app;
+}
+
+-- SCRIPT: click:2: ; click:0:
+-- EXPECTED RENDER:
+-- @@ZO_HEADLESS_STEP 0
+-- ELEM Ul
+-- ELEM Li
+-- TEXT a1
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- ELEM Li
+-- TEXT a2
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- ELEM Ul
+-- ELEM Li
+-- TEXT b1
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- ELEM Li
+-- TEXT b2
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- @@ZO_HEADLESS_END 0
+-- @@ZO_HEADLESS_STEP 1
+-- ELEM Ul
+-- ELEM Li
+-- TEXT a1
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- ELEM Li
+-- TEXT a2
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- ELEM Ul
+-- ELEM Li
+-- TEXT b2
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- @@ZO_HEADLESS_END 1
+-- @@ZO_HEADLESS_STEP 2
+-- ELEM Ul
+-- ELEM Li
+-- TEXT a2
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- ELEM Ul
+-- ELEM Li
+-- TEXT b2
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- @@ZO_HEADLESS_END 2

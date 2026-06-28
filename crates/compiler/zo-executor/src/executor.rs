@@ -5904,10 +5904,22 @@ impl<'a> Executor<'a> {
 
             self.sir.next_value_id += 1;
 
+            // A bare-ident receiver names the list, so codegen can
+            // read a reactive list's length from its cell.
+            let owner = (idx >= 2
+              && self.tree.nodes[idx - 2].token == Token::Ident)
+              .then(|| self.node_value(idx - 2))
+              .flatten()
+              .and_then(|v| match v {
+                NodeValue::Symbol(sym) => Some(sym),
+                _ => None,
+              });
+
             let sv = self.sir.emit(Insn::ArrayLen {
               dst,
               array: tup_sir,
               ty_id: int_ty,
+              owner,
             });
 
             let rid = self.values.store_runtime(0);
@@ -5945,6 +5957,7 @@ impl<'a> Executor<'a> {
               dst,
               array: tup_sir,
               ty_id: int_ty,
+              owner: None,
             });
 
             let rid = self.values.store_runtime(0);
@@ -13489,6 +13502,7 @@ impl<'a> Executor<'a> {
       dst: n_v,
       array: arr_load_a,
       ty_id: int_ty,
+      owner: Some(arr_sym),
     });
 
     self.emit_synth_local(n_sym, int_ty, n_v);
@@ -20126,6 +20140,7 @@ impl<'a> Executor<'a> {
       dst: len_dst,
       array: arr_load_sir,
       ty_id: int_ty,
+      owner: Some(arr_sym),
     });
 
     let idx_load_dst = ValueId(self.sir.next_value_id);
@@ -25464,6 +25479,13 @@ impl<'a> Executor<'a> {
                             None
                           }
                         })
+                        // A bare reference to a top-level `fun` or a
+                        // non-capturing local closure dispatches by its
+                        // lowered name, not the variable's own name —
+                        // else the dispatcher has no block for it.
+                        .or_else(|| {
+                          handler_sym.and_then(|s| self.prop_callback_name(s))
+                        })
                         .or_else(|| {
                           handler_sym.map(|s| self.interner.get(s).to_string())
                         })
@@ -25806,13 +25828,6 @@ impl<'a> Executor<'a> {
             ListItemBinding::NotAList => {}
           }
 
-          // General expression: synthesize a closure that
-          // captures referenced `mut` locals and returns the
-          // expression's value. The runtime invokes the
-          // closure on each state change to recompute the
-          // text. Mirrors the SIR-swap / FunDef-emit /
-          // body-execute / Return-emit pattern from
-          // `execute_closure`.
           let closure_name = self.interner.intern(&format!(
             "{TEMPLATE_INTERP_PREFIX}{}",
             self.template_interp_counter
@@ -25824,7 +25839,7 @@ impl<'a> Executor<'a> {
             self.identify_captures(idx, close_idx, &[]);
           let all_captures_immutable =
             captures.iter().all(|(_, _, is_mut)| !is_mut);
-          let capture_count = captures.len() as u32;
+          let capture_count = 0u32;
           let capture_syms: Vec<Symbol> =
             captures.iter().map(|(s, _, _)| *s).collect();
 
@@ -25916,9 +25931,6 @@ impl<'a> Executor<'a> {
             continue;
           }
 
-          let combined_params: Vec<(Symbol, TyId)> =
-            captures.iter().map(|(s, t, _)| (*s, *t)).collect();
-
           let str_ty = self.ty_checker.str_type();
 
           // Save outer state.
@@ -25941,7 +25953,7 @@ impl<'a> Executor<'a> {
 
           self.sir.emit(Insn::FunDef {
             name: closure_name,
-            params: combined_params.clone(),
+            params: Vec::new(),
             return_ty: str_ty,
             body_start,
             kind: FunctionKind::Closure { capture_count },
@@ -25955,7 +25967,7 @@ impl<'a> Executor<'a> {
 
           self.push_fun(FunDef {
             name: closure_name,
-            params: combined_params.clone(),
+            params: Vec::new(),
             return_ty: str_ty,
             body_start,
             kind: FunctionKind::Closure { capture_count },
@@ -25983,41 +25995,6 @@ impl<'a> Executor<'a> {
             locals_base: self.locals.len(),
           });
 
-          // Param scope: push each capture as a local so
-          // the body's identifier lookups resolve to a
-          // closure-local copy (read via `LoadSource::Local`
-          // at runtime). Mirrors `execute_closure`'s push
-          // pattern at lines 6057-6104.
-          self.push_scope();
-
-          for (i, (pname, pty)) in combined_params.iter().enumerate() {
-            let value_id = self.values.store_runtime(i as u32);
-
-            let param_mutability = captures
-              .get(i)
-              .filter(|(_, _, is_mut)| *is_mut)
-              .map(|_| Mutability::Yes)
-              .unwrap_or(Mutability::No);
-
-            self.push_local(Local {
-              name: *pname,
-              ty_id: *pty,
-              value_id,
-              pubness: Pubness::No,
-              mutability: param_mutability,
-              sir_value: None,
-              local_kind: LocalKind::Parameter,
-              auto_drop: AutoDrop::No,
-              owning_pack: None,
-              span: Span::ZERO,
-            });
-
-            if let Some(frame) = self.scope_stack.last_mut() {
-              frame.count += 1;
-            }
-          }
-
-          // Body scope (maintains scope_depth invariant).
           self.push_scope();
 
           // Drive brace contents through main-loop semantics.
@@ -26067,19 +26044,32 @@ impl<'a> Executor<'a> {
           self.apply_deferred_binop();
           self.deferred_binops.clear();
 
-          // Implicit return of the expression's value.
           let return_value =
             self.sir_values.last().copied().filter(|v| v.0 != u32::MAX);
+          let expr_ty = self.ty_stack.last().copied().unwrap_or(str_ty);
+
+          let str_value = match return_value {
+            Some(value) if expr_ty != str_ty => {
+              let dst = ValueId(self.sir.next_value_id);
+              self.sir.next_value_id += 1;
+
+              Some(self.sir.emit(Insn::ToStr {
+                dst,
+                src: value,
+                src_ty: expr_ty,
+              }))
+            }
+            other => other,
+          };
 
           self.emit_return_drops();
 
           self.sir.emit(Insn::Return {
-            value: return_value,
+            value: str_value,
             ty_id: str_ty,
           });
 
-          self.pop_scope(); // body
-          self.pop_scope(); // params
+          self.pop_scope();
 
           // Drain closure SIR into deferred buffer; restore
           // outer SIR.

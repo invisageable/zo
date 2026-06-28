@@ -45,7 +45,7 @@ impl Runtime {
   ) -> Result<(), Box<dyn std::error::Error>> {
     let commands = self.loader.load(path)?;
 
-    *self.commands.lock().unwrap() = commands.into();
+    *self.commands.lock().unwrap_or_else(|e| e.into_inner()) = commands.into();
 
     Ok(())
   }
@@ -117,7 +117,11 @@ impl eframe::App for App {
     egui::CentralPanel::default()
       .frame(crate::theme::body_frame())
       .show_inside(ui, |ui| {
-        let commands = self.commands.lock().unwrap().clone();
+        let commands = self
+          .commands
+          .lock()
+          .unwrap_or_else(|e| e.into_inner())
+          .clone();
 
         if !commands.is_empty() {
           self.renderer.render(&commands);

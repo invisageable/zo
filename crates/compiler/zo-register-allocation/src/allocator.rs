@@ -669,6 +669,12 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
       Insn::ArrayIndex { owner: Some(_), .. } => {
         struct_slots += 1;
       }
+      // `MakeClosure` mallocs the box before storing its captures, and
+      // `_malloc` clobbers the caller-saved bank the captures live in.
+      // One scratch slot per capture holds each across the call.
+      Insn::MakeClosure { captures, .. } => {
+        struct_slots += captures.len() as u32;
+      }
       // IO ext functions need extra stack slots for
       // syscall buffers and Result construction.
       //

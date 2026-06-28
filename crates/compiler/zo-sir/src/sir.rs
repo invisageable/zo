@@ -1361,6 +1361,11 @@ pub enum Insn {
     dst: ValueId,
     array: ValueId,
     ty_id: TyId,
+    /// The receiver's local symbol when it is a bare ident, so
+    /// codegen reads a reactive list's length from its runtime
+    /// cell instead of the heap pointer (which a handler doesn't
+    /// hold). `None` for an anonymous receiver (`f().len`).
+    owner: Option<Symbol>,
   },
   /// Array push: arr.push(value). Side effect — mutates len.
   /// `owner` is the receiver's local symbol (when the

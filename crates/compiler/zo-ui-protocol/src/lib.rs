@@ -1,3 +1,4 @@
+pub mod closure_box;
 pub mod codec;
 pub mod loader;
 pub mod style;
