@@ -843,24 +843,12 @@ pub struct Executor<'a> {
   /// vs `Thread` (fresh OS thread via `spawn thread
   /// fn()`).
   pending_spawn: Option<(usize, usize, SpawnKind)>,
-  /// Set only while a `@click`/`@input`/… event-handler
-  /// closure runs its capture analysis. The runtime event
-  /// dispatcher invokes handlers as `dispatch(widget, kind,
-  /// event_ptr)` with no capture setup, so the closure must
-  /// NOT capture reactive template mutables — those stay free
-  /// so the body reads them as `Load Local`, which codegen
-  /// rewrites to `_zo_state_get*`. `.map` / computed `{expr}`
-  /// closures (which the runtime DOES call with their
-  /// captures) leave it clear.
-  in_event_handler_closure: bool,
-  /// Outer mutable locals an event-handler closure writes. They
-  /// are kept FREE (reactive cell access), so each needs a state
-  /// cell — but one that no template binding displays (an
-  /// input-backed `mut text` only touched in `@input`) would
-  /// otherwise never get a slot allocated. Collected as handlers
-  /// lower; flushed into the template's `state_vars` so codegen's
-  /// slot pre-pass reserves a cell for each.
-  handler_state_vars: HashSet<Symbol>,
+  /// The current function's reactive cells — the `mut` outer locals
+  /// a closure writes. A free reference to one stays a `Load Local`
+  /// (codegen rewrites to `_zo_state_get*`) instead of a by-value
+  /// capture. Recomputed at each function-body entry by
+  /// `collect_reactive_cells`; shipped to codegen as `state_vars`.
+  reactive_cells: HashSet<Symbol>,
   /// Captured-variable name → capture index, set only while a
   /// capturing closure's BODY is lowered. A reference to one of
   /// these names emits `Load Capture(i)` (read from the env box)
@@ -1087,8 +1075,7 @@ impl<'a> Executor<'a> {
       branch_stack: Vec::with_capacity(8),
       nursery_stack: Vec::with_capacity(4),
       pending_spawn: None,
-      in_event_handler_closure: false,
-      handler_state_vars: HashSet::default(),
+      reactive_cells: HashSet::default(),
       active_closure_captures: HashMap::default(),
       branch_result_counter: 0,
       skip_until: 0,
@@ -3796,6 +3783,7 @@ impl<'a> Executor<'a> {
               sir_values: outer_sir_values,
               sir: outer_sir,
               pending_decl: outer_pending_decl,
+              reactive_cells: std::mem::take(&mut self.reactive_cells),
             });
           }
 
@@ -3867,6 +3855,15 @@ impl<'a> Executor<'a> {
           self.value_stack.clear();
           self.ty_stack.clear();
           self.sir_values.clear();
+
+          // Before any body closure lowers, so a callback declared
+          // ahead of the template still frees the mutables a handler
+          // writes.
+          let body_node = self.tree.nodes[idx];
+          let body_end =
+            (body_node.child_start + body_node.child_count as u32) as usize;
+
+          self.reactive_cells = self.collect_reactive_cells(idx, body_end);
         }
 
         // Reject bare blocks at top level: `block_stmt`
@@ -4270,6 +4267,7 @@ impl<'a> Executor<'a> {
             self.ty_stack = saved.ty_stack;
             self.sir_values = saved.sir_values;
             self.pending_decl = saved.pending_decl;
+            self.reactive_cells = saved.reactive_cells;
           }
         }
 
@@ -8381,30 +8379,14 @@ impl<'a> Executor<'a> {
     (ty_id, j)
   }
 
-  /// Whether `sym` is a reactive template binding — the union
-  /// of text bindings, dynamic attribute bindings
-  /// (`Attr::Dynamic.var`), and list bindings
-  /// (`ListBinding.items_var`). Such vars are read at runtime
-  /// through their state cell (`_zo_state_get*`), so an
-  /// event-handler closure must not capture them.
-  fn is_reactive_template_mutable(&self, sym: Symbol) -> bool {
-    let bindings = &self.template_bindings;
-
-    bindings.text.iter().any(|(_, s)| *s == sym)
-      || bindings.list.iter().any(|(_, b)| b.items_var == sym)
-      || bindings.attrs.iter().any(
-        |(_, attr)| matches!(attr, Attr::Dynamic { var, .. } if *var == sym.0),
-      )
-  }
-
-  /// Scans closure body for identifiers that reference
-  /// outer-scope locals (captures). Returns deduplicated list
-  /// with type and mutability info.
-  /// Returns `(captures, written)` — the closure's captured outer
-  /// locals, plus (for an event handler) the outer mutables its
-  /// body writes. The caller reuses `written` to register
-  /// handler-driven state cells, so the body's node range is
-  /// walked once, not twice.
+  /// Partition a closure body's free outer locals into by-value
+  /// captures and reactive dependencies. A `mut` in the function's
+  /// `reactive_cells` is read through its runtime cell (`Load Local`
+  /// → `_zo_state_get*`), so it stays free; every other free outer
+  /// local is captured by value. Returns `(captures, reactive_deps)`:
+  /// `captures` drives the closure's env box and the bare-vs-box
+  /// choice; `reactive_deps` are the cell-backed reads a computed
+  /// `{expr}` binding registers as its dependency slots.
   fn identify_captures(
     &self,
     body_start: usize,
@@ -8412,16 +8394,8 @@ impl<'a> Executor<'a> {
     params: &[(Symbol, TyId)],
   ) -> (Vec<(Symbol, TyId, bool)>, Vec<Symbol>) {
     let mut captures = Vec::new();
+    let mut reactive_deps = Vec::new();
     let mut seen: HashSet<Symbol> = HashSet::default();
-
-    // For an event handler, the mutables this body *writes* are reactive
-    // state it drives — they must stay free regardless of where their
-    // `{binding}` sits in source.
-    let written = if self.in_event_handler_closure {
-      self.writes_outer_locals(body_start, body_end)
-    } else {
-      Vec::new()
-    };
 
     for idx in body_start..body_end {
       if self.tree.nodes[idx].token != Token::Ident {
@@ -8429,198 +8403,150 @@ impl<'a> Executor<'a> {
       }
 
       if let Some(NodeValue::Symbol(sym)) = self.node_value(idx) {
-        // Skip closure params.
         if params.iter().any(|(n, _)| *n == sym) {
           continue;
         }
 
-        // Skip self-reference (recursive closure).
+        // A recursive closure references its own name.
         if self.pending_decl.as_ref().is_some_and(|d| d.name == sym) {
           continue;
         }
 
-        // Skip already captured.
         if seen.contains(&sym) {
           continue;
         }
 
-        // Check if it's an outer local.
         if let Some(local) = self.lookup_local(sym) {
           let is_mutable = local.mutability == Mutability::Yes;
 
-          // Event-handler closures run with NO capture setup, so a
-          // reactive mutable stays free: the body reads it as `Load
-          // Local` (codegen rewrites to `_zo_state_get*`), not a
-          // capture register. It's reactive if this handler writes it,
-          // it's a known binding, or another handler drives it as
-          // state (`add` reads the cell an `@input` handler writes,
-          // not a stale snapshot). Only event handlers — `.map` /
-          // `{expr}` closures DO receive their captures.
-          if self.in_event_handler_closure
-            && is_mutable
-            && (written.contains(&sym)
-              || self.is_reactive_template_mutable(sym)
-              || self.handler_state_vars.contains(&sym))
-          {
-            seen.insert(sym);
-
-            continue;
-          }
-
-          captures.push((sym, local.ty_id, is_mutable));
           seen.insert(sym);
+
+          if is_mutable && self.reactive_cells.contains(&sym) {
+            reactive_deps.push(sym);
+          } else {
+            captures.push((sym, local.ty_id, is_mutable));
+          }
         }
       }
     }
 
-    (captures, written)
+    (captures, reactive_deps)
   }
 
-  /// The outer-local symbols `[body_start, body_end)` writes — a plain
-  /// or compound assignment (`x = …`, `x += …`) or an in-place
-  /// `x.push(…)` / `x.pop(…)`. Keyed off the operator: an assignment is
-  /// infix so its target is the node before the op; a method call is
-  /// shunting-yard `recv method Dot`, so the receiver is two nodes
-  /// before the `Dot`. One forward scan, no recursion, no extra source
-  /// pass beyond the one `identify_captures` already runs.
-  fn writes_outer_locals(
+  /// The outer local the node at `idx` assigns or mutates, or `None`.
+  /// A method call counts as a write: `recv.m()` may mutate `recv`
+  /// through `mut self`, so over-approximating keeps a real mutation
+  /// from silently losing its reactive cell.
+  fn write_target_at(
     &self,
+    idx: usize,
     body_start: usize,
     body_end: usize,
-  ) -> Vec<Symbol> {
-    let mut written = Vec::new();
-
-    let note = |sym: Symbol, written: &mut Vec<Symbol>| {
-      if !written.contains(&sym) {
-        written.push(sym);
+  ) -> Option<Symbol> {
+    match self.tree.nodes[idx].token {
+      Token::Eq
+      | Token::PlusEq
+      | Token::MinusEq
+      | Token::StarEq
+      | Token::SlashEq
+      | Token::PercentEq
+      | Token::AmpEq
+      | Token::PipeEq
+      | Token::CaretEq
+      | Token::LShiftEq
+      | Token::RShiftEq
+        if idx > body_start
+          && self.tree.nodes[idx - 1].token == Token::Ident =>
+      {
+        match self.node_value(idx - 1) {
+          Some(NodeValue::Symbol(sym)) => Some(sym),
+          _ => None,
+        }
       }
-    };
-
-    for idx in body_start..body_end {
-      match self.tree.nodes[idx].token {
-        Token::Eq
-        | Token::PlusEq
-        | Token::MinusEq
-        | Token::StarEq
-        | Token::SlashEq
-        | Token::PercentEq
-        | Token::AmpEq
-        | Token::PipeEq
-        | Token::CaretEq
-        | Token::LShiftEq
-        | Token::RShiftEq
-          if idx > body_start
-            && self.tree.nodes[idx - 1].token == Token::Ident =>
-        {
-          if let Some(NodeValue::Symbol(sym)) = self.node_value(idx - 1) {
-            note(sym, &mut written);
-          }
+      Token::Dot
+        if idx >= body_start + 2
+          && idx + 1 < body_end
+          && self.tree.nodes[idx - 2].token == Token::Ident
+          && self.tree.nodes[idx - 1].token == Token::Ident
+          && self.tree.nodes[idx + 1].token == Token::LParen =>
+      {
+        match self.node_value(idx - 2) {
+          Some(NodeValue::Symbol(sym)) => Some(sym),
+          _ => None,
         }
-        // A method call on a mutable receiver (`rng.range(…)`) can
-        // mutate it in place through `mut self`, so the receiver counts
-        // as written — otherwise the handler captures it by copy (the
-        // mutation is lost) or, for a struct receiver, the capture
-        // register is never set and the method dereferences garbage.
-        // In the postorder tree a method call lays out as
-        // `receiver method Dot LParen …`, so at the `Dot` the receiver
-        // is two nodes back and a following `LParen` marks it a call
-        // (not a field read). Over-approximates (a read-only method
-        // counts too); a redundant reactive slot is harmless.
-        Token::Dot
-          if idx >= body_start + 2
-            && idx + 1 < body_end
-            && self.tree.nodes[idx - 2].token == Token::Ident
-            && self.tree.nodes[idx - 1].token == Token::Ident
-            && self.tree.nodes[idx + 1].token == Token::LParen =>
-        {
-          if let Some(NodeValue::Symbol(sym)) = self.node_value(idx - 2) {
-            note(sym, &mut written);
-          }
-        }
-        // Indexed write (`arr[i] = v`, `arr[i] += v`): the target
-        // ident sits before the bracket pair. Walk back over the
-        // matching brackets so `arr` counts as written — without
-        // it the array gets captured and the store lands on the
-        // closure's copy instead of the reactive state.
-        Token::Eq
-        | Token::PlusEq
-        | Token::MinusEq
-        | Token::StarEq
-        | Token::SlashEq
-        | Token::PercentEq
-          if idx > body_start
-            && self.tree.nodes[idx - 1].token == Token::RBracket =>
-        {
-          let mut depth = 0usize;
-          let mut probe = idx - 1;
+      }
+      Token::Eq
+      | Token::PlusEq
+      | Token::MinusEq
+      | Token::StarEq
+      | Token::SlashEq
+      | Token::PercentEq
+        if idx > body_start
+          && self.tree.nodes[idx - 1].token == Token::RBracket =>
+      {
+        let mut depth = 0usize;
+        let mut probe = idx - 1;
 
-          let root = loop {
-            match self.tree.nodes[probe].token {
-              Token::RBracket => depth += 1,
-              Token::LBracket => {
-                depth -= 1;
+        let root = loop {
+          match self.tree.nodes[probe].token {
+            Token::RBracket => depth += 1,
+            Token::LBracket => {
+              depth -= 1;
 
-                if depth == 0 {
-                  break (probe > body_start
-                    && self.tree.nodes[probe - 1].token == Token::Ident)
-                    .then(|| self.node_value(probe - 1))
-                    .flatten();
-                }
+              if depth == 0 {
+                break (probe > body_start
+                  && self.tree.nodes[probe - 1].token == Token::Ident)
+                  .then(|| self.node_value(probe - 1))
+                  .flatten();
               }
-              _ => {}
             }
-
-            if probe == body_start {
-              break None;
-            }
-
-            probe -= 1;
-          };
-
-          if let Some(NodeValue::Symbol(sym)) = root {
-            note(sym, &mut written);
+            _ => {}
           }
-        }
-        // Field write through a receiver chain (`todos[i].done = v`):
-        // the target ends at a `.`, so the cases above miss it. Walk
-        // back to the root binding, else the array/struct is captured
-        // by copy and the mutation is lost.
-        Token::Eq
-        | Token::PlusEq
-        | Token::MinusEq
-        | Token::StarEq
-        | Token::SlashEq
-        | Token::PercentEq
-          if idx > body_start
-            && self.tree.nodes[idx - 1].token == Token::Dot =>
-        {
-          if let Some(sym) = self.assign_target_root(idx - 1, body_start) {
-            note(sym, &mut written);
-          }
-        }
-        // `recv.push(…)` / `recv.pop(…)` realloc the array in place.
-        Token::Dot
-          if idx >= body_start + 2
-            && self.tree.nodes[idx - 1].token == Token::Ident
-            && self.tree.nodes[idx - 2].token == Token::Ident =>
-        {
-          let is_mutator = matches!(
-            self.node_value(idx - 1),
-            Some(NodeValue::Symbol(method))
-              if matches!(self.interner.get(method), "push" | "pop" | "remove")
-          );
 
-          if is_mutator
-            && let Some(NodeValue::Symbol(sym)) = self.node_value(idx - 2)
-          {
-            note(sym, &mut written);
+          if probe == body_start {
+            break None;
           }
+
+          probe -= 1;
+        };
+
+        match root {
+          Some(NodeValue::Symbol(sym)) => Some(sym),
+          _ => None,
         }
-        _ => {}
       }
-    }
+      Token::Eq
+      | Token::PlusEq
+      | Token::MinusEq
+      | Token::StarEq
+      | Token::SlashEq
+      | Token::PercentEq
+        if idx > body_start && self.tree.nodes[idx - 1].token == Token::Dot =>
+      {
+        self.assign_target_root(idx - 1, body_start)
+      }
+      Token::Dot
+        if idx >= body_start + 2
+          && self.tree.nodes[idx - 1].token == Token::Ident
+          && self.tree.nodes[idx - 2].token == Token::Ident =>
+      {
+        let is_mutator = matches!(
+          self.node_value(idx - 1),
+          Some(NodeValue::Symbol(method))
+            if matches!(self.interner.get(method), "push" | "pop" | "remove")
+        );
 
-    written
+        if is_mutator {
+          match self.node_value(idx - 2) {
+            Some(NodeValue::Symbol(sym)) => Some(sym),
+            _ => None,
+          }
+        } else {
+          None
+        }
+      }
+      _ => None,
+    }
   }
 
   /// Walk an assignment target's postorder subtree — ending at
@@ -8686,6 +8612,58 @@ impl<'a> Executor<'a> {
         _ => return None,
       }
     }
+  }
+
+  /// The outer locals a closure in this function body writes. A
+  /// handler runs after `main` returns, so a `mut` it writes must
+  /// outlive the stack frame in a runtime cell; a `mut` no closure
+  /// writes is fixed from creation, so a by-value capture is correct.
+  /// `spawn` subtrees are excluded — a task captures by value, never
+  /// through reactive state. Runs at function entry before any local
+  /// is declared, so it collects raw symbols; the `mut` filter applies
+  /// at capture time (`identify_captures`) and where `state_vars`
+  /// ships, both of which have the locals in scope.
+  fn collect_reactive_cells(
+    &self,
+    body_start: usize,
+    body_end: usize,
+  ) -> HashSet<Symbol> {
+    let mut cells: HashSet<Symbol> = HashSet::default();
+    let mut closures: Vec<usize> = Vec::new();
+    let mut idx = body_start;
+
+    while idx < body_end {
+      while closures.last().is_some_and(|&end| idx >= end) {
+        closures.pop();
+      }
+
+      let node = self.tree.nodes[idx];
+
+      match node.token {
+        Token::Spawn => {
+          idx = (node.child_start + node.child_count as u32) as usize;
+
+          continue;
+        }
+        Token::Fn => {
+          closures.push((node.child_start + node.child_count as u32) as usize);
+          idx += 1;
+
+          continue;
+        }
+        _ => {}
+      }
+
+      if !closures.is_empty()
+        && let Some(sym) = self.write_target_at(idx, body_start, body_end)
+      {
+        cells.insert(sym);
+      }
+
+      idx += 1;
+    }
+
+    cells
   }
 
   /// Executes a closure expression: `fn(params) { body }`
@@ -8859,14 +8837,6 @@ impl<'a> Executor<'a> {
       if let Ty::Fun(fun_ty_id) = ann
         && let Some(fun_ty) = self.ty_checker.ty_table.fun(&fun_ty_id).copied()
       {
-        // A `Fn`-typed local (`imu add: Fn() = fn() …`) is a declared
-        // callback. Lower it like an event handler so a reactive
-        // mutable it writes stays free (read through its cell), not
-        // captured by value — that keeps it a bare fn the dispatcher
-        // can call by name as a component prop, and avoids a stale
-        // captured snapshot.
-        self.in_event_handler_closure = true;
-
         let ann_params = self.ty_checker.ty_table.fun_params(&fun_ty).to_vec();
 
         // Unify each param type pairwise.
@@ -8951,25 +8921,8 @@ impl<'a> Executor<'a> {
 
     // -- 3. Capture analysis ---------------------------------
 
-    let (captures, written) =
+    let (captures, _reactive_deps) =
       self.identify_captures(body_start_idx, body_end_idx, &params);
-
-    // Record the outer mutables this handler writes so the template
-    // reserves a state cell for each. A mutable touched only in
-    // handlers (`mut text` behind an `@input`) would otherwise get
-    // no slot, and the write/read would land out of bounds.
-    for sym in written {
-      if self
-        .lookup_local(sym)
-        .is_some_and(|l| l.mutability == Mutability::Yes)
-      {
-        self.handler_state_vars.insert(sym);
-      }
-    }
-
-    // Clear the flag before the body so a nested `.map` / `{expr}`
-    // closure keeps its captures.
-    self.in_event_handler_closure = false;
 
     // -- 4. Build combined params: user params + env (env-last) --
     //
@@ -12406,28 +12359,6 @@ impl<'a> Executor<'a> {
               // coercion in subsequent code, surfacing as
               // phantom `TypeMismatch` errors at unrelated
               // spans (often across preload pack boundaries).
-              // A closure bound to an `Fn`-typed field is a
-              // callback (`on_click = fn() => todos[i].x = …`).
-              // Lower it like an event handler so a reactive
-              // template mutable it writes stays FREE — reached
-              // through its state cell — instead of captured by
-              // value. Capturing the reactive list would store a
-              // stale heap pointer the dispatched closure then
-              // dereferences (a crash once the list reallocates).
-              let field_is_fn = field_idx
-                .map(|fi| {
-                  matches!(
-                    self.ty_checker.resolve_ty(field_defs[fi].ty_id),
-                    Ty::Fun(_)
-                  )
-                })
-                .unwrap_or(false);
-              let saved_event_ctx = self.in_event_handler_closure;
-
-              if field_is_fn {
-                self.in_event_handler_closure = true;
-              }
-
               let expr_start = idx;
               let mut depth: i32 = 0;
 
@@ -12470,8 +12401,6 @@ impl<'a> Executor<'a> {
                 self.execute_node(&node, idx);
                 idx += 1;
               }
-
-              self.in_event_handler_closure = saved_event_ctx;
 
               if idx > expr_start
                 && let Some(sir_val) = self.sir_values.pop()
@@ -25835,13 +25764,14 @@ impl<'a> Executor<'a> {
 
           self.template_interp_counter += 1;
 
-          let (captures, _written) =
+          let (captures, reactive_deps) =
             self.identify_captures(idx, close_idx, &[]);
-          let all_captures_immutable =
-            captures.iter().all(|(_, _, is_mut)| !is_mut);
+          // Foldable only when nothing reactive is referenced — a
+          // reactive dep changes at runtime, so it must stay a closure.
+          let all_captures_immutable = reactive_deps.is_empty()
+            && captures.iter().all(|(_, _, is_mut)| !is_mut);
           let capture_count = 0u32;
-          let capture_syms: Vec<Symbol> =
-            captures.iter().map(|(s, _, _)| *s).collect();
+          let capture_syms: Vec<Symbol> = reactive_deps;
 
           // Const-eval baker: replay the body in the outer
           // scope under `const_eval_mode` against a
@@ -26118,14 +26048,20 @@ impl<'a> Executor<'a> {
     // binding's text and clobbered on every update.
     let mut bindings = std::mem::take(&mut self.template_bindings);
 
-    // Carry every event-handler-written mutable so codegen
-    // reserves a state cell for it — including ones no binding
-    // displays. A var already covered by a text/attr/list binding
-    // maps to its existing slot (the codegen lookup is
-    // idempotent), so the duplicate is harmless. Drained, not
-    // copied, so one template's handler-written mutables don't
-    // leak into the next template's `state_vars`.
-    bindings.state_vars = self.handler_state_vars.drain().collect();
+    // Carry every reactive cell so codegen reserves a slot for it,
+    // including ones no binding displays. Filtered to mutable outer
+    // locals: a written `.map` row param resolves to no in-scope local
+    // here and drops out, so it never gets a spurious cell.
+    bindings.state_vars = self
+      .reactive_cells
+      .iter()
+      .copied()
+      .filter(|&sym| {
+        self
+          .lookup_local(sym)
+          .is_some_and(|local| local.mutability == Mutability::Yes)
+      })
+      .collect();
 
     if !commands.is_empty() {
       let bound_indices: Vec<usize> = bindings
@@ -27930,14 +27866,7 @@ impl<'a> Executor<'a> {
     let children_end =
       (header.child_start + header.child_count as u32) as usize;
 
-    // Event-handler capture semantics: reactive template mutables
-    // are read via the state cells, not the dispatcher's absent
-    // captures. Saved/restored for nesting.
-    let saved_event_flag = self.in_event_handler_closure;
-
-    self.in_event_handler_closure = true;
     self.execute_closure(*idx, children_end);
-    self.in_event_handler_closure = saved_event_flag;
 
     let handler = self
       .value_stack
@@ -28237,6 +28166,9 @@ struct SavedOuterFun {
   sir_values: Vec<ValueId>,
   sir: Sir,
   pending_decl: Option<PendingDecl>,
+  /// The outer function's reactive cells, restored when the nested
+  /// function closes.
+  reactive_cells: HashSet<Symbol>,
 }
 
 /// True when `path` is an absolute system-library location

@@ -860,7 +860,11 @@ fn test_compound_interp_emits_computed_binding() {
   // recompute the text on each state change.
   let source = r#"fun main() {
   mut count: int = 0;
-  imu view: </> ::= <p>{when count == 1 ? "x" : "y"}</p>;
+  imu inc: Fn() = fn() => count += 1;
+  imu view: </> ::= <>
+    <button @click={inc}>+</button>
+    <p>{when count == 1 ? "x" : "y"}</p>
+  </>;
   #render view;
 }"#;
 
@@ -900,20 +904,19 @@ fn test_compound_interp_emits_computed_binding() {
 
   let (_cmd_idx, cb) = &computed[0];
 
-  // Captures must list `count` (the only mut local
-  // referenced in the brace).
+  // The dependency is `count` — a reactive cell because `inc`
+  // writes it; the runtime re-runs the closure when it changes.
   let count_sym = interner.symbol("count").expect("count must be interned");
 
   assert_eq!(cb.captures, vec![count_sym]);
 
-  // The closure FunDef must be emitted with the same
-  // symbol DCE relies on for liveness.
+  // The closure reads its dep from the cell, so it takes no params.
   let has_closure = sir.instructions.iter().any(|i| {
     matches!(
       i,
       Insn::FunDef {
         name,
-        kind: FunctionKind::Closure { capture_count: 1 },
+        kind: FunctionKind::Closure { capture_count: 0 },
         ..
       } if *name == cb.closure_name
     )
