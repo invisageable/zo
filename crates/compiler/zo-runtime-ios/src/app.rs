@@ -174,6 +174,24 @@ impl PlacedView {
     }
   }
 
+  /// Remove this placement's view from the hierarchy — the per-item
+  /// inverse of `clear_subviews`, used when a list drops an item. A
+  /// glass panel detaches at its `outer` host, taking its surface and
+  /// reparented children with it.
+  fn detach(&self) {
+    match self {
+      Self::Button(button) => button.removeFromSuperview(),
+      Self::Label(label) => label.removeFromSuperview(),
+      Self::Field(field) => field.removeFromSuperview(),
+      Self::Switch(toggle) => toggle.removeFromSuperview(),
+      Self::Segmented(control) => control.removeFromSuperview(),
+      Self::Other(view) => view.removeFromSuperview(),
+      Self::Glass { panel, .. } => panel.outer.removeFromSuperview(),
+      Self::GlassBackdrop(panel) => panel.outer.removeFromSuperview(),
+      Self::Backdrop(view) => view.removeFromSuperview(),
+    }
+  }
+
   fn set_text(&self, text: &str) {
     let ns = NSString::from_str(text);
 
@@ -612,10 +630,10 @@ impl SceneDelegate {
       // (list slot written — indices shifted) falls back to the
       // full diff; otherwise `apply_dirty` patches O(dirty)
       // placements with no structural scan and no stream clone.
-      let (structural, appended) = {
+      let (structural, appended, removed) = {
         let report = runtime.report.lock().unwrap();
 
-        (report.structural, report.appended)
+        (report.structural, report.appended, report.removed)
       };
 
       // Radio group exclusivity: a tapped radio takes the filled
@@ -676,6 +694,18 @@ impl SceneDelegate {
 
         // Existing widgets re-frame below via the fast path; no
         // text changed, so the patch list is empty.
+        Some(Vec::new())
+      } else if let Some(dropped) = removed
+        .and_then(|block| host.tree.remove_list_item(block.at, block.count))
+      {
+        // The pop fast path: detach just the dropped items' views and
+        // drop their slots; the survivors re-frame below.
+        for i in dropped.clone() {
+          host.views[i].detach();
+        }
+
+        host.views.drain(dropped);
+
         Some(Vec::new())
       } else if structural {
         None

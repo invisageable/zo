@@ -2,6 +2,7 @@
 
 use zo_codegen_web::WebGen;
 
+use zo_runtime_render::aot::{RemovedItems, UpdateReport};
 use zo_runtime_render::render::{
   EventPayload, EventRegistry, RuntimeConfig, build_event_map,
 };
@@ -13,6 +14,10 @@ pub struct Runtime {
   events: EventRegistry,
   /// Shared command buffer — single source of truth.
   commands: std::sync::Arc<std::sync::Mutex<Vec<UiCommand>>>,
+  /// Per-event report the registry fills; the patch loop reads its
+  /// `removed` to drop a popped list item without an `innerHTML`
+  /// rebuild.
+  report: std::sync::Arc<std::sync::Mutex<UpdateReport>>,
 }
 
 impl Runtime {
@@ -27,6 +32,9 @@ impl Runtime {
       config,
       events: EventRegistry::new(),
       commands: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+      report: std::sync::Arc::new(std::sync::Mutex::new(
+        UpdateReport::default(),
+      )),
     }
   }
 
@@ -41,6 +49,15 @@ impl Runtime {
   /// Set event handler registry.
   pub fn set_events(&mut self, events: EventRegistry) {
     self.events = events;
+  }
+
+  /// Share the registry's update report so the patch loop can read what
+  /// each event did (e.g. a popped list item).
+  pub fn set_report(
+    &mut self,
+    report: std::sync::Arc<std::sync::Mutex<UpdateReport>>,
+  ) {
+    self.report = report;
   }
 
   /// Run the application with HTML in webview
@@ -66,6 +83,9 @@ impl Runtime {
       commands: Vec<UiCommand>,
       /// Shared buffer — handlers write here.
       shared: std::sync::Arc<std::sync::Mutex<Vec<UiCommand>>>,
+      /// Shared report — handlers fill it; the patch loop reads
+      /// `removed` to drop a popped list item in place.
+      report: std::sync::Arc<std::sync::Mutex<UpdateReport>>,
       /// Reused across patch-loop frames so the
       /// length-mismatch fallback's `render_body_inner`
       /// doesn't allocate a fresh `String` buffer +
@@ -183,8 +203,10 @@ impl Runtime {
 
           self.events.dispatch(&name, &payload);
 
-          // Read updated commands from shared buffer.
+          // Read updated commands + what the event did from shared
+          // state.
           let updated = self.shared.lock().unwrap().clone();
+          let removed = self.report.lock().unwrap().removed;
 
           // Granular DOM update: walk the command diff and
           // emit a targeted JS patch for each changed
@@ -193,8 +215,12 @@ impl Runtime {
           // works for text, attributes, and future element
           // types.
           if let Some(wv) = &self.webview {
-            let js =
-              build_patch_js(&mut self.renderer, &self.commands, &updated);
+            let js = build_patch_js(
+              &mut self.renderer,
+              &self.commands,
+              &updated,
+              removed,
+            );
 
             if !js.is_empty() {
               wv.evaluate_script(&js).ok();
@@ -217,6 +243,7 @@ impl Runtime {
       events: self.events,
       commands,
       shared: self.commands,
+      report: self.report,
       renderer: html_renderer,
       proxy,
       webview: None,
@@ -406,8 +433,30 @@ fn build_patch_js(
   renderer: &mut WebGen,
   old: &[UiCommand],
   new: &[UiCommand],
+  removed: Option<RemovedItems>,
 ) -> String {
   if old.len() != new.len() {
+    // A single list item popped: drop its root element by id and shift
+    // every later element's id back over the gap. This keeps the
+    // surviving DOM — and so its focus, scroll, and IME state — where a
+    // full `innerHTML` rebuild would lose them.
+    if let Some(block) = removed
+      && old.len() == new.len() + block.count
+      && matches!(old.get(block.at), Some(UiCommand::Element { .. }))
+    {
+      let at = block.at;
+      let count = block.count;
+      let shifted = at + count;
+
+      return format!(
+        "var e=document.querySelector('[data-zo-cmd=\"{at}\"]');\
+         if(e)e.remove();\
+         document.querySelectorAll('[data-zo-cmd]').forEach(function(n){{\
+         var i=+n.getAttribute('data-zo-cmd');\
+         if(i>={shifted})n.setAttribute('data-zo-cmd',i-{count});}});",
+      );
+    }
+
     let html = renderer.render_body_inner(new);
 
     // The bridge.js click/input handlers were registered
@@ -416,8 +465,8 @@ fn build_patch_js(
     //
     // KNOWN: a full innerHTML replacement loses input
     // focus, scroll position, and IME composition state.
-    // Acceptable for the wip's empty-list-grows-by-one
-    // shape; revisit when keyed reconciliation lands.
+    // Still the path for inserts / reorders / multi-edits until
+    // their keyed view ops land.
     return format!("document.body.innerHTML={};", escape_js_string(&html),);
   }
 
@@ -725,7 +774,7 @@ mod tests {
     let old = vec![text("hello"), text("world")];
     let new = old.clone();
 
-    assert_eq!(build_patch_js(&mut WebGen::new(), &old, &new), "");
+    assert_eq!(build_patch_js(&mut WebGen::new(), &old, &new, None), "");
   }
 
   #[test]
@@ -733,7 +782,7 @@ mod tests {
     let old = vec![text("hello"), text("world")];
     let new = vec![text("hello"), text("zo")];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new);
+    let js = build_patch_js(&mut WebGen::new(), &old, &new, None);
 
     // Only the second command changed — expect one patch on
     // idx=1 with the new content.
@@ -760,7 +809,7 @@ mod tests {
       Attr::str_prop("src", "/b.png"),
     ])];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new);
+    let js = build_patch_js(&mut WebGen::new(), &old, &new, None);
 
     assert!(js.contains("setAttribute"), "should setAttribute: {js}");
     assert!(js.contains("src"), "should target src attr: {js}");
@@ -787,7 +836,7 @@ mod tests {
       },
     ])];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new);
+    let js = build_patch_js(&mut WebGen::new(), &old, &new, None);
 
     assert!(js.contains("setAttribute"), "should setAttribute: {js}");
     assert!(js.contains("width"), "should target width attr: {js}");
@@ -807,7 +856,7 @@ mod tests {
       Attr::str_prop("src", "/b.png"),
     ])];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new);
+    let js = build_patch_js(&mut WebGen::new(), &old, &new, None);
 
     assert_eq!(
       js.matches("setAttribute").count(),
@@ -829,7 +878,7 @@ mod tests {
       img(vec![Attr::str_prop("src", "/d.png")]),
     ];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new);
+    let js = build_patch_js(&mut WebGen::new(), &old, &new, None);
 
     // Two attr changes (idx 0 and idx 2), no text change.
     assert_eq!(
@@ -842,5 +891,65 @@ mod tests {
       0,
       "no textContent calls expected, got: {js}"
     );
+  }
+
+  #[test]
+  fn build_patch_js_list_remove_drops_item_in_place_not_innerhtml() {
+    // <ul><li>a</li><li>b</li></ul> → pop "a": item root at cmd 1,
+    // stride 3.
+    let li = |s: &str| {
+      vec![
+        UiCommand::Element {
+          tag: ElementTag::Li,
+          attrs: vec![],
+          self_closing: false,
+        },
+        text(s),
+        UiCommand::EndElement,
+      ]
+    };
+    let ul = || UiCommand::Element {
+      tag: ElementTag::Ul,
+      attrs: vec![],
+      self_closing: false,
+    };
+
+    let mut old = vec![ul()];
+    old.extend(li("a"));
+    old.extend(li("b"));
+    old.push(UiCommand::EndElement);
+
+    let mut new = vec![ul()];
+    new.extend(li("b"));
+    new.push(UiCommand::EndElement);
+
+    let js = build_patch_js(
+      &mut WebGen::new(),
+      &old,
+      &new,
+      Some(RemovedItems { at: 1, count: 3 }),
+    );
+
+    assert!(!js.contains("innerHTML"), "a pop must not rebuild: {js}");
+    assert!(js.contains(".remove()"), "drops the item element: {js}");
+    assert!(
+      js.contains("[data-zo-cmd=\"1\"]"),
+      "targets the removed item root at index 1: {js}"
+    );
+    assert!(
+      js.contains("forEach") && js.contains("setAttribute"),
+      "re-indexes the surviving elements: {js}"
+    );
+  }
+
+  #[test]
+  fn build_patch_js_length_change_without_removed_rebuilds() {
+    // An insert (no `removed` hint) still falls back to innerHTML.
+    let old = vec![text("a")];
+    let new = vec![text("a"), text("b")];
+
+    let js = build_patch_js(&mut WebGen::new(), &old, &new, None);
+
+    assert!(js.contains("innerHTML"), "insert rebuilds for now: {js}");
   }
 }

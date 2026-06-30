@@ -76,9 +76,11 @@ pub unsafe extern "C" fn zo_run_web(ctx: *const ZoRuntimeContext) {
   };
 
   let shared = Arc::new(Mutex::new(initial));
+  let report = Arc::new(Mutex::new(UpdateReport::default()));
   let mut runtime = Runtime::with_config(RuntimeConfig::default());
 
   runtime.set_shared_commands(Arc::clone(&shared));
+  runtime.set_report(Arc::clone(&report));
 
   if let Some(dispatch) = ctx_ref.handle_event {
     runtime.set_events(build_registry(
@@ -90,7 +92,7 @@ pub unsafe extern "C" fn zo_run_web(ctx: *const ZoRuntimeContext) {
         attrs,
         bindings_ptr: SendPtr(ctx_ref.text_bindings_ptr),
         bindings_count: ctx_ref.text_bindings_count,
-        report: Arc::new(Mutex::new(UpdateReport::default())),
+        report,
         conditionals,
         computed,
       },

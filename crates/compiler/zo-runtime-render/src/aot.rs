@@ -1612,6 +1612,11 @@ pub struct UpdateReport {
   /// before it is unchanged. A view layer can build just those
   /// items instead of rebuilding.
   pub appended: Option<AppendedItems>,
+  /// Set when the structural change is a single item removed from the
+  /// template's single list (the pop / remove-one case): the command
+  /// block `[at, at + count)` is gone, everything else is unchanged. A
+  /// view layer drops just those item views instead of rebuilding.
+  pub removed: Option<RemovedItems>,
   /// Keyed edit script per written list (list index in the
   /// decoded order, edits from [`reconcile_list`]). A
   /// same-length write reports no structural flag — its regions
@@ -1626,6 +1631,16 @@ pub struct AppendedItems {
   /// First command index of the appended block.
   pub at: usize,
   /// How many commands the block spans.
+  pub count: usize,
+}
+
+/// A removed item's command block — see [`UpdateReport::removed`].
+#[derive(Clone, Copy, Debug)]
+pub struct RemovedItems {
+  /// First command index of the removed block, in the pre-removal
+  /// stream the view tree still holds.
+  pub at: usize,
+  /// How many commands the block spanned.
   pub count: usize,
 }
 
@@ -1908,6 +1923,23 @@ pub fn build_registry(
           } else {
             None
           };
+
+        // The pop fast path: one list, exactly one Remove — the dropped
+        // item's command block is `[cmd_idx + from*stride, +stride)` in
+        // the pre-removal stream the view tree still holds.
+        report.removed = if lists.len() == 1
+          && let [(_, script)] = edits.as_slice()
+          && let [ListEdit::Remove { from }] = script.as_slice()
+        {
+          let stride = lists[0].recipe.len();
+
+          Some(RemovedItems {
+            at: lists[0].cmd_idx + (*from as usize) * stride,
+            count: stride,
+          })
+        } else {
+          None
+        };
 
         report.list_edits = edits;
 

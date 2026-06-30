@@ -37,13 +37,12 @@ fn bench_refresh(c: &mut Criterion) {
     let one = vec![(n / 2) as u32];
     let all: Vec<u32> = (0..n as u32).collect();
 
-    // One slot written — flat as N grows.
+    // One slot written — flat as N grows. The dirty-set is allocated in
+    // the untimed setup so the timed routine is just the O(1) walk.
     group.bench_with_input(BenchmarkId::new("one_slot", n), &n, |b, _| {
       b.iter_batched(
-        || base.clone(),
-        |mut cmds| {
-          let mut out = DirtyCommands::with_capacity(n);
-
+        || (base.clone(), DirtyCommands::with_capacity(n)),
+        |(mut cmds, mut out)| {
           refresh_dirty(&graph, &one, &[], &mut cmds, &mut out, |slot| {
             Some(format!("v{slot}"))
           });
@@ -57,10 +56,8 @@ fn bench_refresh(c: &mut Criterion) {
     // Every slot written — the walk-all baseline, grows with N.
     group.bench_with_input(BenchmarkId::new("all_slots", n), &n, |b, _| {
       b.iter_batched(
-        || base.clone(),
-        |mut cmds| {
-          let mut out = DirtyCommands::with_capacity(n);
-
+        || (base.clone(), DirtyCommands::with_capacity(n)),
+        |(mut cmds, mut out)| {
           refresh_dirty(&graph, &all, &[], &mut cmds, &mut out, |slot| {
             Some(format!("v{slot}"))
           });

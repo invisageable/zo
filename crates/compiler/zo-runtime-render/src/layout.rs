@@ -399,6 +399,77 @@ impl LayoutTree {
     Some(first_new..self.cmd_index.len())
   }
 
+  /// Drop a list's removed items without rebuilding the tree — the
+  /// inverse of `append_list_items`. Detaches each removed item's
+  /// Taffy subtree (the placed leaf's parent is the item container),
+  /// drops its parallel side-table rows, shifts downstream command
+  /// indices back over the gap, and splices the removed commands out of
+  /// `source`. `at`/`removed` are command-space, mirroring
+  /// `append_list_items`. Returns the dropped placement range so the
+  /// view layer detaches exactly those item views; `None` when nothing
+  /// is placed in the range (the caller rebuilds).
+  pub fn remove_list_item(
+    &mut self,
+    at: usize,
+    removed: usize,
+  ) -> Option<std::ops::Range<usize>> {
+    let first = self.cmd_index.partition_point(|&idx| idx < at);
+    let end = self.cmd_index.partition_point(|&idx| idx < at + removed);
+
+    if first == end {
+      return None;
+    }
+
+    // Detach each item's subtree bottom-up: the placed leaf first, then
+    // its item container — Taffy's `remove` detaches a node from its
+    // parent but leaves children as roots, so both must go.
+    for placement in first..end {
+      let leaf = self.nodes[placement];
+      let item = self.tree.parent(leaf);
+
+      self.tree.remove(leaf).expect("taffy remove leaf");
+
+      if let Some(item) = item {
+        self.tree.remove(item).expect("taffy remove item");
+      }
+    }
+
+    self.cmd_index.drain(first..end);
+    self.nodes.drain(first..end);
+    self.styles.drain(first..end);
+    self.authors.drain(first..end);
+    self.interactions.drain(first..end);
+    self.parents.drain(first..end);
+    self.texts.drain(first..end);
+
+    for idx in self.cmd_index.iter_mut() {
+      if *idx >= at + removed {
+        *idx -= removed;
+      }
+    }
+
+    // `parents` holds placement indices (a glass/backdrop container per
+    // leaf); the drain shifted every placement after the gap down by
+    // `end - first`, so a parent pointing past it must follow.
+    let shift = end - first;
+
+    for parent in self.parents.iter_mut() {
+      if let Some(p) = parent
+        && *p >= end
+      {
+        *p -= shift;
+      }
+    }
+
+    let take = (at + removed).min(self.source.len());
+
+    if at < take {
+      self.source.splice(at..take, std::iter::empty());
+    }
+
+    Some(first..end)
+  }
+
   /// The resolved style for each placed leaf, parallel to `solve`'s
   /// returned order. Runtimes read it to paint native widgets (font,
   /// colour) so the on-screen text matches the measured geometry.
@@ -1782,5 +1853,94 @@ mod append_list_items_tests {
     patched.splice(1..1, li("a"));
 
     assert!(tree.append_list_items(1, 3, &patched).is_none());
+  }
+
+  #[test]
+  fn remove_drops_one_placement_and_shifts_downstream() {
+    // <ul><li>a</li><li>b</li></ul><button>go</button> — drop "a".
+    let commands = list_stream();
+    let mut tree = LayoutTree::build(&commands);
+
+    tree.solve((320.0, 480.0));
+
+    let placements_before = tree.cmd_index.len();
+    let button_before = *tree.cmd_index.last().unwrap();
+
+    // `<li>a</li>` occupies commands [1, 4).
+    let range = tree
+      .remove_list_item(1, 3)
+      .expect("remove rides the fast path");
+
+    assert_eq!(range.len(), 1, "one placement removed");
+    assert_eq!(tree.cmd_index.len(), placements_before - 1);
+    assert!(!tree.texts.iter().any(|t| t == "a"), "\"a\" is gone");
+    assert!(tree.texts.iter().any(|t| t == "b"));
+
+    // The button placement shifted back by the removed stride.
+    let button_after = *tree.cmd_index.last().unwrap();
+
+    assert_eq!(button_after, button_before - 3);
+
+    // The remaining leaves still measure into geometry.
+    let rects = tree.solve((320.0, 480.0));
+
+    assert_eq!(rects.len(), placements_before - 1);
+  }
+
+  #[test]
+  fn remove_outside_any_placement_falls_back() {
+    // A command range with no placed leaf in it — the caller rebuilds.
+    let commands = list_stream();
+    let mut tree = LayoutTree::build(&commands);
+
+    tree.solve((320.0, 480.0));
+
+    // The `</ul>` at index 7 holds no placement.
+    assert!(tree.remove_list_item(7, 1).is_none());
+  }
+
+  /// §6 headline: mutating one of N items is O(dirty), not O(N). The
+  /// view work — `apply_dirty`'s returned repaint set — is exactly one
+  /// placement whether the list holds 10 items or 1000.
+  #[test]
+  fn apply_dirty_view_work_is_one_placement_regardless_of_n() {
+    for n in [10usize, 100, 1000] {
+      // N `<p>i</p>` labels: element, text leaf, end — per item.
+      let mut commands = Vec::with_capacity(n * 3);
+
+      for i in 0..n {
+        commands.push(UiCommand::Element {
+          tag: ElementTag::P,
+          attrs: vec![],
+          self_closing: false,
+        });
+        commands.push(UiCommand::Text(i.to_string()));
+        commands.push(UiCommand::EndElement);
+      }
+
+      let mut tree = LayoutTree::build(&commands);
+
+      tree.solve((400.0, 800.0));
+
+      // Change the middle label's text only.
+      let mid_text = (n / 2) * 3 + 1;
+      let mut changed = commands.clone();
+
+      changed[mid_text] = UiCommand::Text("changed".into());
+
+      let mut dirty = DirtyCommands::with_capacity(commands.len());
+
+      dirty.mark(mid_text as u32);
+
+      let touched = tree.apply_dirty(&dirty, &changed);
+
+      assert_eq!(
+        touched.len(),
+        1,
+        "one repaint for N={n}, got {}",
+        touched.len()
+      );
+      assert_eq!(touched[0].1, "changed");
+    }
   }
 }
