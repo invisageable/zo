@@ -1644,6 +1644,47 @@ pub struct RemovedItems {
   pub count: usize,
 }
 
+/// The tail-append fast path for one list: the appended command block
+/// when `edits` are all inserts landing at the tail, else `None`.
+/// `new_count` is the post-edit item count; `stride` the per-item
+/// command span. The view hint a runtime applies instead of rebuilding.
+pub fn compute_appended(
+  list_cmd_idx: usize,
+  stride: usize,
+  new_count: usize,
+  edits: &[ListEdit],
+) -> Option<AppendedItems> {
+  let inserts = edits.len();
+  let old_count = new_count - inserts.min(new_count);
+  let tail_only = old_count > 0
+    && edits.iter().enumerate().all(|(offset, edit)| {
+      matches!(edit, ListEdit::Insert { to }
+        if *to as usize == old_count + offset)
+    });
+
+  tail_only.then(|| AppendedItems {
+    at: list_cmd_idx + old_count * stride,
+    count: inserts * stride,
+  })
+}
+
+/// The pop fast path for one list: the removed command block when
+/// `edits` are exactly one `Remove`, else `None`. `stride` is the
+/// per-item command span.
+pub fn compute_removed(
+  list_cmd_idx: usize,
+  stride: usize,
+  edits: &[ListEdit],
+) -> Option<RemovedItems> {
+  match edits {
+    [ListEdit::Remove { from }] => Some(RemovedItems {
+      at: list_cmd_idx + (*from as usize) * stride,
+      count: stride,
+    }),
+    _ => None,
+  }
+}
+
 /// Per-program inputs threaded into [`build_registry`] beyond the
 /// dispatcher and shared buffer — grouped so the call stays within
 /// the argument budget.
@@ -1901,42 +1942,24 @@ pub fn build_registry(
 
         let mut report = report.lock().unwrap_or_else(|e| e.into_inner());
 
-        // The push fast path: one list, all edits tail inserts,
-        // existing items to anchor on — the appended command
-        // block is everything past the old region end.
+        // Single-list fast paths: a pure tail append or a single pop
+        // ship a targeted view hint; every other shape rebuilds.
         report.appended =
           if lists.len() == 1 && edits.len() == 1 && !keys.is_empty() {
-            let stride = lists[0].recipe.len();
-            let new_count = keys[0].len();
-            let inserts = edits[0].1.len();
-            let old_count = new_count - inserts.min(new_count);
-            let tail_only = old_count > 0
-              && edits[0].1.iter().enumerate().all(|(offset, edit)| {
-                matches!(edit, ListEdit::Insert { to }
-                if *to as usize == old_count + offset)
-              });
-
-            tail_only.then(|| AppendedItems {
-              at: lists[0].cmd_idx + old_count * stride,
-              count: inserts * stride,
-            })
+            compute_appended(
+              lists[0].cmd_idx,
+              lists[0].recipe.len(),
+              keys[0].len(),
+              &edits[0].1,
+            )
           } else {
             None
           };
 
-        // The pop fast path: one list, exactly one Remove — the dropped
-        // item's command block is `[cmd_idx + from*stride, +stride)` in
-        // the pre-removal stream the view tree still holds.
         report.removed = if lists.len() == 1
           && let [(_, script)] = edits.as_slice()
-          && let [ListEdit::Remove { from }] = script.as_slice()
         {
-          let stride = lists[0].recipe.len();
-
-          Some(RemovedItems {
-            at: lists[0].cmd_idx + (*from as usize) * stride,
-            count: stride,
-          })
+          compute_removed(lists[0].cmd_idx, lists[0].recipe.len(), script)
         } else {
           None
         };
@@ -2017,6 +2040,50 @@ mod tests {
   use crate::render::EventPayload;
 
   use zo_ui_protocol::{ElementTag, EventKind, UiCommand};
+
+  // Decision-layer proofs: the view hint a runtime trusts (`removed` /
+  // `appended`) matches the keyed edit script, before any view code.
+
+  #[test]
+  fn compute_removed_maps_pop_to_its_command_block() {
+    // List anchored at command 1, 3 commands per item; pop item 2.
+    let edits = [ListEdit::Remove { from: 2 }];
+    let block = compute_removed(1, 3, &edits).expect("a single Remove");
+
+    assert_eq!(block.at, 1 + 2 * 3, "item 2's root command");
+    assert_eq!(block.count, 3, "one item's stride");
+  }
+
+  #[test]
+  fn compute_removed_none_for_non_single_remove() {
+    assert!(compute_removed(1, 3, &[]).is_none());
+    assert!(compute_removed(1, 3, &[ListEdit::Insert { to: 0 }]).is_none());
+    assert!(
+      compute_removed(
+        1,
+        3,
+        &[ListEdit::Remove { from: 0 }, ListEdit::Remove { from: 1 }],
+      )
+      .is_none(),
+      "multi-remove rebuilds",
+    );
+  }
+
+  #[test]
+  fn compute_appended_maps_tail_push_to_the_new_block() {
+    // Two items existed; push one at the tail (new index 2).
+    let edits = [ListEdit::Insert { to: 2 }];
+    let block = compute_appended(1, 3, 3, &edits).expect("a tail insert");
+
+    assert_eq!(block.at, 1 + 2 * 3, "after the two existing items");
+    assert_eq!(block.count, 3);
+  }
+
+  #[test]
+  fn compute_appended_none_for_a_non_tail_insert() {
+    // Insert at the front of a 3-item result — not a tail push.
+    assert!(compute_appended(1, 3, 3, &[ListEdit::Insert { to: 0 }]).is_none());
+  }
 
   /// Serializes tests that touch the process-global state cells.
   /// `drain_dirty` empties the WHOLE dirty set, so two tests

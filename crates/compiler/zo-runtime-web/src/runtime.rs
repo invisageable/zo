@@ -208,6 +208,21 @@ impl Runtime {
           let updated = self.shared.lock().unwrap().clone();
           let removed = self.report.lock().unwrap().removed;
 
+          // `ZO_UI_TRACE=1` prints the patch path per event so a manual
+          // run confirms the incremental path fired, not a silent
+          // rebuild.
+          if std::env::var_os("ZO_UI_TRACE").is_some() {
+            let path = if removed.is_some() {
+              "list-remove (removeChild + re-index)"
+            } else if self.commands.len() != updated.len() {
+              "rebuild (innerHTML)"
+            } else {
+              "patch (text/attr in place)"
+            };
+
+            eprintln!("[zo-ui] {path}");
+          }
+
           // Granular DOM update: walk the command diff and
           // emit a targeted JS patch for each changed
           // command. All elements carry a uniform

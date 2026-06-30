@@ -660,7 +660,13 @@ impl SceneDelegate {
         host.tree.append_list_items(block.at, block.count, &cmds)
       });
 
+      // `ZO_UI_TRACE=1` prints the patch path per event so a manual run
+      // confirms the incremental path fired, not a silent rebuild.
+      let mut ui_path = "patch (apply_dirty in place)";
+
       let patched = if let Some(new_placements) = appended_range {
+        ui_path = "list-append (incremental)";
+
         let cmds = runtime.shared.lock().unwrap().clone();
         let bounds = host.container.bounds();
         let rects = host
@@ -698,6 +704,8 @@ impl SceneDelegate {
       } else if let Some(dropped) = removed
         .and_then(|block| host.tree.remove_list_item(block.at, block.count))
       {
+        ui_path = "list-remove (detach + re-frame)";
+
         // The pop fast path: detach just the dropped items' views and
         // drop their slots; the survivors re-frame below.
         for i in dropped.clone() {
@@ -708,6 +716,8 @@ impl SceneDelegate {
 
         Some(Vec::new())
       } else if structural {
+        ui_path = "rebuild (full)";
+
         None
       } else {
         let cmds = runtime.shared.lock().unwrap();
@@ -715,6 +725,10 @@ impl SceneDelegate {
 
         Some(host.tree.apply_dirty(&report.touched, &cmds))
       };
+
+      if std::env::var_os("ZO_UI_TRACE").is_some() {
+        eprintln!("[zo-ui] {ui_path}");
+      }
 
       let reconciled = match patched {
         Some(changed) => Some(changed),
