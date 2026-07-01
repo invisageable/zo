@@ -176,6 +176,9 @@ pub enum BindingRef {
   /// `commands[cmd_idx]` is a computed `Text`; `computed_id`
   /// indexes the bindings' computed table.
   Computed { cmd_idx: u32, computed_id: u32 },
+  /// `commands[cmd_idx]` is a conditional region anchor; `cond_id`
+  /// indexes the bindings' conditional table.
+  Conditional { cmd_idx: u32, cond_id: u32 },
 }
 
 impl BindingRef {
@@ -185,7 +188,8 @@ impl BindingRef {
       Self::Text { cmd_idx }
       | Self::Attr { cmd_idx, .. }
       | Self::List { cmd_idx, .. }
-      | Self::Computed { cmd_idx, .. } => cmd_idx,
+      | Self::Computed { cmd_idx, .. }
+      | Self::Conditional { cmd_idx, .. } => cmd_idx,
     }
   }
 }
@@ -281,6 +285,85 @@ impl BindingGraph {
         out.mark(target.cmd_idx());
       }
     }
+  }
+
+  /// Bucket the path-specific bindings the `dirty` slots drive —
+  /// attr, computed, list, conditional — into `out` (cleared
+  /// first), each id unique. `Text` targets are excluded: they
+  /// carry no closure or reconcile, so `refresh_dirty` applies
+  /// them in place. The caller then re-runs exactly these
+  /// selected bindings instead of scanning every one — the O(N)
+  /// scan replaced by an O(affected) walk. A binding reached
+  /// through two dirty deps is selected once.
+  pub fn collect(&self, dirty: &[u32], out: &mut SelectedBindings) {
+    out.clear();
+
+    for &slot in dirty {
+      for target in self.targets(slot) {
+        match *target {
+          BindingRef::Text { .. } => {}
+          BindingRef::Attr { attr_idx, .. } => out.push_attr(attr_idx),
+          BindingRef::Computed { computed_id, .. } => {
+            out.push_computed(computed_id)
+          }
+          BindingRef::List { list_id, .. } => out.push_list(list_id),
+          BindingRef::Conditional { cond_id, .. } => {
+            out.push_conditional(cond_id)
+          }
+        }
+      }
+    }
+  }
+}
+
+/// The path-specific bindings a set of dirty slots drives, keyed
+/// by table id and deduplicated. Filled by [`BindingGraph::collect`]
+/// so the refresh re-runs only the affected closures / reconciles,
+/// never the whole table. Reused across events — [`Self::clear`]
+/// keeps the allocation.
+#[derive(Clone, Debug, Default)]
+pub struct SelectedBindings {
+  /// Indices into the attr binding table.
+  pub attrs: Vec<u32>,
+  /// Indices into the computed binding table.
+  pub computed: Vec<u32>,
+  /// Indices into the list binding table.
+  pub lists: Vec<u32>,
+  /// Indices into the conditional binding table.
+  pub conditionals: Vec<u32>,
+}
+
+impl SelectedBindings {
+  /// Empty every bucket, keeping the backing capacity.
+  pub fn clear(&mut self) {
+    self.attrs.clear();
+    self.computed.clear();
+    self.lists.clear();
+    self.conditionals.clear();
+  }
+
+  fn push_attr(&mut self, id: u32) {
+    push_unique(&mut self.attrs, id);
+  }
+
+  fn push_computed(&mut self, id: u32) {
+    push_unique(&mut self.computed, id);
+  }
+
+  fn push_list(&mut self, id: u32) {
+    push_unique(&mut self.lists, id);
+  }
+
+  fn push_conditional(&mut self, id: u32) {
+    push_unique(&mut self.conditionals, id);
+  }
+}
+
+/// Append `id` unless already present. Affected sets per event are
+/// tiny, so a linear check beats a hash set's overhead.
+fn push_unique(ids: &mut Vec<u32>, id: u32) {
+  if !ids.contains(&id) {
+    ids.push(id);
   }
 }
 
@@ -783,7 +866,9 @@ pub fn refresh_dirty(
             out.mark(cmd_idx);
           }
         }
-        BindingRef::Computed { .. } | BindingRef::List { .. } => {}
+        BindingRef::Computed { .. }
+        | BindingRef::List { .. }
+        | BindingRef::Conditional { .. } => {}
       }
     }
   }
@@ -950,6 +1035,84 @@ mod tests {
     // Dirtying slot 1 fans out to commands 4 and 6.
     graph.dirty_commands(&[1], &mut out);
     assert_eq!(out.to_vec(), vec![4, 6]);
+  }
+
+  #[test]
+  fn collect_buckets_by_kind_and_dedups() {
+    // slot 1 → attr#0 + list#0; slots 2 AND 3 → the same
+    // computed#0 (a two-dep `{a + b}`); slot 4 → conditional#0.
+    let edges = vec![
+      (0u32, BindingRef::Text { cmd_idx: 0 }),
+      (
+        1u32,
+        BindingRef::Attr {
+          cmd_idx: 1,
+          attr_idx: 0,
+        },
+      ),
+      (
+        1u32,
+        BindingRef::List {
+          cmd_idx: 2,
+          list_id: 0,
+        },
+      ),
+      (
+        2u32,
+        BindingRef::Computed {
+          cmd_idx: 3,
+          computed_id: 0,
+        },
+      ),
+      (
+        3u32,
+        BindingRef::Computed {
+          cmd_idx: 3,
+          computed_id: 0,
+        },
+      ),
+      (
+        4u32,
+        BindingRef::Conditional {
+          cmd_idx: 4,
+          cond_id: 0,
+        },
+      ),
+    ];
+    let graph = BindingGraph::from_edges(5, &edges);
+    let mut selected = SelectedBindings::default();
+
+    graph.collect(&[1, 2, 3, 4], &mut selected);
+
+    assert_eq!(selected.attrs, vec![0]);
+    assert_eq!(selected.lists, vec![0]);
+    // Reached through both slot 2 and slot 3 — selected once.
+    assert_eq!(selected.computed, vec![0]);
+    assert_eq!(selected.conditionals, vec![0]);
+  }
+
+  #[test]
+  fn collect_excludes_text_and_clears_stale() {
+    let edges = vec![
+      (0u32, BindingRef::Text { cmd_idx: 0 }),
+      (
+        1u32,
+        BindingRef::Computed {
+          cmd_idx: 1,
+          computed_id: 7,
+        },
+      ),
+    ];
+    let graph = BindingGraph::from_edges(2, &edges);
+    let mut selected = SelectedBindings::default();
+
+    // A prior fill that `collect` must clear first.
+    selected.attrs.push(99);
+    graph.collect(&[0, 1], &mut selected);
+
+    // Text drives no selection; the stale attr id is gone.
+    assert!(selected.attrs.is_empty());
+    assert_eq!(selected.computed, vec![7]);
   }
 
   #[test]

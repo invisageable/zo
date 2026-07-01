@@ -11,8 +11,8 @@
 //! and builds the registry through here, then drives its own UI.
 
 use crate::reactive::{
-  BindingGraph, BindingRef, DirtyCommands, DirtySet, ListEdit, reconcile_list,
-  refresh_dirty,
+  BindingGraph, BindingRef, DirtyCommands, DirtySet, ListEdit,
+  SelectedBindings, reconcile_list, refresh_dirty,
 };
 use crate::render::{EventHandler, EventRegistry};
 
@@ -1226,32 +1226,38 @@ pub unsafe fn decode_computed_bindings(
 /// (it's `commands[cmd_idx].attrs[attr_idx]`), so no name blob
 /// crosses the ABI. A program-side `input_val = ""` clears the
 /// input this way.
+/// Re-apply one attribute binding — read the slot's current value
+/// and `set_attr` it on the bound element's attribute. The element
+/// already carries the attr name (`commands[cmd_idx].attrs[attr_idx]`),
+/// so no name blob crosses the ABI.
+fn apply_one_attr(cmds: &mut [UiCommand], attr: &AttrBindingDecoded) {
+  let Some(value) = state_slot_text(attr.slot, attr.is_str) else {
+    return;
+  };
+
+  // Resolve the attr name (immutable peek), then set it.
+  let name = match cmds.get(attr.cmd_idx) {
+    Some(UiCommand::Element { attrs: a, .. }) => {
+      a.get(attr.attr_idx).map(|x| x.name().to_string())
+    }
+    _ => None,
+  };
+
+  if let Some(name) = name
+    && let Some(cmd) = cmds.get_mut(attr.cmd_idx)
+  {
+    cmd.set_attr(&name, &value);
+  }
+}
+
 fn apply_attr_bindings(
   cmds: &mut [UiCommand],
   attrs: &[AttrBindingDecoded],
   should_fire: impl Fn(u32) -> bool,
 ) {
   for attr in attrs {
-    if !should_fire(attr.slot) {
-      continue;
-    }
-
-    let Some(value) = state_slot_text(attr.slot, attr.is_str) else {
-      continue;
-    };
-
-    // Resolve the attr name (immutable peek), then set it.
-    let name = match cmds.get(attr.cmd_idx) {
-      Some(UiCommand::Element { attrs: a, .. }) => {
-        a.get(attr.attr_idx).map(|x| x.name().to_string())
-      }
-      _ => None,
-    };
-
-    if let Some(name) = name
-      && let Some(cmd) = cmds.get_mut(attr.cmd_idx)
-    {
-      cmd.set_attr(&name, &value);
+    if should_fire(attr.slot) {
+      apply_one_attr(cmds, attr);
     }
   }
 }
@@ -1260,34 +1266,42 @@ fn apply_attr_bindings(
 /// — invoke its bare closure, read the returned length-prefixed `str`,
 /// and write it into the bound `Text`. The closure reads its deps from
 /// the state cells, so it takes no arguments.
+/// Recompute one computed `{expr}` — invoke its bare closure, read
+/// the returned length-prefixed `str`, and write it into the bound
+/// `Text`. The closure reads its deps from the state cells, so it
+/// takes no arguments.
+fn recompute_computed(
+  cmds: &mut [UiCommand],
+  binding: &ComputedBindingDecoded,
+) {
+  // SAFETY: `code_ptr` is the bare, even code pointer of a
+  // no-capture `__interp_N` closure emitted by codegen
+  // (`extern "C" fn() -> i64`); it returns a pointer to a
+  // length-prefixed `str` buffer that outlives the call.
+  let text = unsafe {
+    let invoke: extern "C" fn() -> i64 = std::mem::transmute(binding.code_ptr);
+    let ptr = invoke() as *const u8;
+
+    if ptr.is_null() {
+      return;
+    }
+
+    String::from_utf8_lossy(read_length_prefixed(ptr)).into_owned()
+  };
+
+  if let Some(UiCommand::Text(text_cmd)) = cmds.get_mut(binding.cmd_idx) {
+    *text_cmd = text;
+  }
+}
+
 fn apply_computed_bindings(
   cmds: &mut [UiCommand],
   computed: &[ComputedBindingDecoded],
   should_fire: impl Fn(u32) -> bool,
 ) {
   for binding in computed {
-    if !binding.dep_slots.iter().any(|&slot| should_fire(slot)) {
-      continue;
-    }
-
-    // SAFETY: `code_ptr` is the bare, even code pointer of a
-    // no-capture `__interp_N` closure emitted by codegen
-    // (`extern "C" fn() -> i64`); it returns a pointer to a
-    // length-prefixed `str` buffer that outlives the call.
-    let text = unsafe {
-      let invoke: extern "C" fn() -> i64 =
-        std::mem::transmute(binding.code_ptr);
-      let ptr = invoke() as *const u8;
-
-      if ptr.is_null() {
-        continue;
-      }
-
-      String::from_utf8_lossy(read_length_prefixed(ptr)).into_owned()
-    };
-
-    if let Some(UiCommand::Text(text_cmd)) = cmds.get_mut(binding.cmd_idx) {
-      *text_cmd = text;
+    if binding.dep_slots.iter().any(|&slot| should_fire(slot)) {
+      recompute_computed(cmds, binding);
     }
   }
 }
@@ -1532,39 +1546,123 @@ pub unsafe fn refresh_bindings_from_global(
 ///
 /// `bindings_ptr` must be null or point to `bindings_count`
 /// valid `TextBinding` entries that live for the call.
-unsafe fn build_text_binding_graph(
-  bindings_ptr: *const TextBinding,
-  bindings_count: usize,
+/// The binding tables a `BindingGraph` is built from: the raw
+/// `TextBinding` array (still ABI-shaped) plus the decoded attr /
+/// computed / list / conditional tables.
+struct GraphInputs<'a> {
+  text_ptr: *const TextBinding,
+  text_count: usize,
+  attrs: &'a [AttrBindingDecoded],
+  computed: &'a [ComputedBindingDecoded],
+  lists: &'a [ListBindingDecoded],
+  conditionals: &'a [ConditionalDecoded],
+}
+
+/// Fold every reactive read into one reverse index: a `slot →
+/// binding` edge for each text, attr, computed (one per dependency
+/// slot), list, and conditional binding. Over-approximating is
+/// safe — an extra refresh is cheap, a missing edge is a stale-UI
+/// bug — so a computed `{a + b}` registers under both `a` and `b`.
+/// Returns the graph and `is_str` (per text slot, selects
+/// `STR_STATE` over `STATE`).
+///
+/// # Safety
+///
+/// `inputs.text_ptr` must be null or point to `inputs.text_count`
+/// valid `TextBinding` entries.
+unsafe fn build_binding_graph(
+  inputs: GraphInputs<'_>,
 ) -> (BindingGraph, Vec<bool>) {
-  if bindings_ptr.is_null() {
-    return (BindingGraph::default(), Vec::new());
+  let GraphInputs {
+    text_ptr,
+    text_count,
+    attrs,
+    computed,
+    lists,
+    conditionals,
+  } = inputs;
+  let mut edges: Vec<(u32, BindingRef)> = Vec::new();
+  let mut is_str = Vec::new();
+  // The slot axis must span every edge kind, not just text — an
+  // attr / list slot past the last text slot would otherwise be
+  // dropped by `from_edges`.
+  let mut max_slot = 0u32;
+
+  if !text_ptr.is_null() {
+    let bindings = unsafe { slice::from_raw_parts(text_ptr, text_count) };
+
+    for binding in bindings {
+      edges.push((
+        binding.slot_id,
+        BindingRef::Text {
+          cmd_idx: binding.cmd_idx,
+        },
+      ));
+      max_slot = max_slot.max(binding.slot_id);
+
+      let slot = binding.slot_id as usize;
+
+      if slot >= is_str.len() {
+        is_str.resize(slot + 1, false);
+      }
+
+      is_str[slot] = binding.is_str != 0;
+    }
   }
 
-  let bindings = unsafe { slice::from_raw_parts(bindings_ptr, bindings_count) };
-  let mut edges = Vec::with_capacity(bindings_count);
-  // `is_str[slot]` selects `STR_STATE` over `STATE` when reading
-  // the slot's text — a slot's type is fixed, so this is keyed
-  // by slot, not by binding.
-  let mut is_str = Vec::new();
-
-  for binding in bindings {
+  for (attr_id, attr) in attrs.iter().enumerate() {
     edges.push((
-      binding.slot_id,
-      BindingRef::Text {
-        cmd_idx: binding.cmd_idx,
+      attr.slot,
+      BindingRef::Attr {
+        cmd_idx: attr.cmd_idx as u32,
+        attr_idx: attr_id as u32,
       },
     ));
-
-    let slot = binding.slot_id as usize;
-
-    if slot >= is_str.len() {
-      is_str.resize(slot + 1, false);
-    }
-
-    is_str[slot] = binding.is_str != 0;
+    max_slot = max_slot.max(attr.slot);
   }
 
-  (BindingGraph::from_edges(is_str.len(), &edges), is_str)
+  for (computed_id, binding) in computed.iter().enumerate() {
+    for &dep in &binding.dep_slots {
+      edges.push((
+        dep,
+        BindingRef::Computed {
+          cmd_idx: binding.cmd_idx as u32,
+          computed_id: computed_id as u32,
+        },
+      ));
+      max_slot = max_slot.max(dep);
+    }
+  }
+
+  for (list_id, list) in lists.iter().enumerate() {
+    edges.push((
+      list.items_slot,
+      BindingRef::List {
+        cmd_idx: list.cmd_idx as u32,
+        list_id: list_id as u32,
+      },
+    ));
+    max_slot = max_slot.max(list.items_slot);
+  }
+
+  for (cond_id, cond) in conditionals.iter().enumerate() {
+    edges.push((
+      cond.slot,
+      BindingRef::Conditional {
+        cmd_idx: cond.cmd_idx as u32,
+        cond_id: cond_id as u32,
+      },
+    ));
+    max_slot = max_slot.max(cond.slot);
+  }
+
+  let num_slots = if edges.is_empty() {
+    0
+  } else {
+    max_slot as usize + 1
+  };
+
+  (BindingGraph::from_edges(num_slots, &edges), is_str)
 }
 
 /// The display string of state `slot` — the decimal of
@@ -1753,10 +1851,18 @@ pub fn build_registry(
   let mut seen: HashSet<String> = HashSet::new();
   let mut handler_idx: u32 = 0;
 
-  // One reverse index for every handler — the binding array is
+  // One reverse index for every handler — the binding tables are
   // immutable for the program's life, so build it once.
-  let (graph, is_str) =
-    unsafe { build_text_binding_graph(bindings_ptr.0, bindings_count) };
+  let (graph, is_str) = unsafe {
+    build_binding_graph(GraphInputs {
+      text_ptr: bindings_ptr.0,
+      text_count: bindings_count,
+      attrs: &attrs,
+      computed: computed.as_slice(),
+      lists: &lists,
+      conditionals: conditionals.as_slice(),
+    })
+  };
   let graph = Arc::new(graph);
   let is_str = Arc::new(is_str);
   let base = Arc::new(base);
@@ -1890,9 +1996,15 @@ pub fn build_registry(
 
       drain_dirty(&mut written);
 
-      let hits_list = lists.iter().any(|l| written.contains(&l.items_slot));
-      let hits_conditional =
-        conditionals.iter().any(|c| written.contains(&c.slot));
+      // One reverse-index walk selects every binding the write
+      // drives; the per-kind O(N) scans (computed, attr, list,
+      // conditional) collapse into an O(affected) lookup.
+      let mut selected = SelectedBindings::default();
+
+      graph.collect(&written, &mut selected);
+
+      let hits_list = !selected.lists.is_empty();
+      let hits_conditional = !selected.conditionals.is_empty();
       let mut cmds = cmds_arc.lock().unwrap_or_else(|e| e.into_inner());
 
       if hits_list || hits_conditional {
@@ -1992,30 +2104,23 @@ pub fn build_registry(
           )
         });
 
-        // Re-apply attribute bindings whose slot the handler
-        // wrote (e.g. `value={input_val}` after `input_val = ""`).
-        apply_attr_bindings(&mut cmds, attrs.as_slice(), |slot| {
-          written.contains(&slot)
-        });
+        // Re-apply only the attr bindings the write drove (e.g.
+        // `value={input_val}` after `input_val = ""`); the view
+        // re-reads each even though no text moved.
+        for &attr_id in &selected.attrs {
+          let attr = &attrs[attr_id as usize];
 
-        // Attr-bound commands count as touched: the view re-reads
-        // their attrs even though no text moved.
-        for binding in attrs.iter() {
-          if written.contains(&binding.slot) {
-            touched.mark(binding.cmd_idx as u32);
-          }
+          apply_one_attr(&mut cmds, attr);
+          touched.mark(attr.cmd_idx as u32);
         }
 
-        // Recompute each computed `{expr}` whose dep slot the handler
-        // wrote, then mark the bound command touched.
-        apply_computed_bindings(&mut cmds, computed.as_slice(), |slot| {
-          written.contains(&slot)
-        });
+        // Recompute only the computed `{expr}` bindings the write
+        // drove, then mark each bound command touched.
+        for &computed_id in &selected.computed {
+          let binding = &computed[computed_id as usize];
 
-        for binding in computed.iter() {
-          if binding.dep_slots.iter().any(|s| written.contains(s)) {
-            touched.mark(binding.cmd_idx as u32);
-          }
+          recompute_computed(&mut cmds, binding);
+          touched.mark(binding.cmd_idx as u32);
         }
 
         let mut report = report.lock().unwrap_or_else(|e| e.into_inner());
