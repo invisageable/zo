@@ -2,7 +2,9 @@
 
 use zo_codegen_web::WebGen;
 
-use zo_runtime_render::aot::{InsertedItems, RemovedItems, UpdateReport};
+use zo_runtime_render::aot::{
+  InsertedItems, MovedItems, RemovedItems, UpdateReport,
+};
 use zo_runtime_render::render::{
   EventPayload, EventRegistry, RuntimeConfig, build_event_map,
 };
@@ -206,10 +208,10 @@ impl Runtime {
           // Read updated commands + what the event did from shared
           // state.
           let updated = self.shared.lock().unwrap().clone();
-          let (removed, inserted) = {
+          let (removed, inserted, moved) = {
             let report = self.report.lock().unwrap();
 
-            (report.removed, report.inserted)
+            (report.removed, report.inserted, report.moved)
           };
 
           // `ZO_UI_TRACE=1` prints the patch path per event so a manual
@@ -220,6 +222,8 @@ impl Runtime {
               "list-remove (removeChild + re-index)"
             } else if inserted.is_some() {
               "list-insert (insertAdjacentHTML + re-index)"
+            } else if moved.is_some() {
+              "list-move (relocate + re-index)"
             } else if self.commands.len() != updated.len() {
               "rebuild (innerHTML)"
             } else {
@@ -242,6 +246,7 @@ impl Runtime {
               &updated,
               removed,
               inserted,
+              moved,
             );
 
             if !js.is_empty() {
@@ -457,7 +462,38 @@ fn build_patch_js(
   new: &[UiCommand],
   removed: Option<RemovedItems>,
   inserted: Option<InsertedItems>,
+  moved: Option<MovedItems>,
 ) -> String {
+  // A reorder is same-length, so it must be caught before the pairwise
+  // diff (which would text-patch every displaced item). Relocate the
+  // item's DOM node, then re-number the two shifted id ranges: the
+  // moved block by `to_at - from_at`, the items it passed by ∓count.
+  if let Some(block) = moved
+    && matches!(new.get(block.to_at), Some(UiCommand::Element { .. }))
+  {
+    let from_at = block.from_at;
+    let to_at = block.to_at;
+    let count = block.count;
+    let from_end = from_at + count;
+    let moved_delta = to_at as isize - from_at as isize;
+    let (place, between_lo, between_hi, between_delta) = if from_at < to_at {
+      ("after", from_end, to_at + count, -(count as isize))
+    } else {
+      ("before", to_at, from_at, count as isize)
+    };
+
+    return format!(
+      "var m=document.querySelector('[data-zo-cmd=\"{from_at}\"]');\
+       var a=document.querySelector('[data-zo-cmd=\"{to_at}\"]');\
+       if(m&&a){{a.{place}(m);\
+       document.querySelectorAll('[data-zo-cmd]').forEach(function(n){{\
+       var i=+n.getAttribute('data-zo-cmd');var v=i;\
+       if(i>={from_at}&&i<{from_end})v=i+({moved_delta});\
+       else if(i>={between_lo}&&i<{between_hi})v=i+({between_delta});\
+       n.setAttribute('data-zo-cmd',v);}});}}",
+    );
+  }
+
   if old.len() != new.len() {
     // A single list item popped: drop its root element by id and shift
     // every later element's id back over the gap. This keeps the
@@ -821,7 +857,7 @@ mod tests {
     let new = old.clone();
 
     assert_eq!(
-      build_patch_js(&mut WebGen::new(), &old, &new, None, None),
+      build_patch_js(&mut WebGen::new(), &old, &new, None, None, None),
       ""
     );
   }
@@ -831,7 +867,7 @@ mod tests {
     let old = vec![text("hello"), text("world")];
     let new = vec![text("hello"), text("zo")];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None);
+    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None, None);
 
     // Only the second command changed — expect one patch on
     // idx=1 with the new content.
@@ -858,7 +894,7 @@ mod tests {
       Attr::str_prop("src", "/b.png"),
     ])];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None);
+    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None, None);
 
     assert!(js.contains("setAttribute"), "should setAttribute: {js}");
     assert!(js.contains("src"), "should target src attr: {js}");
@@ -885,7 +921,7 @@ mod tests {
       },
     ])];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None);
+    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None, None);
 
     assert!(js.contains("setAttribute"), "should setAttribute: {js}");
     assert!(js.contains("width"), "should target width attr: {js}");
@@ -905,7 +941,7 @@ mod tests {
       Attr::str_prop("src", "/b.png"),
     ])];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None);
+    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None, None);
 
     assert_eq!(
       js.matches("setAttribute").count(),
@@ -927,7 +963,7 @@ mod tests {
       img(vec![Attr::str_prop("src", "/d.png")]),
     ];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None);
+    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None, None);
 
     // Two attr changes (idx 0 and idx 2), no text change.
     assert_eq!(
@@ -978,6 +1014,7 @@ mod tests {
       &new,
       Some(RemovedItems { at: 1, count: 3 }),
       None,
+      None,
     );
 
     assert!(!js.contains("innerHTML"), "a pop must not rebuild: {js}");
@@ -999,7 +1036,7 @@ mod tests {
     let old = vec![text("a")];
     let new = vec![text("a"), text("b")];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None);
+    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None, None);
 
     assert!(js.contains("innerHTML"), "no hint rebuilds: {js}");
   }
@@ -1043,6 +1080,7 @@ mod tests {
       &new,
       None,
       Some(InsertedItems { at: 4, count: 3 }),
+      None,
     );
 
     assert!(
@@ -1064,6 +1102,75 @@ mod tests {
     assert!(
       js.contains("data-zo-cmd=\\\"4\\\"") || js.contains("data-zo-cmd=\"4\""),
       "the inserted item carries its global id 4: {js}"
+    );
+  }
+
+  #[test]
+  fn build_patch_js_reorder_relocates_node_in_place() {
+    // <ul><li>a</li><li>b</li><li>c</li></ul> — move c (root id 7) to
+    // the front: from_at=7 > to_at=1, so it slots before "a", not a
+    // rebuild.
+    let li = |t: &str| {
+      vec![
+        UiCommand::Element {
+          tag: ElementTag::Li,
+          attrs: vec![],
+          self_closing: false,
+        },
+        UiCommand::Text(t.into()),
+        UiCommand::EndElement,
+      ]
+    };
+    let ul = || UiCommand::Element {
+      tag: ElementTag::Ul,
+      attrs: vec![],
+      self_closing: false,
+    };
+
+    let mut old = vec![ul()];
+    old.extend(li("a"));
+    old.extend(li("b"));
+    old.extend(li("c"));
+    old.push(UiCommand::EndElement);
+
+    let mut new = vec![ul()];
+    new.extend(li("c"));
+    new.extend(li("a"));
+    new.extend(li("b"));
+    new.push(UiCommand::EndElement);
+
+    let js = build_patch_js(
+      &mut WebGen::new(),
+      &old,
+      &new,
+      None,
+      None,
+      Some(MovedItems {
+        from_at: 7,
+        to_at: 1,
+        count: 3,
+      }),
+    );
+
+    assert!(
+      !js.contains("innerHTML"),
+      "a reorder must not rebuild: {js}"
+    );
+    assert!(
+      js.contains("a.before(m)"),
+      "moves the node up, before the target position: {js}"
+    );
+    assert!(
+      js.contains("[data-zo-cmd=\"7\"]") && js.contains("[data-zo-cmd=\"1\"]"),
+      "grabs the moved item (7) and its anchor (1): {js}"
+    );
+    assert!(
+      js.contains("forEach") && js.contains("setAttribute"),
+      "re-indexes the shifted ranges: {js}"
+    );
+    assert!(
+      js.contains("(-6)") && js.contains("(3)"),
+      "moved block shifts by to-from, passed items by +count: {js}"
     );
   }
 }

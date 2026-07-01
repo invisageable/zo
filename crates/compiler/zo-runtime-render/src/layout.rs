@@ -12,6 +12,7 @@
 //! on every platform (swap for a `cosmic-text` shaper when tight
 //! glyph metrics are needed — a separate plan).
 
+use crate::aot::MovedItems;
 use crate::reactive::DirtyCommands;
 
 use zo_ui_protocol::style::{
@@ -587,6 +588,74 @@ impl LayoutTree {
       .splice(at..at, commands[at..at + added].iter().cloned());
 
     Some(first_new..self.cmd_index.len())
+  }
+
+  /// Reorder a list item without rebuilding the tree — relocate its
+  /// container among the list's children and remap the shifted command
+  /// indices, keeping every view (and its state) alive. `block` is the
+  /// item's old and new command blocks; `commands` the post-move stream
+  /// the `source` mirror tracks. Returns `Some(())` on the fast path,
+  /// `None` when the item isn't placed (the caller rebuilds).
+  pub fn move_list_item(
+    &mut self,
+    block: MovedItems,
+    commands: &[UiCommand],
+  ) -> Option<()> {
+    let MovedItems {
+      from_at,
+      to_at,
+      count,
+    } = block;
+
+    if from_at == to_at {
+      return Some(());
+    }
+
+    // The moved item's placement: the leaf whose command sits in the
+    // old block.
+    let moved = (0..self.cmd_index.len()).find(|&i| {
+      self.cmd_index[i] >= from_at && self.cmd_index[i] < from_at + count
+    })?;
+    let item = self.tree.parent(self.nodes[moved])?;
+    let list_node = self.tree.parent(item)?;
+    let siblings = self.tree.children(list_node).ok()?;
+    let cur = siblings.iter().position(|&c| c == item)?;
+
+    // Item-index shift = (to - from); relocate the container that many
+    // slots, clamped into the list.
+    let step = (to_at as isize - from_at as isize) / count as isize;
+    let target = (cur as isize + step).max(0) as usize;
+    let target = target.min(siblings.len().saturating_sub(1));
+
+    self.tree.remove_child(list_node, item).ok()?;
+    self
+      .tree
+      .insert_child_at_index(list_node, target, item)
+      .ok()?;
+
+    // Remap command indices: the moved block by (to - from); the items
+    // it passed by ∓count.
+    let delta = to_at as isize - from_at as isize;
+
+    for idx in self.cmd_index.iter_mut() {
+      let cmd = *idx;
+
+      if cmd >= from_at && cmd < from_at + count {
+        *idx = (cmd as isize + delta) as usize;
+      } else if from_at < to_at && cmd >= from_at + count && cmd < to_at + count
+      {
+        *idx = cmd - count;
+      } else if from_at > to_at && cmd >= to_at && cmd < from_at {
+        *idx = cmd + count;
+      }
+    }
+
+    // Keep `source` in step with the reordered stream for the next diff.
+    if self.source.len() == commands.len() {
+      self.source.clone_from_slice(commands);
+    }
+
+    Some(())
   }
 
   /// The resolved style for each placed leaf, parallel to `solve`'s
@@ -2067,6 +2136,77 @@ mod append_list_items_tests {
     let rects = tree.solve((320.0, 480.0));
 
     assert_eq!(rects.len(), placements_before + 1);
+  }
+
+  #[test]
+  fn move_reorders_item_and_remaps_indices() {
+    // <ul><li>a</li><li>b</li></ul><button>go</button> — move b (block
+    // at command 4) to the front: from_at=4 > to_at=1.
+    let commands = list_stream();
+    let mut tree = LayoutTree::build(&commands);
+
+    tree.solve((320.0, 480.0));
+
+    let placements_before = tree.cmd_index.len();
+
+    // The post-move stream: b then a.
+    let mut moved_stream = vec![UiCommand::Element {
+      tag: ElementTag::Ul,
+      attrs: vec![],
+      self_closing: false,
+    }];
+
+    moved_stream.extend(li("b"));
+    moved_stream.extend(li("a"));
+    moved_stream.push(UiCommand::EndElement);
+    moved_stream.push(UiCommand::Element {
+      tag: ElementTag::Button,
+      attrs: vec![],
+      self_closing: false,
+    });
+    moved_stream.push(UiCommand::Text("go".into()));
+    moved_stream.push(UiCommand::EndElement);
+
+    tree
+      .move_list_item(
+        MovedItems {
+          from_at: 4,
+          to_at: 1,
+          count: 3,
+        },
+        &moved_stream,
+      )
+      .expect("reorder rides the fast path");
+
+    // No placement created or dropped — the same views, relocated.
+    assert_eq!(tree.cmd_index.len(), placements_before);
+
+    // b's container now precedes a's in the list children.
+    let item_of = |t: &str| {
+      let leaf = tree.nodes[tree.texts.iter().position(|x| x == t).unwrap()];
+
+      tree.tree.parent(leaf).unwrap()
+    };
+    let item_a = item_of("a");
+    let list = tree.tree.parent(item_a).unwrap();
+    let kids = tree.tree.children(list).unwrap();
+    let pos = |item| kids.iter().position(|&k| k == item).unwrap();
+
+    assert_eq!(pos(item_of("b")), 0, "b moved to the front");
+    assert_eq!(pos(item_a), 1, "a shifted after b");
+
+    // b's leaf command remapped to the first item's text slot, a's
+    // shifted back to the second.
+    let cmd_of =
+      |t: &str| tree.cmd_index[tree.texts.iter().position(|x| x == t).unwrap()];
+
+    assert_eq!(cmd_of("b"), 2, "b's text now at the first item");
+    assert_eq!(cmd_of("a"), 5, "a's text shifted to the second item");
+
+    // Geometry still solves for every placement.
+    let rects = tree.solve((320.0, 480.0));
+
+    assert_eq!(rects.len(), placements_before);
   }
 
   /// §6 headline: mutating one of N items is O(dirty), not O(N). The

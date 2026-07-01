@@ -630,7 +630,7 @@ impl SceneDelegate {
       // (list slot written — indices shifted) falls back to the
       // full diff; otherwise `apply_dirty` patches O(dirty)
       // placements with no structural scan and no stream clone.
-      let (structural, appended, removed, inserted) = {
+      let (structural, appended, removed, inserted, moved) = {
         let report = runtime.report.lock().unwrap();
 
         (
@@ -638,6 +638,7 @@ impl SceneDelegate {
           report.appended,
           report.removed,
           report.inserted,
+          report.moved,
         )
       };
 
@@ -732,6 +733,19 @@ impl SceneDelegate {
 
         host.views.drain(dropped);
 
+        Some(Vec::new())
+      } else if moved
+        .and_then(|block| {
+          let cmds = runtime.shared.lock().unwrap();
+
+          host.tree.move_list_item(block, &cmds)
+        })
+        .is_some()
+      {
+        ui_path = "list-move (relocate + re-frame)";
+
+        // The reordered item's view re-frames to its new solved slot
+        // below; no view is created or dropped.
         Some(Vec::new())
       } else if structural {
         ui_path = "rebuild (full)";

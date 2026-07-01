@@ -1721,6 +1721,11 @@ pub struct UpdateReport {
   /// every later item shifted right by `count`. A view layer inserts
   /// just those item views instead of rebuilding.
   pub inserted: Option<InsertedItems>,
+  /// Set when the structural change is a single item reordered within
+  /// the template's single list: its block moved from `from_at` to
+  /// `to_at` and the items between shifted by `count`. A view layer
+  /// relocates just that item's views instead of rebuilding.
+  pub moved: Option<MovedItems>,
   /// Keyed edit script per written list (list index in the
   /// decoded order, edits from [`reconcile_list`]). A
   /// same-length write reports no structural flag — its regions
@@ -1755,6 +1760,17 @@ pub struct InsertedItems {
   /// stream. Every command at or after `at` in the pre-insert stream
   /// the view tree holds has shifted right by `count`.
   pub at: usize,
+  /// How many commands the block spans.
+  pub count: usize,
+}
+
+/// A moved item's command blocks — see [`UpdateReport::moved`].
+#[derive(Clone, Copy, Debug)]
+pub struct MovedItems {
+  /// The item's block in the pre-move stream the view tree holds.
+  pub from_at: usize,
+  /// The item's block in the post-move stream.
+  pub to_at: usize,
   /// How many commands the block spans.
   pub count: usize,
 }
@@ -1813,6 +1829,25 @@ pub fn compute_inserted(
   match edits {
     [ListEdit::Insert { to }] => Some(InsertedItems {
       at: list_cmd_idx + (*to as usize) * stride,
+      count: stride,
+    }),
+    _ => None,
+  }
+}
+
+/// The reorder fast path for one list: the item's old and new command
+/// blocks when `edits` are exactly one `Move`, else `None`. `stride`
+/// is the per-item command span. `from` indexes the old stream the
+/// view tree holds; `to` the post-move stream.
+pub fn compute_moved(
+  list_cmd_idx: usize,
+  stride: usize,
+  edits: &[ListEdit],
+) -> Option<MovedItems> {
+  match edits {
+    [ListEdit::Move { from, to }] => Some(MovedItems {
+      from_at: list_cmd_idx + (*from as usize) * stride,
+      to_at: list_cmd_idx + (*to as usize) * stride,
       count: stride,
     }),
     _ => None,
@@ -2124,6 +2159,19 @@ pub fn build_registry(
           None
         };
 
+        // Reorder: a single same-length `Move`, only when the add /
+        // remove / insert paths all declined.
+        report.moved = if report.appended.is_none()
+          && report.removed.is_none()
+          && report.inserted.is_none()
+          && lists.len() == 1
+          && let [(_, script)] = edits.as_slice()
+        {
+          compute_moved(lists[0].cmd_idx, lists[0].recipe.len(), script)
+        } else {
+          None
+        };
+
         report.list_edits = edits;
 
         if shape_kept && rebuilt.len() == cmds.len() {
@@ -2180,6 +2228,7 @@ pub fn build_registry(
         report.appended = None;
         report.removed = None;
         report.inserted = None;
+        report.moved = None;
         report.touched = touched;
       }
     });
@@ -2266,6 +2315,36 @@ mod tests {
       )
       .is_none(),
       "multi-insert rebuilds",
+    );
+  }
+
+  #[test]
+  fn compute_moved_maps_reorder_to_its_blocks() {
+    // List anchored at command 1, 3 commands per item; move item 2 to
+    // the front (index 0).
+    let edits = [ListEdit::Move { from: 2, to: 0 }];
+    let block = compute_moved(1, 3, &edits).expect("a single Move");
+
+    assert_eq!(block.from_at, 1 + 2 * 3, "item 2's old block");
+    assert_eq!(block.to_at, 1, "its new block at the front (item 0)");
+    assert_eq!(block.count, 3, "one item's stride");
+  }
+
+  #[test]
+  fn compute_moved_none_for_non_single_move() {
+    assert!(compute_moved(1, 3, &[]).is_none());
+    assert!(compute_moved(1, 3, &[ListEdit::Insert { to: 0 }]).is_none());
+    assert!(
+      compute_moved(
+        1,
+        3,
+        &[
+          ListEdit::Move { from: 0, to: 2 },
+          ListEdit::Move { from: 2, to: 0 },
+        ],
+      )
+      .is_none(),
+      "multi-move rebuilds",
     );
   }
 
