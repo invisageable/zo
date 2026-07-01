@@ -1715,6 +1715,12 @@ pub struct UpdateReport {
   /// block `[at, at + count)` is gone, everything else is unchanged. A
   /// view layer drops just those item views instead of rebuilding.
   pub removed: Option<RemovedItems>,
+  /// Set when the structural change is a single item inserted at a
+  /// non-tail position of the template's single list (the tail case
+  /// is `appended`): the command block `[at, at + count)` is new and
+  /// every later item shifted right by `count`. A view layer inserts
+  /// just those item views instead of rebuilding.
+  pub inserted: Option<InsertedItems>,
   /// Keyed edit script per written list (list index in the
   /// decoded order, edits from [`reconcile_list`]). A
   /// same-length write reports no structural flag — its regions
@@ -1739,6 +1745,17 @@ pub struct RemovedItems {
   /// stream the view tree still holds.
   pub at: usize,
   /// How many commands the block spanned.
+  pub count: usize,
+}
+
+/// An inserted item's command block — see [`UpdateReport::inserted`].
+#[derive(Clone, Copy, Debug)]
+pub struct InsertedItems {
+  /// First command index of the inserted block in the post-insert
+  /// stream. Every command at or after `at` in the pre-insert stream
+  /// the view tree holds has shifted right by `count`.
+  pub at: usize,
+  /// How many commands the block spans.
   pub count: usize,
 }
 
@@ -1777,6 +1794,25 @@ pub fn compute_removed(
   match edits {
     [ListEdit::Remove { from }] => Some(RemovedItems {
       at: list_cmd_idx + (*from as usize) * stride,
+      count: stride,
+    }),
+    _ => None,
+  }
+}
+
+/// The insert fast path for one list: the inserted command block when
+/// `edits` are exactly one `Insert` (at any position), else `None`.
+/// `stride` is the per-item command span. The tail case is caught
+/// earlier by [`compute_appended`]; the caller falls through to here
+/// for a non-tail insert.
+pub fn compute_inserted(
+  list_cmd_idx: usize,
+  stride: usize,
+  edits: &[ListEdit],
+) -> Option<InsertedItems> {
+  match edits {
+    [ListEdit::Insert { to }] => Some(InsertedItems {
+      at: list_cmd_idx + (*to as usize) * stride,
       count: stride,
     }),
     _ => None,
@@ -2076,6 +2112,18 @@ pub fn build_registry(
           None
         };
 
+        // Non-tail insert: only when the tail-append and pop paths
+        // both declined, so a single `Insert` is unambiguously mid-list.
+        report.inserted = if report.appended.is_none()
+          && report.removed.is_none()
+          && lists.len() == 1
+          && let [(_, script)] = edits.as_slice()
+        {
+          compute_inserted(lists[0].cmd_idx, lists[0].recipe.len(), script)
+        } else {
+          None
+        };
+
         report.list_edits = edits;
 
         if shape_kept && rebuilt.len() == cmds.len() {
@@ -2126,7 +2174,12 @@ pub fn build_registry(
         let mut report = report.lock().unwrap_or_else(|e| e.into_inner());
 
         report.structural = false;
+        // Clear every structural hint: a prior event's Some must not
+        // leak into this in-place patch, or the view re-applies a
+        // stale append / remove / insert.
         report.appended = None;
+        report.removed = None;
+        report.inserted = None;
         report.touched = touched;
       }
     });
@@ -2188,6 +2241,32 @@ mod tests {
   fn compute_appended_none_for_a_non_tail_insert() {
     // Insert at the front of a 3-item result — not a tail push.
     assert!(compute_appended(1, 3, 3, &[ListEdit::Insert { to: 0 }]).is_none());
+  }
+
+  #[test]
+  fn compute_inserted_maps_mid_insert_to_its_command_block() {
+    // List anchored at command 1, 3 commands per item; insert at
+    // index 2 — the new item's block lands at item 2.
+    let edits = [ListEdit::Insert { to: 2 }];
+    let block = compute_inserted(1, 3, &edits).expect("a single Insert");
+
+    assert_eq!(block.at, 1 + 2 * 3, "item 2's root command");
+    assert_eq!(block.count, 3, "one item's stride");
+  }
+
+  #[test]
+  fn compute_inserted_none_for_non_single_insert() {
+    assert!(compute_inserted(1, 3, &[]).is_none());
+    assert!(compute_inserted(1, 3, &[ListEdit::Remove { from: 0 }]).is_none());
+    assert!(
+      compute_inserted(
+        1,
+        3,
+        &[ListEdit::Insert { to: 0 }, ListEdit::Insert { to: 1 }],
+      )
+      .is_none(),
+      "multi-insert rebuilds",
+    );
   }
 
   /// Serializes tests that touch the process-global state cells.

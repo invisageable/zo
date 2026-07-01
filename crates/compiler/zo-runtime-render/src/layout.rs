@@ -114,6 +114,27 @@ pub struct LayoutTree {
   root_style: ComputedStyle,
 }
 
+/// One list item to splice into a live [`LayoutTree`]: the command
+/// range to read, the placement + list node to clone shape from, and
+/// where in the list it lands. Shared by the tail-append and mid-list
+/// insert fast paths.
+struct ItemSplice<'a> {
+  /// First command of the item (its container `Element`).
+  cursor: usize,
+  /// One past the last command the splice may read.
+  end: usize,
+  /// The post-splice command stream the new item is read from.
+  commands: &'a [UiCommand],
+  /// Placement whose resolved shape the new item clones.
+  anchor: usize,
+  /// The list container the new item attaches under.
+  list_node: NodeId,
+  /// The Taffy style cloned onto the new item's container.
+  item_style: &'a TaffyStyle,
+  /// Child index within `list_node` — `None` appends at the tail.
+  child_index: Option<usize>,
+}
+
 impl LayoutTree {
   /// Build the tree. Top-level siblings (fragment children) hang off a
   /// synthetic root flex container sized to the viewport in `solve`.
@@ -284,16 +305,108 @@ impl LayoutTree {
     changed
   }
 
+  /// Build one recipe item's Taffy subtree from `commands[cursor..end)`,
+  /// clone `anchor`'s placement shape into the parallel side tables,
+  /// and attach the item under `list_node` — at `child_index`
+  /// (mid-list insert) or the end (`None`, tail append). Recipe items
+  /// are homogeneous, so cloning the anchor's container style and leaf
+  /// style rows is exact. Returns the cursor past the item, or `None`
+  /// when the item is deeper than the two-node shape the fast path
+  /// mirrors (the caller then rebuilds).
+  fn splice_list_item(&mut self, splice: ItemSplice<'_>) -> Option<usize> {
+    let ItemSplice {
+      cursor,
+      end,
+      commands,
+      anchor,
+      list_node,
+      item_style,
+      child_index,
+    } = splice;
+
+    // Each item group: a container Element, its text content, its
+    // EndElement. Anything deeper than the anchor's two-node shape
+    // bails to the rebuild.
+    let UiCommand::Element { tag, .. } = &commands[cursor] else {
+      return None;
+    };
+
+    if is_leaf_tag(tag) {
+      return None;
+    }
+
+    // The text content up to the matching EndElement.
+    let text = collapse_text(commands, cursor + 1);
+    let text_idx = cursor + 1;
+    let mut depth = 1usize;
+    let mut cursor = cursor + 1;
+
+    while cursor < end && depth > 0 {
+      match &commands[cursor] {
+        UiCommand::Element {
+          self_closing: false,
+          ..
+        } => return None,
+        UiCommand::EndElement => depth -= 1,
+        _ => {}
+      }
+
+      cursor += 1;
+    }
+
+    let style = self.styles[anchor];
+    let leaf = Leaf {
+      text: text.clone(),
+      style,
+    };
+    let taffy_leaf_style = TaffyStyle {
+      margin: edges_to_margin(&style),
+      size: TaffySize {
+        width: Dimension::auto(),
+        height: Dimension::auto(),
+      },
+      ..Default::default()
+    };
+
+    let leaf_node = self
+      .tree
+      .new_leaf_with_context(taffy_leaf_style, leaf)
+      .expect("taffy leaf");
+    let item_node = self
+      .tree
+      .new_with_children(item_style.clone(), &[leaf_node])
+      .expect("taffy item");
+
+    match child_index {
+      Some(index) => self
+        .tree
+        .insert_child_at_index(list_node, index, item_node)
+        .expect("taffy insert child"),
+      None => self
+        .tree
+        .add_child(list_node, item_node)
+        .expect("taffy child"),
+    }
+
+    self.cmd_index.push(text_idx);
+    self.nodes.push(leaf_node);
+    self.styles.push(style);
+    self.authors.push(self.authors[anchor]);
+    self.interactions.push(self.interactions[anchor].clone());
+    self.parents.push(self.parents[anchor]);
+    self.texts.push(text);
+
+    Some(cursor)
+  }
+
   /// Append a list's tail items without rebuilding the tree — the
   /// push fast path. Each new item clones the ANCHOR item's shape
-  /// (the last existing item): its container node's Taffy style
-  /// and its text leaf's resolved style rows — recipe items are
-  /// homogeneous, so the clone is exact. Placements after the
-  /// splice shift their command indices; `source` splices the new
-  /// commands in. Returns the new placement indices, or `None`
-  /// when the shape disqualifies the fast path (no existing item
-  /// to anchor on, or an item too deep to mirror) — the caller
-  /// falls back to a full rebuild.
+  /// (the last existing item): its container node's Taffy style and
+  /// its text leaf's resolved style rows. Placements after the splice
+  /// shift their command indices; `source` splices the new commands
+  /// in. Returns the new placement indices, or `None` when the shape
+  /// disqualifies the fast path (no existing item to anchor on, or an
+  /// item too deep to mirror) — the caller falls back to a rebuild.
   pub fn append_list_items(
     &mut self,
     at: usize,
@@ -323,73 +436,15 @@ impl LayoutTree {
     let mut cursor = at;
 
     while cursor < at + added {
-      // Each item group: a container Element, its text content,
-      // its EndElement. Anything deeper than the anchor's
-      // two-node shape bails to the rebuild.
-      let UiCommand::Element { tag, .. } = &commands[cursor] else {
-        return None;
-      };
-
-      if is_leaf_tag(tag) {
-        return None;
-      }
-
-      // The text content up to the matching EndElement.
-      let text = collapse_text(commands, cursor + 1);
-      let text_idx = cursor + 1;
-
-      let mut depth = 1usize;
-
-      cursor += 1;
-
-      while cursor < at + added && depth > 0 {
-        match &commands[cursor] {
-          UiCommand::Element {
-            self_closing: false,
-            ..
-          } => return None,
-          UiCommand::EndElement => depth -= 1,
-          _ => {}
-        }
-
-        cursor += 1;
-      }
-
-      let style = self.styles[anchor];
-      let leaf = Leaf {
-        text: text.clone(),
-        style,
-      };
-
-      let taffy_leaf_style = TaffyStyle {
-        margin: edges_to_margin(&style),
-        size: TaffySize {
-          width: Dimension::auto(),
-          height: Dimension::auto(),
-        },
-        ..Default::default()
-      };
-
-      let leaf_node = self
-        .tree
-        .new_leaf_with_context(taffy_leaf_style, leaf)
-        .expect("taffy leaf");
-      let item_node = self
-        .tree
-        .new_with_children(item_style.clone(), &[leaf_node])
-        .expect("taffy item");
-
-      self
-        .tree
-        .add_child(list_node, item_node)
-        .expect("taffy child");
-      self.cmd_index.push(text_idx);
-      self.nodes.push(leaf_node);
-      self.styles.push(style);
-      self.authors.push(self.authors[anchor]);
-      self.interactions.push(self.interactions[anchor].clone());
-      self.parents.push(self.parents[anchor]);
-      self.texts.push(text);
+      cursor = self.splice_list_item(ItemSplice {
+        cursor,
+        end: at + added,
+        commands,
+        anchor,
+        list_node,
+        item_style: &item_style,
+        child_index: None,
+      })?;
     }
 
     self
@@ -468,6 +523,70 @@ impl LayoutTree {
     }
 
     Some(first..end)
+  }
+
+  /// Insert a list item without rebuilding the tree — the mid-list
+  /// counterpart of `append_list_items` (which handles the tail). The
+  /// new item clones the shape of the item currently at the insert
+  /// point (the one that shifts right) and splices its container into
+  /// the list at that child index so it lays out in place. Placements
+  /// at/after the splice shift their command indices up; `source`
+  /// splices the new commands in. Returns the new placement range, or
+  /// `None` when nothing is placed at the insert point (the caller
+  /// rebuilds). New placements are pushed to the array tail (like
+  /// `append_list_items`), so no side-table position shifts — only
+  /// command indices move.
+  pub fn insert_list_item(
+    &mut self,
+    at: usize,
+    added: usize,
+    commands: &[UiCommand],
+  ) -> Option<std::ops::Range<usize>> {
+    // The anchor: the item at the insert point — its text leaf is the
+    // placement with the smallest command index >= `at`. Chosen by
+    // value (not array order), so a prior append's unsorted
+    // `cmd_index` can't mispick it.
+    let anchor = (0..self.cmd_index.len())
+      .filter(|&i| self.cmd_index[i] >= at)
+      .min_by_key(|&i| self.cmd_index[i])?;
+
+    let anchor_item = self.tree.parent(self.nodes[anchor])?;
+    let list_node = self.tree.parent(anchor_item)?;
+    let item_style = self.tree.style(anchor_item).ok()?.clone();
+
+    // The new item lands before the anchor in the list's children, so
+    // the anchor and its followers shift one slot right.
+    let siblings = self.tree.children(list_node).ok()?;
+    let child_index = siblings.iter().position(|&c| c == anchor_item)?;
+
+    for idx in self.cmd_index.iter_mut() {
+      if *idx >= at {
+        *idx += added;
+      }
+    }
+
+    let first_new = self.cmd_index.len();
+    let mut cursor = at;
+    let mut placed = 0usize;
+
+    while cursor < at + added {
+      cursor = self.splice_list_item(ItemSplice {
+        cursor,
+        end: at + added,
+        commands,
+        anchor,
+        list_node,
+        item_style: &item_style,
+        child_index: Some(child_index + placed),
+      })?;
+      placed += 1;
+    }
+
+    self
+      .source
+      .splice(at..at, commands[at..at + added].iter().cloned());
+
+    Some(first_new..self.cmd_index.len())
   }
 
   /// The resolved style for each placed leaf, parallel to `solve`'s
@@ -1897,6 +2016,57 @@ mod append_list_items_tests {
 
     // The `</ul>` at index 7 holds no placement.
     assert!(tree.remove_list_item(7, 1).is_none());
+  }
+
+  #[test]
+  fn insert_adds_one_placement_between_items() {
+    // <ul><li>a</li><li>b</li></ul><button>go</button> — insert "c"
+    // before "b" (item b's `<li>` is at command 4).
+    let commands = list_stream();
+    let mut tree = LayoutTree::build(&commands);
+
+    tree.solve((320.0, 480.0));
+
+    let placements_before = tree.cmd_index.len();
+    let button = tree.texts.iter().position(|t| t == "go").unwrap();
+    let button_cmd_before = tree.cmd_index[button];
+
+    let mut patched = commands.clone();
+
+    patched.splice(4..4, li("c"));
+
+    let range = tree
+      .insert_list_item(4, 3, &patched)
+      .expect("mid insert rides the fast path");
+
+    assert_eq!(range.len(), 1, "one new leaf placement");
+    assert_eq!(tree.cmd_index.len(), placements_before + 1);
+    assert!(tree.texts.iter().any(|t| t == "c"), "\"c\" was inserted");
+    assert!(tree.texts.iter().any(|t| t == "a"));
+    assert!(tree.texts.iter().any(|t| t == "b"));
+
+    // Downstream command indices shifted up by the spliced stride.
+    assert_eq!(tree.cmd_index[button], button_cmd_before + 3);
+
+    // The inserted container lands between a's and b's in the list —
+    // the mid-insert distinction from a tail append.
+    let item_of = |t: &str| {
+      let leaf = tree.nodes[tree.texts.iter().position(|x| x == t).unwrap()];
+
+      tree.tree.parent(leaf).unwrap()
+    };
+    let item_a = item_of("a");
+    let list = tree.tree.parent(item_a).unwrap();
+    let kids = tree.tree.children(list).unwrap();
+    let pos = |item| kids.iter().position(|&k| k == item).unwrap();
+
+    assert_eq!(pos(item_of("c")), pos(item_a) + 1, "c sits right after a");
+    assert_eq!(pos(item_of("b")), pos(item_a) + 2, "b shifted after c");
+
+    // The new leaf measures into geometry on the next solve.
+    let rects = tree.solve((320.0, 480.0));
+
+    assert_eq!(rects.len(), placements_before + 1);
   }
 
   /// §6 headline: mutating one of N items is O(dirty), not O(N). The

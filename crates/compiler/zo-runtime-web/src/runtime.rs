@@ -2,7 +2,7 @@
 
 use zo_codegen_web::WebGen;
 
-use zo_runtime_render::aot::{RemovedItems, UpdateReport};
+use zo_runtime_render::aot::{InsertedItems, RemovedItems, UpdateReport};
 use zo_runtime_render::render::{
   EventPayload, EventRegistry, RuntimeConfig, build_event_map,
 };
@@ -206,7 +206,11 @@ impl Runtime {
           // Read updated commands + what the event did from shared
           // state.
           let updated = self.shared.lock().unwrap().clone();
-          let removed = self.report.lock().unwrap().removed;
+          let (removed, inserted) = {
+            let report = self.report.lock().unwrap();
+
+            (report.removed, report.inserted)
+          };
 
           // `ZO_UI_TRACE=1` prints the patch path per event so a manual
           // run confirms the incremental path fired, not a silent
@@ -214,6 +218,8 @@ impl Runtime {
           if std::env::var_os("ZO_UI_TRACE").is_some() {
             let path = if removed.is_some() {
               "list-remove (removeChild + re-index)"
+            } else if inserted.is_some() {
+              "list-insert (insertAdjacentHTML + re-index)"
             } else if self.commands.len() != updated.len() {
               "rebuild (innerHTML)"
             } else {
@@ -235,6 +241,7 @@ impl Runtime {
               &self.commands,
               &updated,
               removed,
+              inserted,
             );
 
             if !js.is_empty() {
@@ -449,6 +456,7 @@ fn build_patch_js(
   old: &[UiCommand],
   new: &[UiCommand],
   removed: Option<RemovedItems>,
+  inserted: Option<InsertedItems>,
 ) -> String {
   if old.len() != new.len() {
     // A single list item popped: drop its root element by id and shift
@@ -469,6 +477,29 @@ fn build_patch_js(
          document.querySelectorAll('[data-zo-cmd]').forEach(function(n){{\
          var i=+n.getAttribute('data-zo-cmd');\
          if(i>={shifted})n.setAttribute('data-zo-cmd',i-{count});}});",
+      );
+    }
+
+    // A single list item inserted mid-list: bump every id at or after
+    // the splice up to make room, then splice just the new item's DOM
+    // in before the element it displaced — the surviving DOM (and its
+    // focus / scroll / IME state) stays put.
+    if let Some(block) = inserted
+      && new.len() == old.len() + block.count
+      && matches!(new.get(block.at), Some(UiCommand::Element { .. }))
+    {
+      let at = block.at;
+      let count = block.count;
+      let anchor = at + count;
+      let fragment = renderer.render_fragment(&new[at..at + count], at);
+
+      return format!(
+        "document.querySelectorAll('[data-zo-cmd]').forEach(function(n){{\
+         var i=+n.getAttribute('data-zo-cmd');\
+         if(i>={at})n.setAttribute('data-zo-cmd',i+{count});}});\
+         var a=document.querySelector('[data-zo-cmd=\"{anchor}\"]');\
+         if(a)a.insertAdjacentHTML('beforebegin',{});",
+        escape_js_string(&fragment),
       );
     }
 
@@ -789,7 +820,10 @@ mod tests {
     let old = vec![text("hello"), text("world")];
     let new = old.clone();
 
-    assert_eq!(build_patch_js(&mut WebGen::new(), &old, &new, None), "");
+    assert_eq!(
+      build_patch_js(&mut WebGen::new(), &old, &new, None, None),
+      ""
+    );
   }
 
   #[test]
@@ -797,7 +831,7 @@ mod tests {
     let old = vec![text("hello"), text("world")];
     let new = vec![text("hello"), text("zo")];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new, None);
+    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None);
 
     // Only the second command changed — expect one patch on
     // idx=1 with the new content.
@@ -824,7 +858,7 @@ mod tests {
       Attr::str_prop("src", "/b.png"),
     ])];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new, None);
+    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None);
 
     assert!(js.contains("setAttribute"), "should setAttribute: {js}");
     assert!(js.contains("src"), "should target src attr: {js}");
@@ -851,7 +885,7 @@ mod tests {
       },
     ])];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new, None);
+    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None);
 
     assert!(js.contains("setAttribute"), "should setAttribute: {js}");
     assert!(js.contains("width"), "should target width attr: {js}");
@@ -871,7 +905,7 @@ mod tests {
       Attr::str_prop("src", "/b.png"),
     ])];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new, None);
+    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None);
 
     assert_eq!(
       js.matches("setAttribute").count(),
@@ -893,7 +927,7 @@ mod tests {
       img(vec![Attr::str_prop("src", "/d.png")]),
     ];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new, None);
+    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None);
 
     // Two attr changes (idx 0 and idx 2), no text change.
     assert_eq!(
@@ -943,6 +977,7 @@ mod tests {
       &old,
       &new,
       Some(RemovedItems { at: 1, count: 3 }),
+      None,
     );
 
     assert!(!js.contains("innerHTML"), "a pop must not rebuild: {js}");
@@ -958,13 +993,77 @@ mod tests {
   }
 
   #[test]
-  fn build_patch_js_length_change_without_removed_rebuilds() {
-    // An insert (no `removed` hint) still falls back to innerHTML.
+  fn build_patch_js_length_change_without_hint_rebuilds() {
+    // A length change with no `removed` / `inserted` hint falls back
+    // to innerHTML.
     let old = vec![text("a")];
     let new = vec![text("a"), text("b")];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new, None);
+    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None);
 
-    assert!(js.contains("innerHTML"), "insert rebuilds for now: {js}");
+    assert!(js.contains("innerHTML"), "no hint rebuilds: {js}");
+  }
+
+  #[test]
+  fn build_patch_js_mid_insert_splices_in_place() {
+    // <ul><li>a</li><li>b</li></ul> — insert "c" before "b" (item b's
+    // `<li>` is at command 4). The hint drives an in-place splice, not
+    // an innerHTML rebuild.
+    let li = |t: &str| {
+      vec![
+        UiCommand::Element {
+          tag: ElementTag::Li,
+          attrs: vec![],
+          self_closing: false,
+        },
+        UiCommand::Text(t.into()),
+        UiCommand::EndElement,
+      ]
+    };
+    let ul = || UiCommand::Element {
+      tag: ElementTag::Ul,
+      attrs: vec![],
+      self_closing: false,
+    };
+
+    let mut old = vec![ul()];
+    old.extend(li("a"));
+    old.extend(li("b"));
+    old.push(UiCommand::EndElement);
+
+    let mut new = vec![ul()];
+    new.extend(li("a"));
+    new.extend(li("c"));
+    new.extend(li("b"));
+    new.push(UiCommand::EndElement);
+
+    let js = build_patch_js(
+      &mut WebGen::new(),
+      &old,
+      &new,
+      None,
+      Some(InsertedItems { at: 4, count: 3 }),
+    );
+
+    assert!(
+      !js.contains("innerHTML"),
+      "a mid insert must not rebuild: {js}"
+    );
+    assert!(
+      js.contains("insertAdjacentHTML"),
+      "splices the new item's DOM in: {js}"
+    );
+    assert!(
+      js.contains("[data-zo-cmd=\"7\"]"),
+      "inserts before the displaced element (id 4 bumped to 7): {js}"
+    );
+    assert!(
+      js.contains("forEach") && js.contains("setAttribute"),
+      "re-indexes the shifted elements: {js}"
+    );
+    assert!(
+      js.contains("data-zo-cmd=\\\"4\\\"") || js.contains("data-zo-cmd=\"4\""),
+      "the inserted item carries its global id 4: {js}"
+    );
   }
 }

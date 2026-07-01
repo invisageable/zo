@@ -630,10 +630,15 @@ impl SceneDelegate {
       // (list slot written — indices shifted) falls back to the
       // full diff; otherwise `apply_dirty` patches O(dirty)
       // placements with no structural scan and no stream clone.
-      let (structural, appended, removed) = {
+      let (structural, appended, removed, inserted) = {
         let report = runtime.report.lock().unwrap();
 
-        (report.structural, report.appended, report.removed)
+        (
+          report.structural,
+          report.appended,
+          report.removed,
+          report.inserted,
+        )
       };
 
       // Radio group exclusivity: a tapped radio takes the filled
@@ -652,20 +657,33 @@ impl SceneDelegate {
         return;
       };
 
-      // The push fast path: append only the new items' views —
-      // existing placements keep their views and just re-frame.
+      // The push and mid-insert fast paths both build only the new
+      // items' views — existing placements keep their views and just
+      // re-frame. The tree op differs (tail vs positioned splice);
+      // precedence guarantees at most one of the two hints is set.
       let appended_range = appended.and_then(|block| {
         let cmds = runtime.shared.lock().unwrap();
 
         host.tree.append_list_items(block.at, block.count, &cmds)
       });
+      let inserted_range = inserted.and_then(|block| {
+        let cmds = runtime.shared.lock().unwrap();
+
+        host.tree.insert_list_item(block.at, block.count, &cmds)
+      });
+      let is_append = appended_range.is_some();
+      let built_range = appended_range.or(inserted_range);
 
       // `ZO_UI_TRACE=1` prints the patch path per event so a manual run
       // confirms the incremental path fired, not a silent rebuild.
       let mut ui_path = "patch (apply_dirty in place)";
 
-      let patched = if let Some(new_placements) = appended_range {
-        ui_path = "list-append (incremental)";
+      let patched = if let Some(new_placements) = built_range {
+        ui_path = if is_append {
+          "list-append (incremental)"
+        } else {
+          "list-insert (incremental)"
+        };
 
         let cmds = runtime.shared.lock().unwrap().clone();
         let bounds = host.container.bounds();
