@@ -12,15 +12,12 @@
 //!   reused set of `u32` indices — no per-event allocation.
 //! - [`BindingGraph`]: a CSR from state slot → the commands
 //!   that slot drives, built once from the flat binding tables.
-//! - [`reconcile_list`] / [`apply_list_bindings`] /
-//!   [`apply_computed_bindings`]: the list + computed binding
-//!   appliers, shared by the `aot` and `zo run` paths.
+//! - [`reconcile_list`] / [`apply_list_bindings`]: the list
+//!   binding appliers, shared by the `aot` and `zo run` paths.
 
-use crate::evaluator::HandlerEvaluator;
 use crate::render::{StateCell, StateValue};
 
-use zo_interner::Symbol;
-use zo_sir::{Insn, ListItemCmd};
+use zo_sir::ListItemCmd;
 use zo_ui_protocol::{Attr, UiCommand};
 
 /// A bit-packed set of `u32` indices, sized once and reused.
@@ -535,12 +532,6 @@ fn longest_increasing_subsequence(seq: &[u32]) -> Vec<usize> {
   result
 }
 
-/// `(cmd_idx, closure_name, capture_map)` triples ready to feed
-/// [`apply_computed_bindings`]. The `capture_map` is the same
-/// `(param_index, slot_index)` shape click handlers use to
-/// resolve a closure's captures against the shared state table.
-pub type ResolvedComputedBindings = Vec<(usize, Symbol, Vec<(usize, usize)>)>;
-
 /// Splat each list binding's per-item recipe into the commands
 /// buffer. The placeholder `UiCommand::Text(_)` at `cmd_idx` is
 /// REPLACED with N rendered items — `Vec::splice` shifts the
@@ -750,33 +741,6 @@ pub fn shift_for_deltas(cmd_idx: usize, deltas: &[(usize, isize)]) -> usize {
   }
 
   shifted.max(0) as usize
-}
-
-/// Re-run each computed binding's closure over the current state
-/// cells and stamp the returned value (rendered via `display()`)
-/// into its bound `UiCommand::Text` slot. Shared by the
-/// per-event patch loop and the initial-render pass — both
-/// drive the same evaluator + string snapshot so they can't
-/// drift.
-pub fn apply_computed_bindings(
-  new_cmds: &mut [UiCommand],
-  computed_binds: &ResolvedComputedBindings,
-  cells: &[StateCell],
-  sir: &[Insn],
-  strings: &[String],
-) {
-  for (cmd_idx, closure_name, cap_map) in computed_binds {
-    let mut eval = HandlerEvaluator::new();
-
-    let result =
-      eval.execute(sir, *closure_name, cells, cap_map, strings, None);
-
-    if let Some(val) = result
-      && let Some(UiCommand::Text(s)) = new_cmds.get_mut(*cmd_idx)
-    {
-      *s = val.display();
-    }
-  }
 }
 
 /// Patch a `Text` command's content to `new` when it differs.

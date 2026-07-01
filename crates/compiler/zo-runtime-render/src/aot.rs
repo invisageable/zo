@@ -1869,7 +1869,11 @@ pub enum ListViewOp {
   /// Insert the `count`-command item block at `at` (read from the
   /// post-edit stream) as the list's `index`-th item — a view anchors
   /// on the preceding item (`index > 0`) or the current first item.
-  Insert { at: usize, count: usize, index: usize },
+  Insert {
+    at: usize,
+    count: usize,
+    index: usize,
+  },
 }
 
 /// Lower a length-changing multi-edit script to an ordered op
@@ -1914,6 +1918,29 @@ pub fn compute_list_ops(
       index: to as usize,
     }))
     .collect()
+}
+
+/// The current first-item command position of list `k` in the live
+/// stream. `lists[k].cmd_idx` is the base anchor — a single
+/// placeholder — so a later list's items sit past every earlier list's
+/// rendered length (`items * stride`, less its one placeholder
+/// command). Positions the fast-path hints when a template holds
+/// several lists; for a single list it returns the base anchor
+/// unchanged.
+fn list_current_cmd_idx(
+  lists: &[ListBindingDecoded],
+  keys: &[Vec<String>],
+  k: usize,
+) -> usize {
+  let earlier: usize = (0..k)
+    .map(|j| {
+      let items = keys.get(j).map_or(0, |items| items.len());
+
+      (items * lists[j].recipe.len()).saturating_sub(1)
+    })
+    .sum();
+
+  lists[k].cmd_idx + earlier
 }
 
 /// Per-program inputs threaded into [`build_registry`] beyond the
@@ -2149,12 +2176,13 @@ pub fn build_registry(
         // structural and carry the edit script for view layers
         // that can apply it.
         let mut keys = list_keys.lock().unwrap_or_else(|e| e.into_inner());
-        // The single list's item count BEFORE this edit — a multi-edit
-        // that removes every item (a full replace) leaves no survivor to
-        // anchor an incremental insert on, so it must rebuild.
-        let old_len = keys.first().map_or(0, |items| items.len());
         let mut edits = Vec::new();
         let mut shape_kept = true;
+        // The edited list's item count BEFORE this event — a multi-edit
+        // that removes every item (a full replace) leaves no survivor to
+        // anchor an incremental insert on, so it must rebuild.
+        // Meaningful only for a single-list edit (the fast-path case).
+        let mut edited_old_len = 0;
 
         for (list_idx, list) in lists.iter().enumerate() {
           if !written.contains(&list.items_slot) {
@@ -2163,6 +2191,8 @@ pub fn build_registry(
 
           let new_items = arr_slot_items(list.items_slot);
           let old_items = keys.get(list_idx).cloned().unwrap_or_default();
+
+          edited_old_len = old_items.len();
 
           if old_items.len() != new_items.len() {
             shape_kept = false;
@@ -2191,49 +2221,58 @@ pub fn build_registry(
 
         let mut report = report.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Single-list fast paths: a pure tail append or a single pop
-        // ship a targeted view hint; every other shape rebuilds.
-        report.appended =
-          if lists.len() == 1 && edits.len() == 1 && !keys.is_empty() {
-            compute_appended(
-              lists[0].cmd_idx,
-              lists[0].recipe.len(),
-              keys[0].len(),
-              &edits[0].1,
-            )
-          } else {
-            None
-          };
+        // The one list this event edited, if exactly one, paired with
+        // its CURRENT first-item command position. `cmd_idx` is the base
+        // anchor (a single placeholder); each earlier list rendered to
+        // `items * stride` commands past that placeholder, so a later
+        // list's items sit that much further along — the offset that
+        // makes the fast paths work with several lists in one template.
+        let edited_list = if let [(list_idx, _)] = edits.as_slice() {
+          let k = *list_idx;
 
-        report.removed = if lists.len() == 1
-          && let [(_, script)] = edits.as_slice()
-        {
-          compute_removed(lists[0].cmd_idx, lists[0].recipe.len(), script)
+          Some((k, list_current_cmd_idx(&lists, &keys, k)))
+        } else {
+          None
+        };
+
+        // Single edited-list fast paths: a pure tail append or a single
+        // pop ship a targeted view hint; every other shape rebuilds.
+        report.appended = if let Some((k, cmd_idx)) = edited_list {
+          compute_appended(
+            cmd_idx,
+            lists[k].recipe.len(),
+            keys[k].len(),
+            &edits[0].1,
+          )
+        } else {
+          None
+        };
+
+        report.removed = if let Some((k, cmd_idx)) = edited_list {
+          compute_removed(cmd_idx, lists[k].recipe.len(), &edits[0].1)
         } else {
           None
         };
 
         // Non-tail insert: only when the tail-append and pop paths
         // both declined, so a single `Insert` is unambiguously mid-list.
-        report.inserted = if report.appended.is_none()
+        report.inserted = if let Some((k, cmd_idx)) = edited_list
+          && report.appended.is_none()
           && report.removed.is_none()
-          && lists.len() == 1
-          && let [(_, script)] = edits.as_slice()
         {
-          compute_inserted(lists[0].cmd_idx, lists[0].recipe.len(), script)
+          compute_inserted(cmd_idx, lists[k].recipe.len(), &edits[0].1)
         } else {
           None
         };
 
         // Reorder: a single same-length `Move`, only when the add /
         // remove / insert paths all declined.
-        report.moved = if report.appended.is_none()
+        report.moved = if let Some((k, cmd_idx)) = edited_list
+          && report.appended.is_none()
           && report.removed.is_none()
           && report.inserted.is_none()
-          && lists.len() == 1
-          && let [(_, script)] = edits.as_slice()
         {
-          compute_moved(lists[0].cmd_idx, lists[0].recipe.len(), script)
+          compute_moved(cmd_idx, lists[k].recipe.len(), &edits[0].1)
         } else {
           None
         };
@@ -2241,16 +2280,15 @@ pub fn build_registry(
         // Length-changing multi-edit: only when every single-edit
         // fast path declined and the item count actually changed
         // (a same-length reorder / reassign rides `touched` instead).
-        report.list_ops = if !shape_kept
+        report.list_ops = if let Some((k, cmd_idx)) = edited_list
+          && !shape_kept
           && report.appended.is_none()
           && report.removed.is_none()
           && report.inserted.is_none()
           && report.moved.is_none()
-          && lists.len() == 1
-          && let [(_, script)] = edits.as_slice()
         {
           let ops =
-            compute_list_ops(lists[0].cmd_idx, lists[0].recipe.len(), script);
+            compute_list_ops(cmd_idx, lists[k].recipe.len(), &edits[0].1);
           let removes = ops
             .iter()
             .filter(|op| matches!(op, ListViewOp::Remove { .. }))
@@ -2259,7 +2297,7 @@ pub fn build_registry(
 
           // A full clear-then-refill empties the list mid-sequence, so
           // an insert has no live neighbour to anchor on — rebuild.
-          if inserts > 0 && removes >= old_len {
+          if inserts > 0 && removes >= edited_old_len {
             Vec::new()
           } else {
             ops
@@ -2454,8 +2492,14 @@ mod tests {
     assert_eq!(
       compute_list_ops(1, 3, &script),
       vec![
-        ListViewOp::Remove { at: 1 + 4 * 3, count: 3 },
-        ListViewOp::Remove { at: 1 + 2 * 3, count: 3 },
+        ListViewOp::Remove {
+          at: 1 + 4 * 3,
+          count: 3
+        },
+        ListViewOp::Remove {
+          at: 1 + 2 * 3,
+          count: 3
+        },
       ]
     );
 
@@ -2466,8 +2510,16 @@ mod tests {
     assert_eq!(
       compute_list_ops(1, 3, &script),
       vec![
-        ListViewOp::Insert { at: 1 + 2 * 3, count: 3, index: 2 },
-        ListViewOp::Insert { at: 1 + 4 * 3, count: 3, index: 4 },
+        ListViewOp::Insert {
+          at: 1 + 2 * 3,
+          count: 3,
+          index: 2
+        },
+        ListViewOp::Insert {
+          at: 1 + 4 * 3,
+          count: 3,
+          index: 4
+        },
       ]
     );
   }
@@ -2479,8 +2531,15 @@ mod tests {
     assert_eq!(
       compute_list_ops(1, 3, &[ListEdit::Move { from: 4, to: 2 }]),
       vec![
-        ListViewOp::Remove { at: 1 + 4 * 3, count: 3 },
-        ListViewOp::Insert { at: 1 + 2 * 3, count: 3, index: 2 },
+        ListViewOp::Remove {
+          at: 1 + 4 * 3,
+          count: 3
+        },
+        ListViewOp::Insert {
+          at: 1 + 2 * 3,
+          count: 3,
+          index: 2
+        },
       ]
     );
 
@@ -2495,9 +2554,20 @@ mod tests {
     assert_eq!(
       compute_list_ops(1, 3, &script),
       vec![
-        ListViewOp::Remove { at: 1 + 2 * 3, count: 3 },
-        ListViewOp::Insert { at: 1 + 2 * 3, count: 3, index: 2 },
-        ListViewOp::Insert { at: 1 + 4 * 3, count: 3, index: 4 },
+        ListViewOp::Remove {
+          at: 1 + 2 * 3,
+          count: 3
+        },
+        ListViewOp::Insert {
+          at: 1 + 2 * 3,
+          count: 3,
+          index: 2
+        },
+        ListViewOp::Insert {
+          at: 1 + 4 * 3,
+          count: 3,
+          index: 4
+        },
       ]
     );
   }
@@ -2569,6 +2639,35 @@ mod tests {
       ),
       vec!['c', 'a', 'b'],
     );
+  }
+
+  #[test]
+  fn list_current_cmd_idx_offsets_later_lists_by_earlier_sizes() {
+    let recipe = |n: usize| vec![UiCommand::Text(String::new()); n];
+    // List 0: base anchor 1, 2 commands per item. List 1: base anchor
+    // 2, 3 commands per item.
+    let lists = vec![
+      ListBindingDecoded {
+        cmd_idx: 1,
+        items_slot: 0,
+        recipe: recipe(2),
+      },
+      ListBindingDecoded {
+        cmd_idx: 2,
+        items_slot: 1,
+        recipe: recipe(3),
+      },
+    ];
+    let keys = vec![
+      vec!["a".to_string(), "b".to_string(), "c".to_string()],
+      vec!["x".to_string()],
+    ];
+
+    // The first list stays at its base anchor.
+    assert_eq!(list_current_cmd_idx(&lists, &keys, 0), 1);
+    // The second shifts by list 0's rendered length (3 items * 2)
+    // past its single placeholder command.
+    assert_eq!(list_current_cmd_idx(&lists, &keys, 1), 2 + (3 * 2 - 1));
   }
 
   /// Serializes tests that touch the process-global state cells.

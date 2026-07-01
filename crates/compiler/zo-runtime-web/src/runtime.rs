@@ -922,7 +922,8 @@ mod tests {
     let old = vec![text("hello"), text("world")];
     let new = vec![text("hello"), text("zo")];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None, None, &[]);
+    let js =
+      build_patch_js(&mut WebGen::new(), &old, &new, None, None, None, &[]);
 
     // Only the second command changed — expect one patch on
     // idx=1 with the new content.
@@ -949,7 +950,8 @@ mod tests {
       Attr::str_prop("src", "/b.png"),
     ])];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None, None, &[]);
+    let js =
+      build_patch_js(&mut WebGen::new(), &old, &new, None, None, None, &[]);
 
     assert!(js.contains("setAttribute"), "should setAttribute: {js}");
     assert!(js.contains("src"), "should target src attr: {js}");
@@ -976,7 +978,8 @@ mod tests {
       },
     ])];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None, None, &[]);
+    let js =
+      build_patch_js(&mut WebGen::new(), &old, &new, None, None, None, &[]);
 
     assert!(js.contains("setAttribute"), "should setAttribute: {js}");
     assert!(js.contains("width"), "should target width attr: {js}");
@@ -996,7 +999,8 @@ mod tests {
       Attr::str_prop("src", "/b.png"),
     ])];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None, None, &[]);
+    let js =
+      build_patch_js(&mut WebGen::new(), &old, &new, None, None, None, &[]);
 
     assert_eq!(
       js.matches("setAttribute").count(),
@@ -1018,7 +1022,8 @@ mod tests {
       img(vec![Attr::str_prop("src", "/d.png")]),
     ];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None, None, &[]);
+    let js =
+      build_patch_js(&mut WebGen::new(), &old, &new, None, None, None, &[]);
 
     // Two attr changes (idx 0 and idx 2), no text change.
     assert_eq!(
@@ -1092,7 +1097,8 @@ mod tests {
     let old = vec![text("a")];
     let new = vec![text("a"), text("b")];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None, None, &[]);
+    let js =
+      build_patch_js(&mut WebGen::new(), &old, &new, None, None, None, &[]);
 
     assert!(js.contains("innerHTML"), "no hint rebuilds: {js}");
   }
