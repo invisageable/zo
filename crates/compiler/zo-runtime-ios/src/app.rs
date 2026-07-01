@@ -7,7 +7,7 @@
 //! `UIScreen::mainScreen` / `UIWindow::initWithFrame:`). The Info.plist
 //! `UIApplicationSceneManifest` names `ZoSceneDelegate`.
 
-use zo_runtime_render::aot::UpdateReport;
+use zo_runtime_render::aot::{ListViewOp, UpdateReport};
 use zo_runtime_render::asset::load_image_bytes;
 use zo_runtime_render::layout::{LayoutTree, Rect, collapse_text};
 use zo_runtime_render::render::{EventPayload, EventRegistry, build_event_map};
@@ -630,7 +630,7 @@ impl SceneDelegate {
       // (list slot written — indices shifted) falls back to the
       // full diff; otherwise `apply_dirty` patches O(dirty)
       // placements with no structural scan and no stream clone.
-      let (structural, appended, removed, inserted, moved) = {
+      let (structural, appended, removed, inserted, moved, list_ops) = {
         let report = runtime.report.lock().unwrap();
 
         (
@@ -639,6 +639,7 @@ impl SceneDelegate {
           report.removed,
           report.inserted,
           report.moved,
+          report.list_ops.clone(),
         )
       };
 
@@ -747,6 +748,78 @@ impl SceneDelegate {
         // The reordered item's view re-frames to its new solved slot
         // below; no view is created or dropped.
         Some(Vec::new())
+      } else if !list_ops.is_empty() {
+        ui_path = "list-multi-edit (replay + re-frame)";
+
+        // A length-changing multi-edit: replay the lowered ops in
+        // order — removes (descending) detach just the dropped items'
+        // views, inserts (ascending) build only the new items' views.
+        // Survivors keep their views and re-frame below; a bail from
+        // any op rebuilds via `None`.
+        let cmds = runtime.shared.lock().unwrap().clone();
+        let mut applied = true;
+
+        for op in &list_ops {
+          match *op {
+            ListViewOp::Remove { at, count } => {
+              match host.tree.remove_list_item(at, count) {
+                Some(dropped) => {
+                  for i in dropped.clone() {
+                    host.views[i].detach();
+                  }
+
+                  host.views.drain(dropped);
+                }
+                None => {
+                  applied = false;
+                  break;
+                }
+              }
+            }
+            ListViewOp::Insert { at, count, index } => {
+              match host.tree.insert_list_item_general(at, count, index, &cmds)
+              {
+                Some(new_placements) => {
+                  let bounds = host.container.bounds();
+                  let rects = host.tree.solve((
+                    bounds.size.width as f32,
+                    bounds.size.height as f32,
+                  ));
+                  let styles = host.tree.styles().to_vec();
+                  let authors = host.tree.authors().to_vec();
+                  let parents = host.tree.parents().to_vec();
+                  let images = host.tree.images().to_vec();
+                  let mtm = MainThreadMarker::from(self);
+                  let builder = ViewBuilder::new(&cmds, self, mtm, &images);
+
+                  for i in new_placements {
+                    let (superview, frame) = attach_target(
+                      &host.container,
+                      &host.views,
+                      parents[i],
+                      &rects,
+                      rects[i].1,
+                    );
+                    let placement = Placement {
+                      superview: &superview,
+                      frame,
+                      style: &styles[i],
+                      author: &authors[i],
+                    };
+
+                    host.views.push(builder.place(rects[i].0, &placement));
+                  }
+                }
+                None => {
+                  applied = false;
+                  break;
+                }
+              }
+            }
+          }
+        }
+
+        if applied { Some(Vec::new()) } else { None }
       } else if structural {
         ui_path = "rebuild (full)";
 

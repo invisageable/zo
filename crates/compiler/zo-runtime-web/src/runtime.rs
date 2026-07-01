@@ -3,7 +3,7 @@
 use zo_codegen_web::WebGen;
 
 use zo_runtime_render::aot::{
-  InsertedItems, MovedItems, RemovedItems, UpdateReport,
+  InsertedItems, ListViewOp, MovedItems, RemovedItems, UpdateReport,
 };
 use zo_runtime_render::render::{
   EventPayload, EventRegistry, RuntimeConfig, build_event_map,
@@ -208,12 +208,16 @@ impl Runtime {
           // Read updated commands + what the event did from shared
           // state.
           let updated = self.shared.lock().unwrap().clone();
-          let (removed, inserted, moved) = {
+          let (removed, inserted, moved, list_ops) = {
             let report = self.report.lock().unwrap();
 
-            (report.removed, report.inserted, report.moved)
+            (
+              report.removed,
+              report.inserted,
+              report.moved,
+              report.list_ops.clone(),
+            )
           };
-
           // `ZO_UI_TRACE=1` prints the patch path per event so a manual
           // run confirms the incremental path fired, not a silent
           // rebuild.
@@ -224,6 +228,8 @@ impl Runtime {
               "list-insert (insertAdjacentHTML + re-index)"
             } else if moved.is_some() {
               "list-move (relocate + re-index)"
+            } else if !list_ops.is_empty() {
+              "list-multi-edit (replay ops + re-index)"
             } else if self.commands.len() != updated.len() {
               "rebuild (innerHTML)"
             } else {
@@ -247,6 +253,7 @@ impl Runtime {
               removed,
               inserted,
               moved,
+              &list_ops,
             );
 
             if !js.is_empty() {
@@ -463,7 +470,55 @@ fn build_patch_js(
   removed: Option<RemovedItems>,
   inserted: Option<InsertedItems>,
   moved: Option<MovedItems>,
+  list_ops: &[ListViewOp],
 ) -> String {
+  // A length-changing multi-edit: replay the lowered op sequence —
+  // removes (descending) then inserts (ascending) — each editing the
+  // DOM by data-zo-cmd id and re-indexing so the next op sees the
+  // right ids. The aot gate guarantees a survivor throughout, so every
+  // insert finds a live anchor (the report clears `list_ops` for a full
+  // clear-then-refill, which rebuilds).
+  if !list_ops.is_empty() {
+    let mut js = String::new();
+
+    for op in list_ops {
+      match *op {
+        ListViewOp::Remove { at, count } => {
+          let shifted = at + count;
+
+          js.push_str(&format!(
+            "var e=document.querySelector('[data-zo-cmd=\"{at}\"]');\
+             if(e)e.remove();\
+             document.querySelectorAll('[data-zo-cmd]').forEach(function(n){{\
+             var i=+n.getAttribute('data-zo-cmd');\
+             if(i>={shifted})n.setAttribute('data-zo-cmd',i-{count});}});",
+          ));
+        }
+        ListViewOp::Insert { at, count, .. } => {
+          let displaced = at + count;
+          let preceding = at.saturating_sub(count);
+          let fragment = renderer.render_fragment(&new[at..at + count], at);
+
+          // Bump ids at/after the splice to make room, then anchor on
+          // the displaced item (mid / front) or, failing that, the
+          // preceding item (tail).
+          js.push_str(&format!(
+            "document.querySelectorAll('[data-zo-cmd]').forEach(function(n){{\
+             var i=+n.getAttribute('data-zo-cmd');\
+             if(i>={at})n.setAttribute('data-zo-cmd',i+{count});}});\
+             var d=document.querySelector('[data-zo-cmd=\"{displaced}\"]');\
+             if(d)d.insertAdjacentHTML('beforebegin',{frag});\
+             else{{var p=document.querySelector('[data-zo-cmd=\"{preceding}\"]');\
+             if(p)p.insertAdjacentHTML('afterend',{frag});}}",
+            frag = escape_js_string(&fragment),
+          ));
+        }
+      }
+    }
+
+    return js;
+  }
+
   // A reorder is same-length, so it must be caught before the pairwise
   // diff (which would text-patch every displaced item). Relocate the
   // item's DOM node, then re-number the two shifted id ranges: the
@@ -857,7 +912,7 @@ mod tests {
     let new = old.clone();
 
     assert_eq!(
-      build_patch_js(&mut WebGen::new(), &old, &new, None, None, None),
+      build_patch_js(&mut WebGen::new(), &old, &new, None, None, None, &[]),
       ""
     );
   }
@@ -867,7 +922,7 @@ mod tests {
     let old = vec![text("hello"), text("world")];
     let new = vec![text("hello"), text("zo")];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None, None);
+    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None, None, &[]);
 
     // Only the second command changed — expect one patch on
     // idx=1 with the new content.
@@ -894,7 +949,7 @@ mod tests {
       Attr::str_prop("src", "/b.png"),
     ])];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None, None);
+    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None, None, &[]);
 
     assert!(js.contains("setAttribute"), "should setAttribute: {js}");
     assert!(js.contains("src"), "should target src attr: {js}");
@@ -921,7 +976,7 @@ mod tests {
       },
     ])];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None, None);
+    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None, None, &[]);
 
     assert!(js.contains("setAttribute"), "should setAttribute: {js}");
     assert!(js.contains("width"), "should target width attr: {js}");
@@ -941,7 +996,7 @@ mod tests {
       Attr::str_prop("src", "/b.png"),
     ])];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None, None);
+    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None, None, &[]);
 
     assert_eq!(
       js.matches("setAttribute").count(),
@@ -963,7 +1018,7 @@ mod tests {
       img(vec![Attr::str_prop("src", "/d.png")]),
     ];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None, None);
+    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None, None, &[]);
 
     // Two attr changes (idx 0 and idx 2), no text change.
     assert_eq!(
@@ -1015,6 +1070,7 @@ mod tests {
       Some(RemovedItems { at: 1, count: 3 }),
       None,
       None,
+      &[],
     );
 
     assert!(!js.contains("innerHTML"), "a pop must not rebuild: {js}");
@@ -1036,7 +1092,7 @@ mod tests {
     let old = vec![text("a")];
     let new = vec![text("a"), text("b")];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None, None);
+    let js = build_patch_js(&mut WebGen::new(), &old, &new, None, None, None, &[]);
 
     assert!(js.contains("innerHTML"), "no hint rebuilds: {js}");
   }
@@ -1081,6 +1137,7 @@ mod tests {
       None,
       Some(InsertedItems { at: 4, count: 3 }),
       None,
+      &[],
     );
 
     assert!(
@@ -1150,6 +1207,7 @@ mod tests {
         to_at: 1,
         count: 3,
       }),
+      &[],
     );
 
     assert!(
@@ -1172,5 +1230,132 @@ mod tests {
       js.contains("(-6)") && js.contains("(3)"),
       "moved block shifts by to-from, passed items by +count: {js}"
     );
+  }
+
+  #[test]
+  fn build_patch_js_multi_remove_drops_each_in_place() {
+    // <ul>a b c</ul> → remove a (root id 1) and c (root id 7). The ops
+    // arrive descending, so each removeChild + re-index composes; no
+    // rebuild.
+    let li = |t: &str| {
+      vec![
+        UiCommand::Element {
+          tag: ElementTag::Li,
+          attrs: vec![],
+          self_closing: false,
+        },
+        UiCommand::Text(t.into()),
+        UiCommand::EndElement,
+      ]
+    };
+    let ul = || UiCommand::Element {
+      tag: ElementTag::Ul,
+      attrs: vec![],
+      self_closing: false,
+    };
+
+    let mut old = vec![ul()];
+    old.extend(li("a"));
+    old.extend(li("b"));
+    old.extend(li("c"));
+    old.push(UiCommand::EndElement);
+
+    let mut new = vec![ul()];
+    new.extend(li("b"));
+    new.push(UiCommand::EndElement);
+
+    let ops = [
+      ListViewOp::Remove { at: 7, count: 3 },
+      ListViewOp::Remove { at: 1, count: 3 },
+    ];
+    let js =
+      build_patch_js(&mut WebGen::new(), &old, &new, None, None, None, &ops);
+
+    assert!(
+      !js.contains("innerHTML"),
+      "a multi-remove must not rebuild: {js}"
+    );
+    assert_eq!(
+      js.matches(".remove()").count(),
+      2,
+      "one removeChild per dropped item: {js}"
+    );
+    assert!(
+      js.contains("[data-zo-cmd=\"7\"]") && js.contains("[data-zo-cmd=\"1\"]"),
+      "targets both dropped item roots (7 and 1): {js}"
+    );
+    assert!(
+      js.contains("forEach") && js.contains("setAttribute"),
+      "re-indexes the survivors: {js}"
+    );
+  }
+
+  #[test]
+  fn build_patch_js_mixed_multi_edit_replays_ops() {
+    // <ul>a b</ul> → <ul>a c d</ul>: remove b, insert c and d. The
+    // lowered ops — one remove then two inserts — replay in place, not
+    // an innerHTML rebuild.
+    let li = |t: &str| {
+      vec![
+        UiCommand::Element {
+          tag: ElementTag::Li,
+          attrs: vec![],
+          self_closing: false,
+        },
+        UiCommand::Text(t.into()),
+        UiCommand::EndElement,
+      ]
+    };
+    let ul = || UiCommand::Element {
+      tag: ElementTag::Ul,
+      attrs: vec![],
+      self_closing: false,
+    };
+
+    let mut old = vec![ul()];
+    old.extend(li("a"));
+    old.extend(li("b"));
+    old.push(UiCommand::EndElement);
+
+    let mut new = vec![ul()];
+    new.extend(li("a"));
+    new.extend(li("c"));
+    new.extend(li("d"));
+    new.push(UiCommand::EndElement);
+
+    let ops = [
+      ListViewOp::Remove { at: 4, count: 3 },
+      ListViewOp::Insert {
+        at: 4,
+        count: 3,
+        index: 1,
+      },
+      ListViewOp::Insert {
+        at: 7,
+        count: 3,
+        index: 2,
+      },
+    ];
+    let js =
+      build_patch_js(&mut WebGen::new(), &old, &new, None, None, None, &ops);
+
+    assert!(
+      !js.contains("innerHTML"),
+      "a mixed multi-edit must not rebuild: {js}"
+    );
+    assert_eq!(
+      js.matches(".remove()").count(),
+      1,
+      "one removeChild for b: {js}"
+    );
+    assert_eq!(
+      js.matches("insertAdjacentHTML").count(),
+      4,
+      "two anchor branches (displaced / preceding) per inserted item: {js}"
+    );
+    // The fragment HTML is `escape_js_string`d, so `>c<` reads as the
+    // escaped `\x3ec\x3c`.
+    assert!(js.contains("\\x3ec\\x3c"), "renders the inserted c: {js}");
+    assert!(js.contains("\\x3ed\\x3c"), "renders the inserted d: {js}");
   }
 }

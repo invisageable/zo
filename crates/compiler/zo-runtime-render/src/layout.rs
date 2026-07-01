@@ -658,6 +658,69 @@ impl LayoutTree {
     Some(())
   }
 
+  /// Insert a list item at its `index`-th position without rebuilding —
+  /// the multi-edit counterpart of `insert_list_item`, robust to any
+  /// position. Anchors on the item currently before the target (the
+  /// `index - 1`th, insert after) or the current first item (`index`
+  /// 0, insert before) so a mid, tail, or front insert all ride one
+  /// path; the shape clones from that live neighbour. `at` is the new
+  /// item's command block, `commands` the post-insert stream. Returns
+  /// the new placement range, or `None` when no neighbour is placed
+  /// (an empty list — the caller rebuilds).
+  pub fn insert_list_item_general(
+    &mut self,
+    at: usize,
+    count: usize,
+    index: usize,
+    commands: &[UiCommand],
+  ) -> Option<std::ops::Range<usize>> {
+    // Anchor: the preceding item's leaf (its command block is
+    // `[at - count, at)`) for a mid/tail insert, or the current first
+    // item's (`[at, at + count)`) for a front insert. Exactly one
+    // placement falls in the span, so array order doesn't matter.
+    let anchor = if index > 0 {
+      let lo = at.saturating_sub(count);
+
+      self.cmd_index.iter().position(|&i| i >= lo && i < at)?
+    } else {
+      self
+        .cmd_index
+        .iter()
+        .position(|&i| i >= at && i < at + count)?
+    };
+
+    let anchor_item = self.tree.parent(self.nodes[anchor])?;
+    let list_node = self.tree.parent(anchor_item)?;
+    let item_style = self.tree.style(anchor_item).ok()?.clone();
+
+    for idx in self.cmd_index.iter_mut() {
+      if *idx >= at {
+        *idx += count;
+      }
+    }
+
+    let first_new = self.cmd_index.len();
+    let mut cursor = at;
+
+    while cursor < at + count {
+      cursor = self.splice_list_item(ItemSplice {
+        cursor,
+        end: at + count,
+        commands,
+        anchor,
+        list_node,
+        item_style: &item_style,
+        child_index: Some(index),
+      })?;
+    }
+
+    self
+      .source
+      .splice(at..at, commands[at..at + count].iter().cloned());
+
+    Some(first_new..self.cmd_index.len())
+  }
+
   /// The resolved style for each placed leaf, parallel to `solve`'s
   /// returned order. Runtimes read it to paint native widgets (font,
   /// colour) so the on-screen text matches the measured geometry.
@@ -2207,6 +2270,69 @@ mod append_list_items_tests {
     let rects = tree.solve((320.0, 480.0));
 
     assert_eq!(rects.len(), placements_before);
+  }
+
+  #[test]
+  fn general_multi_edit_replay_matches_rebuild() {
+    use crate::aot::{ListViewOp, compute_list_ops};
+    use crate::reactive::ListEdit;
+
+    let ul = || UiCommand::Element {
+      tag: ElementTag::Ul,
+      attrs: vec![],
+      self_closing: false,
+    };
+
+    // <ul>a b</ul> → remove b, insert c and d → <ul>a c d</ul>
+    // (a mixed length-changing script: one remove, two inserts).
+    let mut old = vec![ul()];
+    old.extend(li("a"));
+    old.extend(li("b"));
+    old.push(UiCommand::EndElement);
+
+    let mut new = vec![ul()];
+    new.extend(li("a"));
+    new.extend(li("c"));
+    new.extend(li("d"));
+    new.push(UiCommand::EndElement);
+
+    let mut tree = LayoutTree::build(&old);
+
+    tree.solve((320.0, 480.0));
+
+    let ops = compute_list_ops(
+      1,
+      3,
+      &[
+        ListEdit::Remove { from: 1 },
+        ListEdit::Insert { to: 1 },
+        ListEdit::Insert { to: 2 },
+      ],
+    );
+
+    for op in &ops {
+      match *op {
+        ListViewOp::Remove { at, count } => {
+          tree.remove_list_item(at, count).expect("remove applies");
+        }
+        ListViewOp::Insert { at, count, index } => {
+          tree
+            .insert_list_item_general(at, count, index, &new)
+            .expect("insert applies");
+        }
+      }
+    }
+
+    // The whole chain — script → ops → replayed splices (remove +
+    // general insert) — lands the stream where a rebuild would.
+    assert_eq!(tree.source, new, "source matches the rebuilt stream");
+    assert!(tree.texts.iter().any(|t| t == "c"), "c inserted");
+    assert!(tree.texts.iter().any(|t| t == "d"), "d inserted");
+    assert!(!tree.texts.iter().any(|t| t == "b"), "b removed");
+
+    let rects = tree.solve((320.0, 480.0));
+
+    assert_eq!(rects.len(), 3, "three items after the edit");
   }
 
   /// §6 headline: mutating one of N items is O(dirty), not O(N). The

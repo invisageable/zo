@@ -1726,6 +1726,11 @@ pub struct UpdateReport {
   /// `to_at` and the items between shifted by `count`. A view layer
   /// relocates just that item's views instead of rebuilding.
   pub moved: Option<MovedItems>,
+  /// A length-changing multi-edit lowered to an ordered remove/insert
+  /// sequence (empty unless the single-edit hints all declined). A
+  /// view applies these in order — removes, then inserts — instead of
+  /// rebuilding the whole region.
+  pub list_ops: Vec<ListViewOp>,
   /// Keyed edit script per written list (list index in the
   /// decoded order, edits from [`reconcile_list`]). A
   /// same-length write reports no structural flag — its regions
@@ -1852,6 +1857,63 @@ pub fn compute_moved(
     }),
     _ => None,
   }
+}
+
+/// One view op in a lowered multi-edit script — see
+/// [`UpdateReport::list_ops`]. A command-space position in the stream
+/// the op sees when the sequence is applied in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListViewOp {
+  /// Drop the `count`-command item block at `at`.
+  Remove { at: usize, count: usize },
+  /// Insert the `count`-command item block at `at` (read from the
+  /// post-edit stream) as the list's `index`-th item — a view anchors
+  /// on the preceding item (`index > 0`) or the current first item.
+  Insert { at: usize, count: usize, index: usize },
+}
+
+/// Lower a length-changing multi-edit script to an ordered op
+/// sequence a view applies against the shifting stream: every removal
+/// (old index, DESCENDING so lower blocks keep their position), then
+/// every insertion (new index, ASCENDING so the list rebuilds front
+/// to back). A `Move` lowers to a removal at its old index plus an
+/// insertion at its new one — the multi-edit path recreates a moved
+/// item's view rather than relocating it (the single-`Move` fast path
+/// does the view-preserving relocate). `stride` is the per-item span.
+pub fn compute_list_ops(
+  list_cmd_idx: usize,
+  stride: usize,
+  script: &[ListEdit],
+) -> Vec<ListViewOp> {
+  let mut removes: Vec<u32> = Vec::new();
+  let mut inserts: Vec<u32> = Vec::new();
+
+  for edit in script {
+    match *edit {
+      ListEdit::Remove { from } => removes.push(from),
+      ListEdit::Insert { to } => inserts.push(to),
+      ListEdit::Move { from, to } => {
+        removes.push(from);
+        inserts.push(to);
+      }
+    }
+  }
+
+  removes.sort_unstable_by(|a, b| b.cmp(a));
+  inserts.sort_unstable();
+
+  removes
+    .into_iter()
+    .map(|from| ListViewOp::Remove {
+      at: list_cmd_idx + from as usize * stride,
+      count: stride,
+    })
+    .chain(inserts.into_iter().map(|to| ListViewOp::Insert {
+      at: list_cmd_idx + to as usize * stride,
+      count: stride,
+      index: to as usize,
+    }))
+    .collect()
 }
 
 /// Per-program inputs threaded into [`build_registry`] beyond the
@@ -2087,6 +2149,10 @@ pub fn build_registry(
         // structural and carry the edit script for view layers
         // that can apply it.
         let mut keys = list_keys.lock().unwrap_or_else(|e| e.into_inner());
+        // The single list's item count BEFORE this edit — a multi-edit
+        // that removes every item (a full replace) leaves no survivor to
+        // anchor an incremental insert on, so it must rebuild.
+        let old_len = keys.first().map_or(0, |items| items.len());
         let mut edits = Vec::new();
         let mut shape_kept = true;
 
@@ -2172,6 +2238,36 @@ pub fn build_registry(
           None
         };
 
+        // Length-changing multi-edit: only when every single-edit
+        // fast path declined and the item count actually changed
+        // (a same-length reorder / reassign rides `touched` instead).
+        report.list_ops = if !shape_kept
+          && report.appended.is_none()
+          && report.removed.is_none()
+          && report.inserted.is_none()
+          && report.moved.is_none()
+          && lists.len() == 1
+          && let [(_, script)] = edits.as_slice()
+        {
+          let ops =
+            compute_list_ops(lists[0].cmd_idx, lists[0].recipe.len(), script);
+          let removes = ops
+            .iter()
+            .filter(|op| matches!(op, ListViewOp::Remove { .. }))
+            .count();
+          let inserts = ops.len() - removes;
+
+          // A full clear-then-refill empties the list mid-sequence, so
+          // an insert has no live neighbour to anchor on — rebuild.
+          if inserts > 0 && removes >= old_len {
+            Vec::new()
+          } else {
+            ops
+          }
+        } else {
+          Vec::new()
+        };
+
         report.list_edits = edits;
 
         if shape_kept && rebuilt.len() == cmds.len() {
@@ -2229,6 +2325,7 @@ pub fn build_registry(
         report.removed = None;
         report.inserted = None;
         report.moved = None;
+        report.list_ops.clear();
         report.touched = touched;
       }
     });
@@ -2345,6 +2442,132 @@ mod tests {
       )
       .is_none(),
       "multi-move rebuilds",
+    );
+  }
+
+  #[test]
+  fn compute_list_ops_removes_descending_then_inserts_ascending() {
+    // Multi-remove: drop items 2 and 4 — removes emit highest-first so
+    // lower blocks keep their command positions.
+    let script = [ListEdit::Remove { from: 2 }, ListEdit::Remove { from: 4 }];
+
+    assert_eq!(
+      compute_list_ops(1, 3, &script),
+      vec![
+        ListViewOp::Remove { at: 1 + 4 * 3, count: 3 },
+        ListViewOp::Remove { at: 1 + 2 * 3, count: 3 },
+      ]
+    );
+
+    // Multi-insert: add at 2 and 4 — inserts emit lowest-first so the
+    // list rebuilds front to back.
+    let script = [ListEdit::Insert { to: 4 }, ListEdit::Insert { to: 2 }];
+
+    assert_eq!(
+      compute_list_ops(1, 3, &script),
+      vec![
+        ListViewOp::Insert { at: 1 + 2 * 3, count: 3, index: 2 },
+        ListViewOp::Insert { at: 1 + 4 * 3, count: 3, index: 4 },
+      ]
+    );
+  }
+
+  #[test]
+  fn compute_list_ops_lowers_move_and_mixes() {
+    // A `Move` lowers to a remove at its old index + an insert at the
+    // new one.
+    assert_eq!(
+      compute_list_ops(1, 3, &[ListEdit::Move { from: 4, to: 2 }]),
+      vec![
+        ListViewOp::Remove { at: 1 + 4 * 3, count: 3 },
+        ListViewOp::Insert { at: 1 + 2 * 3, count: 3, index: 2 },
+      ]
+    );
+
+    // Mixed remove + inserts: removes (descending) then inserts
+    // (ascending).
+    let script = [
+      ListEdit::Remove { from: 2 },
+      ListEdit::Insert { to: 4 },
+      ListEdit::Insert { to: 2 },
+    ];
+
+    assert_eq!(
+      compute_list_ops(1, 3, &script),
+      vec![
+        ListViewOp::Remove { at: 1 + 2 * 3, count: 3 },
+        ListViewOp::Insert { at: 1 + 2 * 3, count: 3, index: 2 },
+        ListViewOp::Insert { at: 1 + 4 * 3, count: 3, index: 4 },
+      ]
+    );
+  }
+
+  #[test]
+  fn compute_list_ops_replay_reconstructs_the_list() {
+    // Model each item as one command (anchor 0, stride 1) so an op's
+    // command position is its item index. Replaying the lowered ops —
+    // removes (descending) then inserts (ascending, reading the new
+    // stream) — must turn old into new for any script, proving the
+    // lowering and ordering are correct.
+    fn replay(old: &[char], new: &[char], script: &[ListEdit]) -> Vec<char> {
+      let mut stream = old.to_vec();
+
+      for op in compute_list_ops(0, 1, script) {
+        match op {
+          ListViewOp::Remove { at, .. } => {
+            stream.remove(at);
+          }
+          ListViewOp::Insert { at, .. } => {
+            stream.insert(at, new[at]);
+          }
+        }
+      }
+
+      stream
+    }
+
+    // Multi-remove: drop b and d.
+    assert_eq!(
+      replay(
+        &['a', 'b', 'c', 'd', 'e'],
+        &['a', 'c', 'e'],
+        &[ListEdit::Remove { from: 1 }, ListEdit::Remove { from: 3 }],
+      ),
+      vec!['a', 'c', 'e'],
+    );
+
+    // Multi-insert: add b and d.
+    assert_eq!(
+      replay(
+        &['a', 'c', 'e'],
+        &['a', 'b', 'c', 'd', 'e'],
+        &[ListEdit::Insert { to: 1 }, ListEdit::Insert { to: 3 }],
+      ),
+      vec!['a', 'b', 'c', 'd', 'e'],
+    );
+
+    // Mixed: b → X (remove + insert) plus a tail append.
+    assert_eq!(
+      replay(
+        &['a', 'b', 'c'],
+        &['a', 'x', 'c', 'f'],
+        &[
+          ListEdit::Remove { from: 1 },
+          ListEdit::Insert { to: 1 },
+          ListEdit::Insert { to: 3 },
+        ],
+      ),
+      vec!['a', 'x', 'c', 'f'],
+    );
+
+    // A move lowered to remove + insert.
+    assert_eq!(
+      replay(
+        &['a', 'b', 'c'],
+        &['c', 'a', 'b'],
+        &[ListEdit::Move { from: 2, to: 0 }],
+      ),
+      vec!['c', 'a', 'b'],
     );
   }
 
