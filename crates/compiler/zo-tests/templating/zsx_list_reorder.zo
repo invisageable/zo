@@ -1,0 +1,27 @@
+-- test-build-pass: manual verify — list REORDER. Tapping "swap" writes
+-- items 0 and 1 to each other's value; the keyed diff sees the same
+-- items in a new order and reports a single Move, so the runtime
+-- relocates one item's views instead of rebuilding. Run it windowed
+-- with the trace on and tap once (it swaps in place, so a second tap is
+-- a no-op):
+--   iOS: SIMCTL_CHILD_ZO_UI_TRACE=1 just zo_run_ios \
+--          crates/compiler/zo-tests/templating/zsx_list_reorder.zo
+--        prints  [zo-ui] list-move (relocate + re-frame)
+--   web: ZO_UI_TRACE=1 cargo run --bin zo -- run \
+--          crates/compiler/zo-tests/templating/zsx_list_reorder.zo \
+--          --target webview
+--        prints  [zo-ui] list-move (relocate + re-index)
+
+fun main() {
+  mut items := ["alpha", "beta", "gamma"];
+
+  imu page ::= <div>
+    <ul>{items.map(fn(item) => <li>{item}</li>)}</ul>
+    <button @click={fn() => {
+      items[0] = "beta";
+      items[1] = "alpha";
+    }}>swap first two</button>
+  </div>;
+
+  #render page;
+}

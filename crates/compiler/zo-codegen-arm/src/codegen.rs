@@ -294,6 +294,8 @@ const SYM_STATE_SET_STR: &str = "_zo_state_set_str";
 // the runtime's `ARR_STATE`; `arr.push(x)` lowers to this.
 const SYM_STATE_ARR_PUSH: &str = "_zo_state_arr_push";
 const SYM_STATE_ARR_SET: &str = "_zo_state_arr_set";
+// Drop an element from a reactive `[]str` slot — `xs.remove(i)`.
+const SYM_STATE_ARR_REMOVE: &str = "_zo_state_arr_remove";
 // Reactive `[]Struct` lists (struct rows) — `arr.push(Struct{…})`
 // lowers to a `row_begin` / per-field `row_field` / `row_end`
 // sequence into the runtime's `ARR_ROWS_STATE`.
@@ -319,6 +321,8 @@ const SYM_STATE_ARR_ROW_FIELD_SET_STR: &str = "_zo_state_arr_row_field_set_str";
 const SYM_STATE_ARR_ROW_REMOVE: &str = "_zo_state_arr_row_remove";
 // Row count of a reactive `[]Struct` slot — `todos.len` in a handler.
 const SYM_STATE_ARR_ROWS_LEN: &str = "_zo_state_arr_rows_len";
+// Element count of a reactive `[]str` slot — `xs.len` in a handler.
+const SYM_STATE_ARR_LEN: &str = "_zo_state_arr_len";
 // Struct-typed reactive slots (`mut S` mutated via a `mut self`
 // method) live in `STRUCT_STATE`. The get returns the slot's address
 // (the method's receiver); the set seeds the bytes from a by-value
@@ -586,6 +590,11 @@ pub struct ARM64Gen<'a> {
   /// runtime's `ARR_STATE`) instead of the local realloc path,
   /// and scalar-state Load/Store skip them.
   reactive_arr_slots: HashSet<Symbol>,
+  /// The subset of `reactive_arr_slots` whose elements are structs,
+  /// so their rows live in `ARR_ROWS_STATE`. `remove` / `len` on
+  /// these route to the row-store FFIs (`_zo_state_arr_row_remove`
+  /// / `_zo_state_arr_rows_len`); the rest use the string-store ones.
+  reactive_row_slots: HashSet<Symbol>,
   /// Virtual reactive `[]Struct` elements, keyed by the `ArrayIndex`
   /// `dst` value id. A `todos[i]` on a reactive list has no heap
   /// element — the row lives in the runtime store — so its
@@ -1103,6 +1112,7 @@ impl<'a> ARM64Gen<'a> {
       reactive_slots: HashMap::default(),
       template_text_bindings: HashMap::default(),
       reactive_arr_slots: HashSet::default(),
+      reactive_row_slots: HashSet::default(),
       reactive_elem: HashMap::default(),
       array_literal_lens: HashMap::default(),
       template_list_bindings: HashMap::default(),
@@ -2385,6 +2395,7 @@ impl<'a> ARM64Gen<'a> {
     self.reactive_slots.clear();
     self.template_text_bindings.clear();
     self.reactive_arr_slots.clear();
+    self.reactive_row_slots.clear();
     self.template_list_bindings.clear();
     self.template_conditional_bindings.clear();
     self.template_computed_bindings.clear();
@@ -2512,6 +2523,17 @@ impl<'a> ARM64Gen<'a> {
         self.reactive_arr_slots.insert(list.items_var);
 
         let recipe = convert_list_recipe(&list.item_template);
+
+        // A field-sentinel Text (`{item.field}`) means struct rows —
+        // the same signal the runtime's `recipe_is_rows` reads — so
+        // this list's edits route to the row store.
+        if recipe.iter().any(|cmd| {
+          matches!(cmd, UiCommand::Text(text)
+            if zo_ui_protocol::list_item_field_index(text).is_some())
+        }) {
+          self.reactive_row_slots.insert(list.items_var);
+        }
+
         let recipe_bytes = codec::encode(&recipe).unwrap_or_default();
         let recipe_len = recipe_bytes.len() as u32;
         let recipe_sym = Symbol(RECIPE_BLOB_SYM_BASE + self.next_recipe_blob);
@@ -5544,7 +5566,14 @@ impl<'a> ARM64Gen<'a> {
           {
             self.ensure_runtime_dylib_registered();
             self.emitter.emit_mov_imm(X0, slot as u16);
-            self.emit_extern_call(SYM_STATE_ARR_ROWS_LEN);
+
+            // Rows count from the row store, `[]str` from the string
+            // store; the wrong FFI reads the empty store and returns 0.
+            if self.reactive_row_slots.contains(sym) {
+              self.emit_extern_call(SYM_STATE_ARR_ROWS_LEN);
+            } else {
+              self.emit_extern_call(SYM_STATE_ARR_LEN);
+            }
 
             if dst_reg != X0 {
               self.emitter.emit_mov_reg(dst_reg, X0);
@@ -5718,14 +5747,17 @@ impl<'a> ARM64Gen<'a> {
         owner,
         ..
       } => {
-        // Reactive rows live in runtime cells, so removal goes through
-        // the FFI, dropping the row the `index` operand names. A
-        // per-row handler's index is the map's index param, which
-        // lowers to the live `zo_event_row`.
+        // Reactive lists live in runtime cells, so removal goes through
+        // the FFI. A `[]Struct` drops a row from the row store, a
+        // `[]str` an item from the string store — the wrong FFI
+        // silently no-ops. A per-row handler's index is the map's
+        // index param, which lowers to the live `zo_event_row`.
         if let Some(sym) = owner
           && self.reactive_arr_slots.contains(sym)
           && let Some(&slot) = self.reactive_slots.get(sym)
         {
+          self.ensure_runtime_dylib_registered();
+
           // A captured `index` has no allocated register, so re-emit
           // it from its def into X1; a computed index (the map param's
           // `zo_event_row` call) falls back to its register.
@@ -5741,7 +5773,12 @@ impl<'a> ARM64Gen<'a> {
           }
 
           self.emitter.emit_mov_imm(X0, slot as u16);
-          self.emit_extern_call(SYM_STATE_ARR_ROW_REMOVE);
+
+          if self.reactive_row_slots.contains(sym) {
+            self.emit_extern_call(SYM_STATE_ARR_ROW_REMOVE);
+          } else {
+            self.emit_extern_call(SYM_STATE_ARR_REMOVE);
+          }
 
           return;
         }

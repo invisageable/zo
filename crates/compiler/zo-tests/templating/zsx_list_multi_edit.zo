@@ -1,0 +1,28 @@
+-- test-build-pass: manual verify — length-changing MULTI-EDIT on a
+-- []str list. "clear three" removes items 4, 2, 0 (descending so each
+-- index stays valid); the keyed diff leaves three removes that replay
+-- in place, not a rebuild. `.remove` now dispatches to the []str
+-- string store (it used to silently target the struct-row store and
+-- no-op). Run windowed with the trace on and tap once:
+--   iOS: SIMCTL_CHILD_ZO_UI_TRACE=1 just zo_run_ios \
+--          crates/compiler/zo-tests/templating/zsx_list_multi_edit.zo
+--        prints  [zo-ui] list-multi-edit (replay + re-frame)
+--   web: ZO_UI_TRACE=1 cargo run --bin zo -- run \
+--          crates/compiler/zo-tests/templating/zsx_list_multi_edit.zo \
+--          --target webview
+--        prints  [zo-ui] list-multi-edit (replay ops + re-index)
+
+fun main() {
+  mut items: []str = ["a", "b", "c", "d", "e"];
+
+  imu page ::= <div>
+    <ul>{items.map(fn(item) => <li>{item}</li>)}</ul>
+    <button @click={fn() => {
+      items.remove(4);
+      items.remove(2);
+      items.remove(0);
+    }}>clear three</button>
+  </div>;
+
+  #render page;
+}

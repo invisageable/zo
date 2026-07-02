@@ -606,6 +606,29 @@ pub unsafe extern "C" fn zo_state_arr_set(
   dirty().lock().unwrap_or_else(|e| e.into_inner()).mark(slot);
 }
 
+/// Remove the element at `index` from array slot `slot` — the
+/// reactive `xs.remove(i)` for a `[]str` list (the string-store
+/// counterpart of `zo_state_arr_row_remove`). An out-of-range index
+/// or slot is a no-op and does NOT dirty the slot. Marks the slot
+/// dirty only on a real removal so the list re-renders.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_remove(slot: u32, index: u64) {
+  {
+    let mut arr_state = arr_state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(slot_vec) = arr_state.get_mut(slot as usize) else {
+      return;
+    };
+
+    if (index as usize) >= slot_vec.len() {
+      return;
+    }
+
+    slot_vec.remove(index as usize);
+  }
+
+  dirty().lock().unwrap_or_else(|e| e.into_inner()).mark(slot);
+}
+
 /// Number of elements in array slot `slot` (0 for an unset /
 /// out-of-range slot). The reactive `todos.len` read.
 #[unsafe(no_mangle)]
@@ -939,6 +962,31 @@ pub fn recipe_is_rows(recipe: &[UiCommand]) -> bool {
     matches!(cmd, UiCommand::Text(t)
       if zo_ui_protocol::list_item_field_index(t).is_some())
   })
+}
+
+/// The per-item diff keys for a list, read from whichever store backs
+/// it: the string items for a `[]str` list (`ARR_STATE`), or one key
+/// per struct row — its fields joined by a unit separator — for a
+/// `[]Struct` list (`ARR_ROWS_STATE`). The keyed diff and `list_keys`
+/// seed both go through here, so a struct list reconciles by row
+/// identity exactly as a value list does by its string — without this,
+/// a struct list's keys read the empty `ARR_STATE` and every edit
+/// falls to a full rebuild.
+pub fn list_item_keys(list: &ListBindingDecoded) -> Vec<String> {
+  if recipe_is_rows(&list.recipe) {
+    arr_slot_rows(list.items_slot)
+      .iter()
+      .map(|row| {
+        row
+          .iter()
+          .map(FieldVal::display)
+          .collect::<Vec<_>>()
+          .join("\u{1f}")
+      })
+      .collect()
+  } else {
+    arr_slot_items(list.items_slot)
+  }
 }
 
 /// Render `recipe` once per struct row, substituting `row[field]`
@@ -2000,12 +2048,8 @@ pub fn build_registry(
   // Last-rendered item keys per list, diffed against the next
   // write. Seeded from the current state so the first event diffs
   // against the initial render, not an empty list.
-  let list_keys: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(
-    lists
-      .iter()
-      .map(|list| arr_slot_items(list.items_slot))
-      .collect(),
-  ));
+  let list_keys: Arc<Mutex<Vec<Vec<String>>>> =
+    Arc::new(Mutex::new(lists.iter().map(list_item_keys).collect()));
   let conditionals = Arc::new(conditionals);
   let computed = Arc::new(computed);
   let mut seen: HashSet<String> = HashSet::new();
@@ -2189,7 +2233,7 @@ pub fn build_registry(
             continue;
           }
 
-          let new_items = arr_slot_items(list.items_slot);
+          let new_items = list_item_keys(list);
           let old_items = keys.get(list_idx).cloned().unwrap_or_default();
 
           edited_old_len = old_items.len();
@@ -3379,6 +3423,53 @@ mod tests {
     unsafe { zo_state_arr_set(999_999, 0, z.as_ptr()) };
 
     assert_eq!(arr_slot_items(475), vec!["z", "b"]);
+  }
+
+  #[test]
+  fn arr_state_remove_drops_item_and_marks_dirty() {
+    let _serial = state_lock();
+
+    zo_state_init(480);
+
+    let a = encode_length_prefixed(b"a");
+    let b = encode_length_prefixed(b"b");
+    let c = encode_length_prefixed(b"c");
+
+    unsafe {
+      zo_state_arr_push(476, a.as_ptr());
+      zo_state_arr_push(476, b.as_ptr());
+      zo_state_arr_push(476, c.as_ptr());
+    }
+
+    let mut scratch = Vec::new();
+
+    drain_dirty(&mut scratch);
+
+    // Drop the middle item from the string store.
+    zo_state_arr_remove(476, 1);
+
+    assert_eq!(arr_slot_items(476), vec!["a", "c"], "the []str item is gone");
+
+    let mut drained = Vec::new();
+
+    drain_dirty(&mut drained);
+
+    assert!(drained.contains(&476), "a removal marks the slot dirty");
+
+    // Out-of-range index and slot are no-ops — no panic, no dirty.
+    zo_state_arr_remove(476, 99);
+    zo_state_arr_remove(999_999, 0);
+
+    assert_eq!(arr_slot_items(476), vec!["a", "c"]);
+
+    let mut after = Vec::new();
+
+    drain_dirty(&mut after);
+
+    assert!(
+      !after.contains(&476),
+      "an out-of-range remove leaves the slot clean"
+    );
   }
 
   #[test]
