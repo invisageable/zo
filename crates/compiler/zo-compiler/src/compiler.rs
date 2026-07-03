@@ -1,6 +1,7 @@
 use crate::constants::{
-  ANALYZER_NAME, CODEGEN_NAME, LINKER_NAME, PARSER_NAME, RESOLVER_NAME,
-  TOKENIZER_NAME,
+  ANALYZER_NAME, CODEGEN_NAME, LINKER_NAME, PARSER_NAME, RESOLVER_ANALYZE_NAME,
+  RESOLVER_IMPORTS_NAME, RESOLVER_NAME, RESOLVER_PARSE_NAME,
+  RESOLVER_RESOLVE_NAME, RESOLVER_SPLICE_NAME, TOKENIZER_NAME,
 };
 
 use crate::stage::Stage;
@@ -573,6 +574,9 @@ struct DfsCtx {
   /// double-registration when the same file is reached
   /// through different module paths.
   file_id_by_path: HashMap<PathBuf, u16>,
+  /// Modules analyzed during this resolve (preload, lib.zo
+  /// packs, filesystem loads) — the profiler's module count.
+  modules_compiled: usize,
 }
 
 impl DfsCtx {
@@ -594,6 +598,7 @@ impl DfsCtx {
       pack_paths: HashMap::default(),
       file_table: Vec::new(),
       file_id_by_path: HashMap::default(),
+      modules_compiled: 0,
     }
   }
 
@@ -866,6 +871,8 @@ impl Compiler {
     // the folder itself has no body to compile and submodules
     // are resolved lazily through the regular filesystem
     // path.
+    self.profiler.start_sub_phase(RESOLVER_PARSE_NAME);
+
     ctx.has_lib_zo = if let Some(lib_path) = Self::discover_lib(file_path) {
       let lib_source = fs::read_to_string(&lib_path).unwrap_or_default();
       let lib_tokenization =
@@ -923,6 +930,8 @@ impl Compiler {
       false
     };
 
+    self.profiler.end_sub_phase(RESOLVER_PARSE_NAME);
+
     // Resolve and compile loaded modules BEFORE analysis.
     // Transitive: we grow `module_paths` as we discover
     // additional loads in each compiled module, so a chain
@@ -975,15 +984,19 @@ impl Compiler {
       let sym = session.interner.intern(module_name);
       let preload_path = vec![sym];
 
+      self.profiler.start_sub_phase(RESOLVER_RESOLVE_NAME);
       let resolved = self
         .module_resolver
         .resolve(&preload_path, &session.interner);
+      self.profiler.end_sub_phase(RESOLVER_RESOLVE_NAME);
 
       if let Some(m) = resolved {
         let src = m.source.clone();
         let resolved_path = m.path.clone();
 
         ctx.register_file(resolved_path.clone(), src.clone());
+
+        self.profiler.start_sub_phase(RESOLVER_PARSE_NAME);
 
         let mut mod_tok =
           Tokenizer::new(&src, &mut session.interner).tokenize();
@@ -996,6 +1009,8 @@ impl Compiler {
         // (`showln`, `Vec`, `HashMap`, …).
         let mut preload_loads =
           Self::scan_loads(&mod_par.tree, &mut session.interner);
+
+        self.profiler.end_sub_phase(RESOLVER_PARSE_NAME);
 
         preload_loads.append(&mut module_paths);
         module_paths = preload_loads;
@@ -1018,13 +1033,16 @@ impl Compiler {
         // one-time at startup; without them, each preload
         // runs in isolation and cross-pack references
         // silently emit broken SIR.
+        self.profiler.start_sub_phase(RESOLVER_IMPORTS_NAME);
         let mut mod_imports = ctx.imports.clone();
+        self.profiler.end_sub_phase(RESOLVER_IMPORTS_NAME);
 
         // Splice cumulative generic bodies into THIS
         // module's tree/literals before the analyzer runs,
         // then move the post-splice metadata into
         // `mod_imports.generic_bodies` so `with_imports`
         // can register the lookup tables.
+        self.profiler.start_sub_phase(RESOLVER_SPLICE_NAME);
         mod_imports.generic_bodies = splice_generic_bodies(
           &mut mod_par.tree,
           &mut mod_tok.literals,
@@ -1035,7 +1053,9 @@ impl Compiler {
           &mut mod_tok.literals,
           std::mem::take(&mut mod_imports.exported_component_bodies),
         );
+        self.profiler.end_sub_phase(RESOLVER_SPLICE_NAME);
 
+        self.profiler.start_sub_phase(RESOLVER_ANALYZE_NAME);
         let mod_sem = Analyzer::new(
           &mod_par.tree,
           &mut session.interner,
@@ -1050,7 +1070,10 @@ impl Compiler {
           ..AnalyzerConfig::default()
         })
         .analyze();
+        self.profiler.end_sub_phase(RESOLVER_ANALYZE_NAME);
+        ctx.modules_compiled += 1;
 
+        self.profiler.start_sub_phase(RESOLVER_IMPORTS_NAME);
         let mut exports = extract_exports(
           zo_module_resolver::ModuleHarvest {
             sir: mod_sem.sir,
@@ -1062,6 +1085,7 @@ impl Compiler {
           None,
           &session.interner,
         );
+        self.profiler.end_sub_phase(RESOLVER_IMPORTS_NAME);
 
         // Each pack's SIR starts its own value-id counter
         // AND label counter at 0. On naive concatenation
@@ -1084,10 +1108,12 @@ impl Compiler {
           ctx.module_next_label_id,
         );
 
+        self.profiler.start_sub_phase(RESOLVER_IMPORTS_NAME);
         let mut own_imports = module_exports_to_imports(&exports);
         own_imports.abstract_defs = mod_sem.abstract_defs.clone();
 
         fold_imports_into(&mut ctx.imports, &own_imports);
+        self.profiler.end_sub_phase(RESOLVER_IMPORTS_NAME);
 
         // Stash for the post-loop fold — re-export targets
         // (core::io, core::vec, …) compile AFTER preload, so
@@ -1138,6 +1164,7 @@ impl Compiler {
         .insert(folder_path.clone(), combined);
     }
 
+    self.profiler.set_modules_count(ctx.modules_compiled);
     self.profiler.end_phase(RESOLVER_NAME);
 
     // Analyze with imported symbols pre-loaded.
@@ -1440,8 +1467,11 @@ impl Compiler {
           ctx.pack_paths.insert(sym, pack.path.clone());
         }
 
+        self.profiler.start_sub_phase(RESOLVER_IMPORTS_NAME);
         let mut pack_imports = ctx.imports.clone();
+        self.profiler.end_sub_phase(RESOLVER_IMPORTS_NAME);
 
+        self.profiler.start_sub_phase(RESOLVER_SPLICE_NAME);
         pack_imports.generic_bodies = splice_generic_bodies(
           &mut pack.parsing.tree,
           &mut pack.tokenization.literals,
@@ -1452,7 +1482,9 @@ impl Compiler {
           &mut pack.tokenization.literals,
           std::mem::take(&mut pack_imports.exported_component_bodies),
         );
+        self.profiler.end_sub_phase(RESOLVER_SPLICE_NAME);
 
+        self.profiler.start_sub_phase(RESOLVER_ANALYZE_NAME);
         let pack_sem = Analyzer::new(
           &pack.parsing.tree,
           &mut session.interner,
@@ -1467,7 +1499,10 @@ impl Compiler {
           ..AnalyzerConfig::default()
         })
         .analyze();
+        self.profiler.end_sub_phase(RESOLVER_ANALYZE_NAME);
+        ctx.modules_compiled += 1;
 
+        self.profiler.start_sub_phase(RESOLVER_IMPORTS_NAME);
         let mut pack_exports = extract_exports(
           zo_module_resolver::ModuleHarvest {
             sir: pack_sem.sir,
@@ -1510,6 +1545,7 @@ impl Compiler {
           &ctx.module_table_per_path,
         );
         ctx.module_table_per_path.insert(vec![top], exported);
+        self.profiler.end_sub_phase(RESOLVER_IMPORTS_NAME);
 
         self.module_table.insert(top, pack_exports);
         visiting.remove(&top);
@@ -1566,11 +1602,13 @@ impl Compiler {
     }
 
     // Fall back to filesystem resolve.
-    let (mod_source, selective, resolved_path) = {
-      let resolved = self
-        .module_resolver
-        .resolve(&module_path, &session.interner);
+    self.profiler.start_sub_phase(RESOLVER_RESOLVE_NAME);
+    let resolved = self
+      .module_resolver
+      .resolve(&module_path, &session.interner);
+    self.profiler.end_sub_phase(RESOLVER_RESOLVE_NAME);
 
+    let (mod_source, selective, resolved_path) = {
       match resolved {
         Some(m) => {
           (m.source.clone(), m.selective_symbol.clone(), m.path.clone())
@@ -1582,10 +1620,13 @@ impl Compiler {
           // same recursive entry; the parent's exported
           // scope is then aggregated from the children
           // post-loop via `ctx.folder_aggregations`.
-          if let Some(entries) = self
+          self.profiler.start_sub_phase(RESOLVER_RESOLVE_NAME);
+          let entries = self
             .module_resolver
-            .resolve_folder_entries(&module_path, &session.interner)
-          {
+            .resolve_folder_entries(&module_path, &session.interner);
+          self.profiler.end_sub_phase(RESOLVER_RESOLVE_NAME);
+
+          if let Some(entries) = entries {
             let mut child_paths: Vec<Vec<Symbol>> = Vec::new();
 
             for entry in &entries {
@@ -1623,6 +1664,8 @@ impl Compiler {
     self.compiling.insert(resolved_path.clone());
 
     if !ctx.parse_cache.contains_key(&resolved_path) {
+      self.profiler.start_sub_phase(RESOLVER_PARSE_NAME);
+
       let tok = Tokenizer::new(&mod_source, &mut session.interner).tokenize();
       let par = Parser::new(&tok, &mod_source).parse();
       let tree_baseline = par.tree.baseline();
@@ -1634,6 +1677,7 @@ impl Compiler {
       );
 
       ctx.register_file(resolved_path.clone(), mod_source);
+      self.profiler.end_sub_phase(RESOLVER_PARSE_NAME);
     }
 
     // Rewind any splice from a previous analyze pass on
@@ -1658,9 +1702,14 @@ impl Compiler {
     // that mentions itself in a load doesn't deadlock
     // on `self.compiling`.
     let nested = {
+      self.profiler.start_sub_phase(RESOLVER_PARSE_NAME);
+
       let (_, mod_par, _, _) =
         ctx.parse_cache.get(&resolved_path).expect("populated");
-      Self::scan_loads(&mod_par.tree, &mut session.interner)
+      let nested = Self::scan_loads(&mod_par.tree, &mut session.interner);
+
+      self.profiler.end_sub_phase(RESOLVER_PARSE_NAME);
+      nested
     };
 
     for nested_ref in nested {
@@ -1737,8 +1786,11 @@ impl Compiler {
     // these — without seeding, the loaded module's
     // analyzer reports `Undefined variable` and the user
     // file inherits broken SIR.
+    self.profiler.start_sub_phase(RESOLVER_IMPORTS_NAME);
     let mut mod_imports = ctx.imports.clone();
+    self.profiler.end_sub_phase(RESOLVER_IMPORTS_NAME);
 
+    self.profiler.start_sub_phase(RESOLVER_SPLICE_NAME);
     mod_imports.generic_bodies = splice_generic_bodies(
       &mut mod_parsing.tree,
       &mut mod_tokenization.literals,
@@ -1749,7 +1801,9 @@ impl Compiler {
       &mut mod_tokenization.literals,
       std::mem::take(&mut mod_imports.exported_component_bodies),
     );
+    self.profiler.end_sub_phase(RESOLVER_SPLICE_NAME);
 
+    self.profiler.start_sub_phase(RESOLVER_ANALYZE_NAME);
     let mod_semantic = Analyzer::new(
       &mod_parsing.tree,
       &mut session.interner,
@@ -1764,7 +1818,10 @@ impl Compiler {
       ..AnalyzerConfig::default()
     })
     .analyze();
+    self.profiler.end_sub_phase(RESOLVER_ANALYZE_NAME);
+    ctx.modules_compiled += 1;
 
+    self.profiler.start_sub_phase(RESOLVER_IMPORTS_NAME);
     let mut exports = extract_exports(
       zo_module_resolver::ModuleHarvest {
         sir: mod_semantic.sir,
@@ -1776,6 +1833,7 @@ impl Compiler {
       selective,
       &session.interner,
     );
+    self.profiler.end_sub_phase(RESOLVER_IMPORTS_NAME);
 
     // Selective imports that hit a non-pub item — one
     // diagnostic per offending name, anchored at the load
@@ -1797,6 +1855,7 @@ impl Compiler {
 
     Sir::offset_labels(&mut exports.sir_instructions, ctx.module_next_label_id);
 
+    self.profiler.start_sub_phase(RESOLVER_IMPORTS_NAME);
     let mut own_imports = module_exports_to_imports(&exports);
     own_imports.abstract_defs = mod_semantic.abstract_defs.clone();
 
@@ -1807,6 +1866,7 @@ impl Compiler {
       &exports.re_exports,
       &ctx.module_table_per_path,
     );
+    self.profiler.end_sub_phase(RESOLVER_IMPORTS_NAME);
 
     ctx
       .module_table_per_path

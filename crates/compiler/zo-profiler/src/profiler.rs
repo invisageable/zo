@@ -11,6 +11,11 @@ use std::time::{Duration, Instant};
 pub struct Profiler {
   /// The zimes for each phase.
   phase_times: HashMap<String, Duration>,
+  /// Accumulated durations for sub-phases (`parent:child`).
+  /// Kept out of `phase_times` so `total_time` — and the
+  /// untracked line derived from it — never double-counts
+  /// work already inside a parent phase.
+  sub_phase_times: HashMap<String, Duration>,
   /// The start times for active phases.
   active_phases: HashMap<String, Instant>,
   /// The total lines processed.
@@ -23,6 +28,8 @@ pub struct Profiler {
   nodes_count: usize,
   /// Number of nodes annotated.
   inferences_count: usize,
+  /// Number of modules the resolver compiled.
+  modules_count: usize,
   /// Number of code artifacts generated.
   artifacts_count: usize,
   /// Number of artifacts linked.
@@ -36,12 +43,14 @@ impl Profiler {
   pub fn new() -> Self {
     Self {
       phase_times: HashMap::default(),
+      sub_phase_times: HashMap::default(),
       active_phases: HashMap::default(),
       total_lines: 0,
       output: "".into(),
       tokens_count: 0,
       nodes_count: 0,
       inferences_count: 0,
+      modules_count: 0,
       artifacts_count: 0,
       artifacts_linked: 0,
       wall_start: None,
@@ -56,13 +65,50 @@ impl Profiler {
     self.active_phases.insert(phase_name.into(), Instant::now());
   }
 
-  /// Adds a new end timing a phase.
+  /// Adds a new end timing a phase. Durations accumulate, so a
+  /// phase spanned once per file (or per module) reports its sum.
   pub fn end_phase(&mut self, phase_name: &str) {
     if let Some(start_time) = self.active_phases.remove(phase_name) {
       let duration = start_time.elapsed();
 
-      self.phase_times.insert(phase_name.into(), duration);
+      *self.phase_times.entry(phase_name.into()).or_default() += duration;
     }
+  }
+
+  /// Starts timing a sub-phase (`parent:child`) — a span nested
+  /// inside an already-running phase, reported under it.
+  pub fn start_sub_phase(&mut self, sub_phase_name: &str) {
+    self
+      .active_phases
+      .insert(sub_phase_name.into(), Instant::now());
+  }
+
+  /// Ends a sub-phase span; durations accumulate across the many
+  /// spans a per-module loop opens.
+  pub fn end_sub_phase(&mut self, sub_phase_name: &str) {
+    if let Some(start_time) = self.active_phases.remove(sub_phase_name) {
+      let duration = start_time.elapsed();
+
+      *self
+        .sub_phase_times
+        .entry(sub_phase_name.into())
+        .or_default() += duration;
+    }
+  }
+
+  /// The `(name, duration)` sub-phases of `parent`, largest first —
+  /// the cost buckets the summary renders under the parent's line.
+  pub fn sub_phases_of(&self, parent: &str) -> Vec<(&str, Duration)> {
+    let prefix = format!("{parent}:");
+    let mut subs: Vec<(&str, Duration)> = self
+      .sub_phase_times
+      .iter()
+      .filter(|(name, _)| name.starts_with(&prefix))
+      .map(|(name, duration)| (name.as_str(), *duration))
+      .collect();
+
+    subs.sort_by(|a, b| b.1.cmp(&a.1));
+    subs
   }
 
   /// Gets the duration for a specific phase.
@@ -169,6 +215,11 @@ impl Profiler {
     self.inferences_count = count;
   }
 
+  /// Sets the number of modules the resolver compiled.
+  pub fn set_modules_count(&mut self, count: usize) {
+    self.modules_count = count;
+  }
+
   /// Sets the number of artifacts generated.
   pub fn set_artifacts_count(&mut self, count: usize) {
     self.artifacts_count = count;
@@ -269,6 +320,33 @@ impl Profiler {
       buffer.str(&self.format_percent(percentage));
       buffer.str("%).");
       buffer.newline();
+
+      let subs = self.sub_phases_of("resolver");
+
+      for (index, (name, duration)) in subs.iter().enumerate() {
+        let is_last = index + 1 == subs.len() && self.modules_count == 0;
+
+        buffer.str(if is_last {
+          "│   │   └── ⏺ [zo@"
+        } else {
+          "│   │   ├── ⏺ [zo@"
+        });
+        buffer.str(name);
+        buffer.str("] time — ");
+        buffer.str(&self.format_time(*duration));
+        buffer.str(" (");
+        buffer
+          .str(&self.format_percent(self.percentage(*duration, total_secs)));
+        buffer.str("%).");
+        buffer.newline();
+      }
+
+      if self.modules_count > 0 {
+        buffer.str("│   │   └── ⏺ compiled — ");
+        buffer.u32(self.modules_count as u32);
+        buffer.str(" modules.");
+        buffer.newline();
+      }
     }
 
     if let Some(analyzer_time) = self.phase_time("analyzer") {
