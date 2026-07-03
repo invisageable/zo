@@ -38,6 +38,17 @@ fn compile_to_code(source: &str) -> Vec<u8> {
   artifact.code
 }
 
+/// Decode emitted bytes into 32-bit little-endian instruction
+/// words (A64 instructions are fixed-width).
+fn insn_words(code: &[u8]) -> impl Iterator<Item = u32> + '_ {
+  code
+    .as_chunks::<4>()
+    .0
+    .iter()
+    .copied()
+    .map(u32::from_le_bytes)
+}
+
 fn compile_sir(source: &str) -> Vec<Insn> {
   let mut interner = Interner::new();
   let tokenizer = Tokenizer::new(source, &mut interner);
@@ -130,10 +141,7 @@ proptest! {
     );
     let code = compile_to_code(&source);
 
-    let insns: Vec<u32> = code
-      .chunks_exact(4)
-      .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-      .collect();
+    let insns: Vec<u32> = insn_words(&code).collect();
 
     for (i, &insn) in insns.iter().enumerate() {
       if is_bl(insn) && i + 1 < insns.len() {
@@ -305,10 +313,7 @@ proptest! {
     let code = compile_to_code(&source);
 
     // No W-register MOV after any BL.
-    let insns: Vec<u32> = code
-      .chunks_exact(4)
-      .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-      .collect();
+    let insns: Vec<u32> = insn_words(&code).collect();
 
     for (i, &insn) in insns.iter().enumerate() {
       if is_bl(insn) && i + 1 < insns.len() {

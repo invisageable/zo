@@ -150,11 +150,7 @@ fn test_closure_with_call_generates_bl() {
 
   // BL instruction: 0b100101_xxxxxx = 0x94xxxxxx or 0x97xxxxxx.
   // Scan for at least one BL in the generated code.
-  let has_bl = code.chunks_exact(4).any(|chunk| {
-    let insn = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-
-    (insn >> 26) == 0b100101
-  });
+  let has_bl = common::insn_words(&code).any(|insn| (insn >> 26) == 0b100101);
 
   assert!(has_bl, "expected at least one BL instruction");
 }
@@ -174,9 +170,7 @@ fn test_closure_forward_ref_patched() {
 
   // Find BL instructions and check at least one has a
   // negative offset (backward jump to closure).
-  let has_backward_bl = code.chunks_exact(4).any(|chunk| {
-    let insn = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-
+  let has_backward_bl = common::insn_words(&code).any(|insn| {
     if (insn >> 26) == 0b100101 {
       // imm26 is sign-extended.
       let imm26 = insn & 0x03FF_FFFF;
@@ -206,12 +200,9 @@ fn test_closure_float_param_spill() {
 
   // STR Dt, [Xn, #imm]: 1111_1101_00xx (0xFD0x).
   // At least one FP store in the closure prologue.
-  let has_fp_str = code.chunks_exact(4).any(|chunk| {
-    let insn = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-
-    // STR (FP, unsigned offset): top 10 bits = 1111110100.
-    (insn >> 22) == 0b1111110100
-  });
+  // STR (FP, unsigned offset): top 10 bits = 1111110100.
+  let has_fp_str =
+    common::insn_words(&code).any(|insn| (insn >> 22) == 0b1111110100);
 
   assert!(has_fp_str, "expected FP STR for float param spill");
 }
@@ -227,11 +218,8 @@ fun main() {}"#,
   );
 
   // FNEG Dd, Dn — top 22 bits fixed at 0x1E614000, Rn/Rd low.
-  let has_fneg = code.chunks_exact(4).any(|chunk| {
-    let insn = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-
-    (insn & 0xFFFF_FC00) == 0x1E61_4000
-  });
+  let has_fneg =
+    common::insn_words(&code).any(|insn| (insn & 0xFFFF_FC00) == 0x1E61_4000);
 
   assert!(has_fneg, "float negation must emit FNEG");
 }
@@ -244,14 +232,9 @@ fn test_float_field_store_uses_fp_store() {
   // differ only by the field write, so any added FP store is
   // attributable to it — the buggy GP store would add none.
   fn fp_store_count(code: &[u8]) -> usize {
-    code
-      .chunks_exact(4)
-      .filter(|chunk| {
-        let insn = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-
-        // STR (FP, unsigned offset): top 10 bits = 1111110100.
-        (insn >> 22) == 0b1111110100
-      })
+    // STR (FP, unsigned offset): top 10 bits = 1111110100.
+    common::insn_words(code)
+      .filter(|insn| (insn >> 22) == 0b1111110100)
       .count()
   }
 
@@ -336,11 +319,8 @@ fn test_string_index_emits_ldrb() {
   let artifact = codegen.generate(&sir);
 
   // LDRB unsigned-offset: bits [31:22] = 00_11_1001_01.
-  let has_ldrb = artifact.code.chunks_exact(4).any(|c| {
-    let insn = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-
-    (insn >> 22) == 0b0011100101
-  });
+  let has_ldrb =
+    common::insn_words(&artifact.code).any(|insn| (insn >> 22) == 0b0011100101);
 
   assert!(has_ldrb, "expected LDRB instruction for string indexing");
 }
@@ -641,11 +621,8 @@ fun main() {
 }"#,
   );
 
-  let cmp_imm_count = code
-    .chunks_exact(4)
-    .filter(|chunk| {
-      let insn = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-
+  let cmp_imm_count = common::insn_words(&code)
+    .filter(|insn| {
       // 64-bit CMP (immediate): SUBS XZR, Xn, #imm12
       // sf=1, S=1, op=101, 0xF1xx_xxxx with Rd=31.
       (insn & 0xFF00_0000) == 0xF100_0000 && (insn & 0x1F) == 0x1F
@@ -914,9 +891,7 @@ fn test_str_sp_slow_path_does_not_self_clobber() {
   // register and imm12 is zero, the STR self-clobbers — the
   // address SP-add was emitted into the same register the
   // STR is consuming.
-  for chunk in artifact.code.chunks_exact(4) {
-    let insn = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-
+  for insn in common::insn_words(&artifact.code) {
     if (insn >> 22) != 0b1111100100 {
       continue;
     }
@@ -1055,9 +1030,7 @@ fn test_emit_add_sp_offset_uses_dst_not_x16_in_slow_path() {
   // the buggy helper emits `Rm == X16` regardless of `Rd`.
   let mut found_slow_path_add = false;
 
-  for chunk in artifact.code.chunks_exact(4) {
-    let insn = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-
+  for insn in common::insn_words(&artifact.code) {
     let is_add_ext = (insn & 0xFFE0_FC00) == 0x8B20_6000;
 
     if !is_add_ext {
@@ -1123,10 +1096,7 @@ fun main() {
   // BL encoding: bits [31:26] = 100101 → top byte 0x94..0x97.
   // After each BL, the next MOV (if present) must be 64-bit
   // (0xAA0003E0 base), never 32-bit (0x2A0003E0 base).
-  let insns: Vec<u32> = code
-    .chunks_exact(4)
-    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-    .collect();
+  let insns: Vec<u32> = common::insn_words(&code).collect();
 
   for (i, &insn) in insns.iter().enumerate() {
     let is_bl = (insn >> 26) == 0b100101;
@@ -1205,11 +1175,8 @@ fun main() {
 
   // FCVT Sd, Dn (d→s narrow): 0001_1110_0110_0010_0100_00...
   // With d0 source + s0 dest the full word is 0x1E624000.
-  let has_narrow_into_s0 = code.chunks_exact(4).any(|chunk| {
-    let insn = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-
-    insn == 0x1E62_4000
-  });
+  let has_narrow_into_s0 =
+    common::insn_words(&code).any(|insn| insn == 0x1E62_4000);
 
   assert!(
     has_narrow_into_s0,
@@ -1220,11 +1187,8 @@ fun main() {
   // The value must also be loaded from memory (the struct
   // base) into an FP register: LDR Dt (unsigned offset) =
   // 0xFD40_0000, top 10 bits 1111110101.
-  let has_fp_ldr = code.chunks_exact(4).any(|chunk| {
-    let insn = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-
-    (insn >> 22) == 0b1111110101
-  });
+  let has_fp_ldr =
+    common::insn_words(&code).any(|insn| (insn >> 22) == 0b1111110101);
 
   assert!(
     has_fp_ldr,
@@ -1243,11 +1207,8 @@ fn sub_sp_immediates(code: &[u8]) -> Vec<u32> {
   const SUB_SP_SP: u32 = 0xD100_03FF;
   const SUB_SP_SP_MASK: u32 = 0xFFC0_03FF;
 
-  code
-    .chunks_exact(4)
-    .filter_map(|chunk| {
-      let insn = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-
+  common::insn_words(code)
+    .filter_map(|insn| {
       ((insn & SUB_SP_SP_MASK) == SUB_SP_SP).then_some((insn >> 10) & 0xFFF)
     })
     .collect()
@@ -1339,10 +1300,7 @@ fn decode_non_leaf_frames(code: &[u8]) -> Vec<DecodedFrame> {
   const STR_SP: u32 = 0xF900_03E0;
   const STR_SP_MASK: u32 = 0xFFC0_03E0;
 
-  let insns: Vec<u32> = code
-    .chunks_exact(4)
-    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-    .collect();
+  let insns: Vec<u32> = common::insn_words(code).collect();
 
   let mut frames = Vec::new();
   let mut current: Option<DecodedFrame> = None;
