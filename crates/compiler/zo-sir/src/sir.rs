@@ -1644,8 +1644,8 @@ pub enum Insn {
   /// a capturing one `malloc`s. The value flows like any
   /// 8-byte scalar — storable in a local, struct field, or
   /// array row — and is invoked through `CallIndirect`, which
-  /// loads `code_ptr` from `[clos]` and passes `clos` as the
-  /// hidden environment argument (`x0`). Captures are read in
+  /// loads `code_ptr` from the box and passes the box pointer
+  /// as the hidden environment argument (`x0`). Captures are read in
   /// the closure body as loads from `[env + 8 + 8*i]`.
   MakeClosure {
     dst: ValueId,

@@ -323,6 +323,38 @@ const SYM_STATE_ARR_ROW_REMOVE: &str = "_zo_state_arr_row_remove";
 const SYM_STATE_ARR_ROWS_LEN: &str = "_zo_state_arr_rows_len";
 // Element count of a reactive `[]str` slot — `xs.len` in a handler.
 const SYM_STATE_ARR_LEN: &str = "_zo_state_arr_len";
+
+/// The runtime store backing a reactive list slot. `[]Struct` rows
+/// live in `ARR_ROWS_STATE`, `[]str` items in `ARR_STATE`, and every
+/// list-op FFI comes as a per-store pair. Symbol selection lives here
+/// so each op dispatches through one decision point — an op picking
+/// its symbol ad hoc can read the wrong (empty) store and silently
+/// no-op.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReactiveStore {
+  /// `ARR_ROWS_STATE` — serialized `[]Struct` rows.
+  Rows,
+  /// `ARR_STATE` — plain `[]str` items.
+  Strs,
+}
+
+impl ReactiveStore {
+  /// The count-items FFI for this store.
+  fn len_sym(self) -> &'static str {
+    match self {
+      Self::Rows => SYM_STATE_ARR_ROWS_LEN,
+      Self::Strs => SYM_STATE_ARR_LEN,
+    }
+  }
+
+  /// The remove-at-index FFI for this store.
+  fn remove_sym(self) -> &'static str {
+    match self {
+      Self::Rows => SYM_STATE_ARR_ROW_REMOVE,
+      Self::Strs => SYM_STATE_ARR_REMOVE,
+    }
+  }
+}
 // Struct-typed reactive slots (`mut S` mutated via a `mut self`
 // method) live in `STRUCT_STATE`. The get returns the slot's address
 // (the method's receiver); the set seeds the bytes from a by-value
@@ -5567,13 +5599,7 @@ impl<'a> ARM64Gen<'a> {
             self.ensure_runtime_dylib_registered();
             self.emitter.emit_mov_imm(X0, slot as u16);
 
-            // Rows count from the row store, `[]str` from the string
-            // store; the wrong FFI reads the empty store and returns 0.
-            if self.reactive_row_slots.contains(sym) {
-              self.emit_extern_call(SYM_STATE_ARR_ROWS_LEN);
-            } else {
-              self.emit_extern_call(SYM_STATE_ARR_LEN);
-            }
+            self.emit_extern_call(self.reactive_store(sym).len_sym());
 
             if dst_reg != X0 {
               self.emitter.emit_mov_reg(dst_reg, X0);
@@ -5774,11 +5800,7 @@ impl<'a> ARM64Gen<'a> {
 
           self.emitter.emit_mov_imm(X0, slot as u16);
 
-          if self.reactive_row_slots.contains(sym) {
-            self.emit_extern_call(SYM_STATE_ARR_ROW_REMOVE);
-          } else {
-            self.emit_extern_call(SYM_STATE_ARR_REMOVE);
-          }
+          self.emit_extern_call(self.reactive_store(sym).remove_sym());
 
           return;
         }
@@ -6269,7 +6291,8 @@ impl<'a> ARM64Gen<'a> {
       } => {
         // Box a first-class closure as `{ code_ptr, cap_0, … }`. The
         // box pointer IS the closure value; `CallIndirect` loads
-        // `code_ptr` from `[clos]` and passes `clos` as the env.
+        // `code_ptr` from the box and passes the box pointer as the
+        // env.
         if let Some(dst_reg) = self.alloc_reg(*dst) {
           // Spill each capture to a scratch slot BEFORE the malloc.
           // `_malloc` clobbers the caller-saved bank, so a computed
@@ -10882,6 +10905,16 @@ impl<'a> ARM64Gen<'a> {
 
       self.reactive_slots.insert(sym, slot);
       slot
+    }
+  }
+
+  /// The store backing reactive list slot `sym` — the single decision
+  /// point mapping element kind to FFI symbols (see [`ReactiveStore`]).
+  fn reactive_store(&self, sym: &Symbol) -> ReactiveStore {
+    if self.reactive_row_slots.contains(sym) {
+      ReactiveStore::Rows
+    } else {
+      ReactiveStore::Strs
     }
   }
 

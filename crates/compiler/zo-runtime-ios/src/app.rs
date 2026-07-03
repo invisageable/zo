@@ -7,7 +7,7 @@
 //! `UIScreen::mainScreen` / `UIWindow::initWithFrame:`). The Info.plist
 //! `UIApplicationSceneManifest` names `ZoSceneDelegate`.
 
-use zo_runtime_render::aot::{ListViewOp, UpdateReport};
+use zo_runtime_render::aot::{ListViewOp, UpdateReport, ViewDelta};
 use zo_runtime_render::asset::load_image_bytes;
 use zo_runtime_render::layout::{LayoutTree, Rect, collapse_text};
 use zo_runtime_render::render::{EventPayload, EventRegistry, build_event_map};
@@ -626,22 +626,11 @@ impl SceneDelegate {
       }
 
       // The handler mutated `shared` in place. The registry's
-      // report says exactly what happened: a structural rebuild
-      // (list slot written — indices shifted) falls back to the
-      // full diff; otherwise `apply_dirty` patches O(dirty)
-      // placements with no structural scan and no stream clone.
-      let (structural, appended, removed, inserted, moved, list_ops) = {
-        let report = runtime.report.lock().unwrap();
-
-        (
-          report.structural,
-          report.appended,
-          report.removed,
-          report.inserted,
-          report.moved,
-          report.list_ops.clone(),
-        )
-      };
+      // report says exactly what happened: the delta names the one
+      // applicable fast path (or the wholesale rebuild); `InPlace`
+      // means `apply_dirty` patches O(dirty) placements with no
+      // structural scan and no stream clone.
+      let delta = runtime.report.lock().unwrap().delta.clone();
 
       // Radio group exclusivity: a tapped radio takes the filled
       // glyph and clears its same-`name` siblings immediately — a
@@ -659,33 +648,32 @@ impl SceneDelegate {
         return;
       };
 
-      // The push and mid-insert fast paths both build only the new
-      // items' views — existing placements keep their views and just
-      // re-frame. The tree op differs (tail vs positioned splice);
-      // precedence guarantees at most one of the two hints is set.
-      let appended_range = appended.and_then(|block| {
-        let cmds = runtime.shared.lock().unwrap();
-
-        host.tree.append_list_items(block.at, block.count, &cmds)
-      });
-      let inserted_range = inserted.and_then(|block| {
-        let cmds = runtime.shared.lock().unwrap();
-
-        host.tree.insert_list_item(block.at, block.count, &cmds)
-      });
-      let is_append = appended_range.is_some();
-      let built_range = appended_range.or(inserted_range);
-
       // `ZO_UI_TRACE=1` prints the patch path per event so a manual run
       // confirms the incremental path fired, not a silent rebuild.
       let mut ui_path = "patch (apply_dirty in place)";
 
-      let patched = if let Some(new_placements) = built_range {
-        ui_path = if is_append {
-          "list-append (incremental)"
-        } else {
-          "list-insert (incremental)"
-        };
+      // The append and mid-insert fast paths both build only the new
+      // items' views — existing placements keep their views and just
+      // re-frame. The tree op differs (tail vs positioned splice); the
+      // delta is a single variant, so at most one path can fire.
+      let built = {
+        let cmds = runtime.shared.lock().unwrap();
+
+        match &delta {
+          ViewDelta::Appended(block) => host
+            .tree
+            .append_list_items(block.at, block.count, &cmds)
+            .map(|range| (range, "list-append (incremental)")),
+          ViewDelta::Inserted(block) => host
+            .tree
+            .insert_list_item(block.at, block.count, &cmds)
+            .map(|range| (range, "list-insert (incremental)")),
+          _ => None,
+        }
+      };
+
+      let patched = if let Some((new_placements, built_path)) = built {
+        ui_path = built_path;
 
         let cmds = runtime.shared.lock().unwrap().clone();
         let bounds = host.container.bounds();
@@ -721,8 +709,8 @@ impl SceneDelegate {
         // Existing widgets re-frame below via the fast path; no
         // text changed, so the patch list is empty.
         Some(Vec::new())
-      } else if let Some(dropped) = removed
-        .and_then(|block| host.tree.remove_list_item(block.at, block.count))
+      } else if let ViewDelta::Removed(block) = &delta
+        && let Some(dropped) = host.tree.remove_list_item(block.at, block.count)
       {
         ui_path = "list-remove (detach + re-frame)";
 
@@ -735,20 +723,23 @@ impl SceneDelegate {
         host.views.drain(dropped);
 
         Some(Vec::new())
-      } else if moved
-        .and_then(|block| {
-          let cmds = runtime.shared.lock().unwrap();
+      } else if let ViewDelta::Moved(block) = &delta {
+        let cmds = runtime.shared.lock().unwrap();
 
-          host.tree.move_list_item(block, &cmds)
-        })
-        .is_some()
-      {
-        ui_path = "list-move (relocate + re-frame)";
+        if host.tree.move_list_item(*block, &cmds).is_some() {
+          ui_path = "list-move (relocate + re-frame)";
 
-        // The reordered item's view re-frames to its new solved slot
-        // below; no view is created or dropped.
-        Some(Vec::new())
-      } else if !list_ops.is_empty() {
+          // The reordered item's view re-frames to its new solved slot
+          // below; no view is created or dropped.
+          Some(Vec::new())
+        } else {
+          // A declined relocate still renders right: a reorder is
+          // same-length, so its text diffs are in `touched`.
+          let report = runtime.report.lock().unwrap();
+
+          Some(host.tree.apply_dirty(&report.touched, &cmds))
+        }
+      } else if let ViewDelta::MultiEdit(list_ops) = &delta {
         ui_path = "list-multi-edit (replay + re-frame)";
 
         // A length-changing multi-edit: replay the lowered ops in
@@ -759,7 +750,7 @@ impl SceneDelegate {
         let cmds = runtime.shared.lock().unwrap().clone();
         let mut applied = true;
 
-        for op in &list_ops {
+        for op in list_ops {
           match *op {
             ListViewOp::Remove { at, count } => {
               match host.tree.remove_list_item(at, count) {
@@ -819,16 +810,24 @@ impl SceneDelegate {
           }
         }
 
-        if applied { Some(Vec::new()) } else { None }
-      } else if structural {
-        ui_path = "rebuild (full)";
+        if applied {
+          Some(Vec::new())
+        } else {
+          ui_path = "rebuild (full)";
 
-        None
-      } else {
+          None
+        }
+      } else if matches!(delta, ViewDelta::InPlace) {
         let cmds = runtime.shared.lock().unwrap();
         let report = runtime.report.lock().unwrap();
 
         Some(host.tree.apply_dirty(&report.touched, &cmds))
+      } else {
+        // `Rebuild`, or a structural fast path whose tree op declined
+        // above — fall back to the wholesale rebuild.
+        ui_path = "rebuild (full)";
+
+        None
       };
 
       if std::env::var_os("ZO_UI_TRACE").is_some() {

@@ -1748,47 +1748,57 @@ fn state_slot_text(slot: u32, is_str: bool) -> Option<String> {
 pub struct UpdateReport {
   /// Command indices the refresh rewrote in place.
   pub touched: DirtyCommands,
-  /// The refresh replaced the stream wholesale (a list write
-  /// changed the item count), so indices shifted — the view must
-  /// rebuild until it consumes `list_edits`.
-  pub structural: bool,
-  /// Set when the structural change is a pure tail append on the
-  /// template's single list (the push case): the command block
-  /// `[at, at + count)` in the rebuilt stream is new, everything
-  /// before it is unchanged. A view layer can build just those
-  /// items instead of rebuilding.
-  pub appended: Option<AppendedItems>,
-  /// Set when the structural change is a single item removed from the
-  /// template's single list (the pop / remove-one case): the command
-  /// block `[at, at + count)` is gone, everything else is unchanged. A
-  /// view layer drops just those item views instead of rebuilding.
-  pub removed: Option<RemovedItems>,
-  /// Set when the structural change is a single item inserted at a
-  /// non-tail position of the template's single list (the tail case
-  /// is `appended`): the command block `[at, at + count)` is new and
-  /// every later item shifted right by `count`. A view layer inserts
-  /// just those item views instead of rebuilding.
-  pub inserted: Option<InsertedItems>,
-  /// Set when the structural change is a single item reordered within
-  /// the template's single list: its block moved from `from_at` to
-  /// `to_at` and the items between shifted by `count`. A view layer
-  /// relocates just that item's views instead of rebuilding.
-  pub moved: Option<MovedItems>,
-  /// A length-changing multi-edit lowered to an ordered remove/insert
-  /// sequence (empty unless the single-edit hints all declined). A
-  /// view applies these in order — removes, then inserts — instead of
-  /// rebuilding the whole region.
-  pub list_ops: Vec<ListViewOp>,
+  /// The event's structural outcome — which fast path (if any) a
+  /// view applies instead of rebuilding.
+  pub delta: ViewDelta,
   /// Keyed edit script per written list (list index in the
   /// decoded order, edits from [`reconcile_list`]). A
-  /// same-length write reports no structural flag — its regions
-  /// land in `touched` instead.
+  /// same-length write reports [`ViewDelta::InPlace`] — its
+  /// regions land in `touched` instead.
   pub list_edits: Vec<(usize, Vec<ListEdit>)>,
 }
 
+/// The structural outcome of one event's refresh — exactly one
+/// variant per event. A single field (instead of one optional hint
+/// per fast path) makes the paths' mutual exclusion structural:
+/// writing an event's delta atomically replaces the previous one,
+/// so a stale hint can't leak into a later event and re-apply a
+/// dead view op.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ViewDelta {
+  /// In-place refresh: indices did not shift and `touched` carries
+  /// every rewritten command.
+  #[default]
+  InPlace,
+  /// The stream was rebuilt and indices shifted with no applicable
+  /// fast path — the view must rebuild.
+  Rebuild,
+  /// A pure tail append on the edited list (the push case): the
+  /// command block is new, everything before it is unchanged. A
+  /// view builds just those items.
+  Appended(AppendedItems),
+  /// A single item removed (the pop / remove-one case): the command
+  /// block is gone, everything else is unchanged. A view drops just
+  /// those item views.
+  Removed(RemovedItems),
+  /// A single item inserted at a non-tail position (the tail case
+  /// is `Appended`): the command block is new and every later item
+  /// shifted right. A view splices just those item views in.
+  Inserted(InsertedItems),
+  /// A single item reordered within the edited list — same length,
+  /// so `touched` still carries the residual text diffs. A view
+  /// relocates just that item's views; declining the relocate and
+  /// applying `touched` alone is also correct.
+  Moved(MovedItems),
+  /// A length-changing multi-edit lowered to an ordered op
+  /// sequence — removes, then inserts. A view replays the ops
+  /// instead of rebuilding the whole region.
+  MultiEdit(Vec<ListViewOp>),
+}
+
 /// A pure tail append's command block — see
-/// [`UpdateReport::appended`].
-#[derive(Clone, Copy, Debug)]
+/// [`ViewDelta::Appended`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AppendedItems {
   /// First command index of the appended block.
   pub at: usize,
@@ -1796,8 +1806,8 @@ pub struct AppendedItems {
   pub count: usize,
 }
 
-/// A removed item's command block — see [`UpdateReport::removed`].
-#[derive(Clone, Copy, Debug)]
+/// A removed item's command block — see [`ViewDelta::Removed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RemovedItems {
   /// First command index of the removed block, in the pre-removal
   /// stream the view tree still holds.
@@ -1806,8 +1816,8 @@ pub struct RemovedItems {
   pub count: usize,
 }
 
-/// An inserted item's command block — see [`UpdateReport::inserted`].
-#[derive(Clone, Copy, Debug)]
+/// An inserted item's command block — see [`ViewDelta::Inserted`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InsertedItems {
   /// First command index of the inserted block in the post-insert
   /// stream. Every command at or after `at` in the pre-insert stream
@@ -1817,8 +1827,8 @@ pub struct InsertedItems {
   pub count: usize,
 }
 
-/// A moved item's command blocks — see [`UpdateReport::moved`].
-#[derive(Clone, Copy, Debug)]
+/// A moved item's command blocks — see [`ViewDelta::Moved`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MovedItems {
   /// The item's block in the pre-move stream the view tree holds.
   pub from_at: usize,
@@ -2279,81 +2289,57 @@ pub fn build_registry(
           None
         };
 
-        // Single edited-list fast paths: a pure tail append or a single
-        // pop ship a targeted view hint; every other shape rebuilds.
-        report.appended = if let Some((k, cmd_idx)) = edited_list {
-          compute_appended(
-            cmd_idx,
-            lists[k].recipe.len(),
-            keys[k].len(),
-            &edits[0].1,
-          )
-        } else {
-          None
-        };
+        // Single edited-list fast paths, tried in precedence order:
+        // tail append, pop, mid-insert, reorder (each unambiguous only
+        // once the earlier shapes declined), then length-changing
+        // multi-edit. The first hit is this event's delta; no hit
+        // falls to `Rebuild` / `InPlace` after the shape check below.
+        let fast_path = edited_list.and_then(|(k, cmd_idx)| {
+          let stride = lists[k].recipe.len();
+          let script = edits[0].1.as_slice();
 
-        report.removed = if let Some((k, cmd_idx)) = edited_list {
-          compute_removed(cmd_idx, lists[k].recipe.len(), &edits[0].1)
-        } else {
-          None
-        };
+          compute_appended(cmd_idx, stride, keys[k].len(), script)
+            .map(ViewDelta::Appended)
+            .or_else(|| {
+              compute_removed(cmd_idx, stride, script).map(ViewDelta::Removed)
+            })
+            .or_else(|| {
+              compute_inserted(cmd_idx, stride, script).map(ViewDelta::Inserted)
+            })
+            .or_else(|| {
+              compute_moved(cmd_idx, stride, script).map(ViewDelta::Moved)
+            })
+            .or_else(|| {
+              // Multi-edit only when the item count actually changed —
+              // a same-length reorder / reassign rides `touched`.
+              if shape_kept {
+                return None;
+              }
 
-        // Non-tail insert: only when the tail-append and pop paths
-        // both declined, so a single `Insert` is unambiguously mid-list.
-        report.inserted = if let Some((k, cmd_idx)) = edited_list
-          && report.appended.is_none()
-          && report.removed.is_none()
-        {
-          compute_inserted(cmd_idx, lists[k].recipe.len(), &edits[0].1)
-        } else {
-          None
-        };
+              let ops = compute_list_ops(cmd_idx, stride, script);
+              let removes = ops
+                .iter()
+                .filter(|op| matches!(op, ListViewOp::Remove { .. }))
+                .count();
+              let inserts = ops.len() - removes;
 
-        // Reorder: a single same-length `Move`, only when the add /
-        // remove / insert paths all declined.
-        report.moved = if let Some((k, cmd_idx)) = edited_list
-          && report.appended.is_none()
-          && report.removed.is_none()
-          && report.inserted.is_none()
-        {
-          compute_moved(cmd_idx, lists[k].recipe.len(), &edits[0].1)
-        } else {
-          None
-        };
-
-        // Length-changing multi-edit: only when every single-edit
-        // fast path declined and the item count actually changed
-        // (a same-length reorder / reassign rides `touched` instead).
-        report.list_ops = if let Some((k, cmd_idx)) = edited_list
-          && !shape_kept
-          && report.appended.is_none()
-          && report.removed.is_none()
-          && report.inserted.is_none()
-          && report.moved.is_none()
-        {
-          let ops =
-            compute_list_ops(cmd_idx, lists[k].recipe.len(), &edits[0].1);
-          let removes = ops
-            .iter()
-            .filter(|op| matches!(op, ListViewOp::Remove { .. }))
-            .count();
-          let inserts = ops.len() - removes;
-
-          // A full clear-then-refill empties the list mid-sequence, so
-          // an insert has no live neighbour to anchor on — rebuild.
-          if inserts > 0 && removes >= edited_old_len {
-            Vec::new()
-          } else {
-            ops
-          }
-        } else {
-          Vec::new()
-        };
+              // A full clear-then-refill empties the list mid-sequence,
+              // so an insert has no live neighbour to anchor on —
+              // rebuild.
+              if inserts > 0 && removes >= edited_old_len {
+                None
+              } else {
+                Some(ViewDelta::MultiEdit(ops))
+              }
+            })
+        });
 
         report.list_edits = edits;
 
         if shape_kept && rebuilt.len() == cmds.len() {
-          report.structural = false;
+          // Only a same-length delta (a reorder) can hold here; the
+          // text diffs land in `touched` either way.
+          report.delta = fast_path.unwrap_or_default();
           report.touched.clear();
           report.touched.ensure(rebuilt.len());
 
@@ -2363,7 +2349,7 @@ pub fn build_registry(
             }
           }
         } else {
-          report.structural = true;
+          report.delta = fast_path.unwrap_or(ViewDelta::Rebuild);
           report.touched.clear();
         }
 
@@ -2399,15 +2385,9 @@ pub fn build_registry(
 
         let mut report = report.lock().unwrap_or_else(|e| e.into_inner());
 
-        report.structural = false;
-        // Clear every structural hint: a prior event's Some must not
-        // leak into this in-place patch, or the view re-applies a
-        // stale append / remove / insert.
-        report.appended = None;
-        report.removed = None;
-        report.inserted = None;
-        report.moved = None;
-        report.list_ops.clear();
+        // One delta per event: this overwrite is what retires a prior
+        // event's structural hint — nothing stale can survive it.
+        report.delta = ViewDelta::InPlace;
         report.touched = touched;
       }
     });
@@ -3448,7 +3428,11 @@ mod tests {
     // Drop the middle item from the string store.
     zo_state_arr_remove(476, 1);
 
-    assert_eq!(arr_slot_items(476), vec!["a", "c"], "the []str item is gone");
+    assert_eq!(
+      arr_slot_items(476),
+      vec!["a", "c"],
+      "the []str item is gone"
+    );
 
     let mut drained = Vec::new();
 
@@ -3534,7 +3518,11 @@ mod tests {
     {
       let report = report.lock().unwrap_or_else(|e| e.into_inner());
 
-      assert!(report.structural, "a push changes the item count");
+      assert!(
+        matches!(report.delta, ViewDelta::Appended(_)),
+        "a push is a structural tail append, got {:?}",
+        report.delta
+      );
       assert_eq!(
         report.list_edits,
         vec![(0, vec![ListEdit::Insert { to: 2 }])],
