@@ -24,9 +24,14 @@ pub struct SemanticResult {
   pub sir: Sir,
   /// The collections of types [`Annotation`].
   pub annotations: Vec<Annotation>,
-  /// Function definitions from the executor (carries
-  /// return_type_args for ext functions).
+  /// Function definitions THIS module defined (carries
+  /// return_type_args for ext functions). Export extraction
+  /// reads only these.
   pub funs: Vec<FunDef>,
+  /// The imported world segment, untouched — tooling that
+  /// resolves names across the whole scope (LSP) merges it
+  /// with `funs`.
+  pub imported_funs: Vec<FunDef>,
   /// Abstract definitions from the executor.
   pub abstract_defs: HashMap<Symbol, AbstractDef>,
   /// `(Abstract, Type) -> AbstractImpl` registrations from
@@ -182,6 +187,7 @@ impl<'a> Analyzer<'a> {
         sir: Sir::new(),
         annotations: Vec::new(),
         funs: Vec::new(),
+        imported_funs: Vec::new(),
         abstract_defs: HashMap::default(),
         abstract_impls: HashMap::default(),
         generic_bodies: Vec::new(),
@@ -235,6 +241,7 @@ impl<'a> Analyzer<'a> {
       abstract_defs: execute_result.abstract_defs,
       abstract_impls: execute_result.abstract_impls,
       funs: execute_result.funs,
+      imported_funs: execute_result.imported_funs,
       generic_bodies: execute_result.generic_bodies,
       component_bodies: execute_result.component_bodies,
       use_def_map: execute_result.use_def_map,

@@ -62,16 +62,24 @@ impl SymbolIndex {
 
     let SemanticResult {
       funs,
+      imported_funs,
       abstract_defs,
       use_def_map,
       pack_paths,
       ..
     } = semantic;
 
+    // Name resolution walks one table front-to-back; imported
+    // records first, own after — the same order the executor's
+    // `FunIdx` space uses.
+    let mut merged_funs = imported_funs;
+
+    merged_funs.extend(funs);
+
     let state = FileState {
       line_index: LineIndex::new(source),
       tree: parsing.tree,
-      funs,
+      funs: merged_funs,
       abstract_defs,
       use_def_map,
       pack_paths,

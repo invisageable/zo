@@ -55,9 +55,15 @@ pub struct ExecuteOutput {
   pub sir: Sir,
   /// Per-node type annotations, parallel to executed nodes.
   pub annotations: Vec<Annotation>,
-  /// The function table (carries `return_type_args` for ext
-  /// functions).
+  /// The function table THIS module defined (carries
+  /// `return_type_args` for ext functions). Export
+  /// extraction and folding read only these.
   pub funs: Vec<FunDef>,
+  /// The imported world segment, passed back untouched so
+  /// tooling that resolves names across the whole scope
+  /// (LSP hover / goto-def on stdlib symbols) still sees
+  /// every record.
+  pub imported_funs: Vec<FunDef>,
   /// `abstract` interface definitions.
   pub abstract_defs: HashMap<Symbol, AbstractDef>,
   /// `(Abstract, Type) -> AbstractImpl` registrations.
@@ -314,8 +320,17 @@ pub struct Executor<'a> {
   annotations: Vec<Annotation>,
   /// Maps value_stack indices to SIR ValueIds for operands
   sir_values: Vec<ValueId>,
-  /// Function definitions.
+  /// Function definitions THIS module registers (own funs,
+  /// closures, mono instantiations). The `FunIdx` space is
+  /// `imported_funs` first, these after — see [`Self::fun_at`].
   funs: Vec<FunDef>,
+  /// Imported function records — the shared world segment,
+  /// immutable for this module. Their ty ids arrive concrete
+  /// (the defining module resolved them before export) and
+  /// every mutating path targets own records; keeping this
+  /// segment untouched is what lets the driver stop cloning
+  /// the import world per module.
+  imported_funs: Vec<FunDef>,
   /// `Symbol → FunIdx` lookup. Direct array load — no
   /// hashing. Maintained in lockstep with `push_fun`.
   /// Replaces the `funs.iter().find(|f| f.name == sym)`
@@ -1048,6 +1063,7 @@ impl<'a> Executor<'a> {
       annotations: Vec::with_capacity(capacity),
       sir_values: Vec::with_capacity(capacity / 4),
       funs: Vec::with_capacity(capacity / 100), // Estimate function count
+      imported_funs: Vec::new(),
       fun_by_name: DenseMap::new(),
       pack_fun_by_name: HashMap::default(),
       pending_callee_pack: None,
@@ -1316,8 +1332,13 @@ impl<'a> Executor<'a> {
   /// `body_start` values during the main pass (and re-
   /// executed generic instantiations overwrite their stub).
   fn push_or_replace_fun(&mut self, def: FunDef) {
-    if let Some(FunIdx(i)) = self.fun_by_name.get(def.name) {
-      self.funs[i as usize] = def;
+    // An imported name (`fun_at_mut` returns `None`) is
+    // shadowed by pushing an own record — `push_fun` rebinds
+    // `fun_by_name`, and the shared segment stays untouched.
+    if let Some(idx) = self.fun_by_name.get(def.name)
+      && let Some(slot) = self.fun_at_mut(idx)
+    {
+      *slot = def;
     } else {
       self.push_fun(def);
     }
@@ -1610,7 +1631,7 @@ impl<'a> Executor<'a> {
   /// last-write-wins for cross-module collisions, but
   /// qualified resolution bypasses it via the pack key.
   fn push_fun(&mut self, def: FunDef) {
-    let idx = FunIdx(self.funs.len() as u32);
+    let idx = FunIdx(self.imported_funs_len() + self.funs.len() as u32);
     let name = def.name;
     let owning_pack = def.owning_pack;
 
@@ -1626,10 +1647,39 @@ impl<'a> Executor<'a> {
   /// `None` if no function by that name has been pushed.
   /// Direct array load — no hashing.
   fn find_fun(&self, name: Symbol) -> Option<&FunDef> {
-    self
-      .fun_by_name
-      .get(name)
-      .and_then(|FunIdx(i)| self.funs.get(i as usize))
+    self.fun_by_name.get(name).and_then(|idx| self.fun_at(idx))
+  }
+
+  /// The number of imported records leading the `FunIdx` space.
+  fn imported_funs_len(&self) -> u32 {
+    self.imported_funs.len() as u32
+  }
+
+  /// The `FunDef` at `idx`, dispatching on the segment split:
+  /// the imported world sits first, own records after.
+  fn fun_at(&self, FunIdx(i): FunIdx) -> Option<&FunDef> {
+    let imported_len = self.imported_funs_len();
+
+    if i < imported_len {
+      self.imported_funs.get(i as usize)
+    } else {
+      self.funs.get((i - imported_len) as usize)
+    }
+  }
+
+  /// Mutable access to an OWN record — `None` for an imported
+  /// index. The shared segment is immutable; a caller that can
+  /// legitimately reach an imported record must treat `None` as
+  /// "already carried by the export" (its defining module ran
+  /// the same discovery over its own body).
+  fn fun_at_mut(&mut self, FunIdx(i): FunIdx) -> Option<&mut FunDef> {
+    let imported_len = self.imported_funs_len();
+
+    if i < imported_len {
+      None
+    } else {
+      self.funs.get_mut((i - imported_len) as usize)
+    }
   }
 
   /// O(1) membership test — replaces
@@ -1717,7 +1767,7 @@ impl<'a> Executor<'a> {
     self
       .pack_fun_by_name
       .get(&(pack, name))
-      .and_then(|FunIdx(i)| self.funs.get(*i as usize))
+      .and_then(|idx| self.fun_at(*idx))
   }
 
   /// Pack-qualified membership test. Same disambiguation
@@ -2275,7 +2325,7 @@ impl<'a> Executor<'a> {
       }
     }
 
-    self.funs = funs;
+    self.imported_funs = funs;
 
     for (i, v) in vars.into_iter().enumerate() {
       let lit = var_literals.get(i).cloned().flatten();
@@ -2843,7 +2893,10 @@ impl<'a> Executor<'a> {
     // Also resolves ty_ids in `self.funs` so the registered
     // function signatures that `translate_module` consults
     // (when looking up callees for Call emit) agree with
-    // the corresponding `Insn::FunDef` in the stream.
+    // the corresponding `Insn::FunDef` in the stream. Own
+    // records only: imported funs went through this exact
+    // loop in their defining module before export, so their
+    // ids are already concrete.
     //
     // `resolve_id` is O(1) amortized (transitive chase
     // with memoization) and a no-op for already-concrete
@@ -2885,6 +2938,7 @@ impl<'a> Executor<'a> {
       sir: self.sir,
       annotations: self.annotations,
       funs: self.funs,
+      imported_funs: self.imported_funs,
       abstract_defs: self.abstract_defs,
       abstract_impls: self.abstract_impls,
       generic_bodies: self.recorded_generic_bodies,
@@ -9202,8 +9256,8 @@ impl<'a> Executor<'a> {
       if !had_compound
         && !had_assign
         && return_ty_actual != return_ty
-        && let Some(FunIdx(i)) = self.fun_by_name.get(closure_name)
-        && let Some(fd) = self.funs.get_mut(i as usize)
+        && let Some(idx) = self.fun_by_name.get(closure_name)
+        && let Some(fd) = self.fun_at_mut(idx)
       {
         fd.return_ty = return_ty_actual;
         return_ty = return_ty_actual;
@@ -22838,12 +22892,17 @@ impl<'a> Executor<'a> {
       let callee_is_ffi = matches!(func.kind, FunctionKind::Intrinsic);
 
       for (i, arg) in args.iter().enumerate() {
+        // An imported origin (`fun_at_mut` → `None`) already
+        // carries its taint in the exported mask — its defining
+        // module executed this same body; only own records
+        // learn here.
         if callee_is_ffi
           && let Some(&(origin_fn, origin_idx)) =
             self.fn_typed_param_loads.get(arg)
-          && let Some(FunIdx(fi)) = self.fun_by_name.get(origin_fn)
+          && let Some(idx) = self.fun_by_name.get(origin_fn)
+          && let Some(fd) = self.fun_at_mut(idx)
         {
-          self.funs[fi as usize].bare_fn_param_mask |= 1u64 << origin_idx;
+          fd.bare_fn_param_mask |= 1u64 << origin_idx;
         }
 
         let bare = func.bare_fn_param_mask & (1u64 << i) != 0;
@@ -24782,8 +24841,16 @@ impl<'a> Executor<'a> {
       self.funs.retain(|f| f.name != mangled);
       self.fun_by_name.clear();
 
-      for (i, def) in self.funs.iter().enumerate() {
+      for (i, def) in self.imported_funs.iter().enumerate() {
         self.fun_by_name.insert(def.name, FunIdx(i as u32));
+      }
+
+      let imported_len = self.imported_funs_len();
+
+      for (i, def) in self.funs.iter().enumerate() {
+        self
+          .fun_by_name
+          .insert(def.name, FunIdx(imported_len + i as u32));
       }
 
       // Tell the next `execute_fun` to emit the mangled
