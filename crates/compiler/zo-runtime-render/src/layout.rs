@@ -12,6 +12,7 @@
 //! on every platform (swap for a `cosmic-text` shaper when tight
 //! glyph metrics are needed — a separate plan).
 
+use crate::aot::MovedItems;
 use crate::reactive::DirtyCommands;
 
 use zo_ui_protocol::style::{
@@ -112,6 +113,27 @@ pub struct LayoutTree {
   /// The resolved `body` style — the root container's backdrop
   /// (`background-image` / `background`) when the program declares one.
   root_style: ComputedStyle,
+}
+
+/// One list item to splice into a live [`LayoutTree`]: the command
+/// range to read, the placement + list node to clone shape from, and
+/// where in the list it lands. Shared by the tail-append and mid-list
+/// insert fast paths.
+struct ItemSplice<'a> {
+  /// First command of the item (its container `Element`).
+  cursor: usize,
+  /// One past the last command the splice may read.
+  end: usize,
+  /// The post-splice command stream the new item is read from.
+  commands: &'a [UiCommand],
+  /// Placement whose resolved shape the new item clones.
+  anchor: usize,
+  /// The list container the new item attaches under.
+  list_node: NodeId,
+  /// The Taffy style cloned onto the new item's container.
+  item_style: &'a TaffyStyle,
+  /// Child index within `list_node` — `None` appends at the tail.
+  child_index: Option<usize>,
 }
 
 impl LayoutTree {
@@ -284,16 +306,108 @@ impl LayoutTree {
     changed
   }
 
+  /// Build one recipe item's Taffy subtree from `commands[cursor..end)`,
+  /// clone `anchor`'s placement shape into the parallel side tables,
+  /// and attach the item under `list_node` — at `child_index`
+  /// (mid-list insert) or the end (`None`, tail append). Recipe items
+  /// are homogeneous, so cloning the anchor's container style and leaf
+  /// style rows is exact. Returns the cursor past the item, or `None`
+  /// when the item is deeper than the two-node shape the fast path
+  /// mirrors (the caller then rebuilds).
+  fn splice_list_item(&mut self, splice: ItemSplice<'_>) -> Option<usize> {
+    let ItemSplice {
+      cursor,
+      end,
+      commands,
+      anchor,
+      list_node,
+      item_style,
+      child_index,
+    } = splice;
+
+    // Each item group: a container Element, its text content, its
+    // EndElement. Anything deeper than the anchor's two-node shape
+    // bails to the rebuild.
+    let UiCommand::Element { tag, .. } = &commands[cursor] else {
+      return None;
+    };
+
+    if is_leaf_tag(tag) {
+      return None;
+    }
+
+    // The text content up to the matching EndElement.
+    let text = collapse_text(commands, cursor + 1);
+    let text_idx = cursor + 1;
+    let mut depth = 1usize;
+    let mut cursor = cursor + 1;
+
+    while cursor < end && depth > 0 {
+      match &commands[cursor] {
+        UiCommand::Element {
+          self_closing: false,
+          ..
+        } => return None,
+        UiCommand::EndElement => depth -= 1,
+        _ => {}
+      }
+
+      cursor += 1;
+    }
+
+    let style = self.styles[anchor];
+    let leaf = Leaf {
+      text: text.clone(),
+      style,
+    };
+    let taffy_leaf_style = TaffyStyle {
+      margin: edges_to_margin(&style),
+      size: TaffySize {
+        width: Dimension::auto(),
+        height: Dimension::auto(),
+      },
+      ..Default::default()
+    };
+
+    let leaf_node = self
+      .tree
+      .new_leaf_with_context(taffy_leaf_style, leaf)
+      .expect("taffy leaf");
+    let item_node = self
+      .tree
+      .new_with_children(item_style.clone(), &[leaf_node])
+      .expect("taffy item");
+
+    match child_index {
+      Some(index) => self
+        .tree
+        .insert_child_at_index(list_node, index, item_node)
+        .expect("taffy insert child"),
+      None => self
+        .tree
+        .add_child(list_node, item_node)
+        .expect("taffy child"),
+    }
+
+    self.cmd_index.push(text_idx);
+    self.nodes.push(leaf_node);
+    self.styles.push(style);
+    self.authors.push(self.authors[anchor]);
+    self.interactions.push(self.interactions[anchor].clone());
+    self.parents.push(self.parents[anchor]);
+    self.texts.push(text);
+
+    Some(cursor)
+  }
+
   /// Append a list's tail items without rebuilding the tree — the
   /// push fast path. Each new item clones the ANCHOR item's shape
-  /// (the last existing item): its container node's Taffy style
-  /// and its text leaf's resolved style rows — recipe items are
-  /// homogeneous, so the clone is exact. Placements after the
-  /// splice shift their command indices; `source` splices the new
-  /// commands in. Returns the new placement indices, or `None`
-  /// when the shape disqualifies the fast path (no existing item
-  /// to anchor on, or an item too deep to mirror) — the caller
-  /// falls back to a full rebuild.
+  /// (the last existing item): its container node's Taffy style and
+  /// its text leaf's resolved style rows. Placements after the splice
+  /// shift their command indices; `source` splices the new commands
+  /// in. Returns the new placement indices, or `None` when the shape
+  /// disqualifies the fast path (no existing item to anchor on, or an
+  /// item too deep to mirror) — the caller falls back to a rebuild.
   pub fn append_list_items(
     &mut self,
     at: usize,
@@ -323,78 +437,286 @@ impl LayoutTree {
     let mut cursor = at;
 
     while cursor < at + added {
-      // Each item group: a container Element, its text content,
-      // its EndElement. Anything deeper than the anchor's
-      // two-node shape bails to the rebuild.
-      let UiCommand::Element { tag, .. } = &commands[cursor] else {
-        return None;
-      };
-
-      if is_leaf_tag(tag) {
-        return None;
-      }
-
-      // The text content up to the matching EndElement.
-      let text = collapse_text(commands, cursor + 1);
-      let text_idx = cursor + 1;
-
-      let mut depth = 1usize;
-
-      cursor += 1;
-
-      while cursor < at + added && depth > 0 {
-        match &commands[cursor] {
-          UiCommand::Element {
-            self_closing: false,
-            ..
-          } => return None,
-          UiCommand::EndElement => depth -= 1,
-          _ => {}
-        }
-
-        cursor += 1;
-      }
-
-      let style = self.styles[anchor];
-      let leaf = Leaf {
-        text: text.clone(),
-        style,
-      };
-
-      let taffy_leaf_style = TaffyStyle {
-        margin: edges_to_margin(&style),
-        size: TaffySize {
-          width: Dimension::auto(),
-          height: Dimension::auto(),
-        },
-        ..Default::default()
-      };
-
-      let leaf_node = self
-        .tree
-        .new_leaf_with_context(taffy_leaf_style, leaf)
-        .expect("taffy leaf");
-      let item_node = self
-        .tree
-        .new_with_children(item_style.clone(), &[leaf_node])
-        .expect("taffy item");
-
-      self
-        .tree
-        .add_child(list_node, item_node)
-        .expect("taffy child");
-      self.cmd_index.push(text_idx);
-      self.nodes.push(leaf_node);
-      self.styles.push(style);
-      self.authors.push(self.authors[anchor]);
-      self.interactions.push(self.interactions[anchor].clone());
-      self.parents.push(self.parents[anchor]);
-      self.texts.push(text);
+      cursor = self.splice_list_item(ItemSplice {
+        cursor,
+        end: at + added,
+        commands,
+        anchor,
+        list_node,
+        item_style: &item_style,
+        child_index: None,
+      })?;
     }
 
     self
       .source
       .splice(at..at, commands[at..at + added].iter().cloned());
+
+    Some(first_new..self.cmd_index.len())
+  }
+
+  /// Drop a list's removed items without rebuilding the tree — the
+  /// inverse of `append_list_items`. Detaches each removed item's
+  /// Taffy subtree (the placed leaf's parent is the item container),
+  /// drops its parallel side-table rows, shifts downstream command
+  /// indices back over the gap, and splices the removed commands out of
+  /// `source`. `at`/`removed` are command-space, mirroring
+  /// `append_list_items`. Returns the dropped placement range so the
+  /// view layer detaches exactly those item views; `None` when nothing
+  /// is placed in the range (the caller rebuilds).
+  pub fn remove_list_item(
+    &mut self,
+    at: usize,
+    removed: usize,
+  ) -> Option<std::ops::Range<usize>> {
+    let first = self.cmd_index.partition_point(|&idx| idx < at);
+    let end = self.cmd_index.partition_point(|&idx| idx < at + removed);
+
+    if first == end {
+      return None;
+    }
+
+    // Detach each item's subtree bottom-up: the placed leaf first, then
+    // its item container — Taffy's `remove` detaches a node from its
+    // parent but leaves children as roots, so both must go.
+    for placement in first..end {
+      let leaf = self.nodes[placement];
+      let item = self.tree.parent(leaf);
+
+      self.tree.remove(leaf).expect("taffy remove leaf");
+
+      if let Some(item) = item {
+        self.tree.remove(item).expect("taffy remove item");
+      }
+    }
+
+    self.cmd_index.drain(first..end);
+    self.nodes.drain(first..end);
+    self.styles.drain(first..end);
+    self.authors.drain(first..end);
+    self.interactions.drain(first..end);
+    self.parents.drain(first..end);
+    self.texts.drain(first..end);
+
+    for idx in self.cmd_index.iter_mut() {
+      if *idx >= at + removed {
+        *idx -= removed;
+      }
+    }
+
+    // `parents` holds placement indices (a glass/backdrop container per
+    // leaf); the drain shifted every placement after the gap down by
+    // `end - first`, so a parent pointing past it must follow.
+    let shift = end - first;
+
+    for parent in self.parents.iter_mut() {
+      if let Some(p) = parent
+        && *p >= end
+      {
+        *p -= shift;
+      }
+    }
+
+    let take = (at + removed).min(self.source.len());
+
+    if at < take {
+      self.source.splice(at..take, std::iter::empty());
+    }
+
+    Some(first..end)
+  }
+
+  /// Insert a list item without rebuilding the tree — the mid-list
+  /// counterpart of `append_list_items` (which handles the tail). The
+  /// new item clones the shape of the item currently at the insert
+  /// point (the one that shifts right) and splices its container into
+  /// the list at that child index so it lays out in place. Placements
+  /// at/after the splice shift their command indices up; `source`
+  /// splices the new commands in. Returns the new placement range, or
+  /// `None` when nothing is placed at the insert point (the caller
+  /// rebuilds). New placements are pushed to the array tail (like
+  /// `append_list_items`), so no side-table position shifts — only
+  /// command indices move.
+  pub fn insert_list_item(
+    &mut self,
+    at: usize,
+    added: usize,
+    commands: &[UiCommand],
+  ) -> Option<std::ops::Range<usize>> {
+    // The anchor: the item at the insert point — its text leaf is the
+    // placement with the smallest command index >= `at`. Chosen by
+    // value (not array order), so a prior append's unsorted
+    // `cmd_index` can't mispick it.
+    let anchor = (0..self.cmd_index.len())
+      .filter(|&i| self.cmd_index[i] >= at)
+      .min_by_key(|&i| self.cmd_index[i])?;
+
+    let anchor_item = self.tree.parent(self.nodes[anchor])?;
+    let list_node = self.tree.parent(anchor_item)?;
+    let item_style = self.tree.style(anchor_item).ok()?.clone();
+
+    // The new item lands before the anchor in the list's children, so
+    // the anchor and its followers shift one slot right.
+    let siblings = self.tree.children(list_node).ok()?;
+    let child_index = siblings.iter().position(|&c| c == anchor_item)?;
+
+    for idx in self.cmd_index.iter_mut() {
+      if *idx >= at {
+        *idx += added;
+      }
+    }
+
+    let first_new = self.cmd_index.len();
+    let mut cursor = at;
+    let mut placed = 0usize;
+
+    while cursor < at + added {
+      cursor = self.splice_list_item(ItemSplice {
+        cursor,
+        end: at + added,
+        commands,
+        anchor,
+        list_node,
+        item_style: &item_style,
+        child_index: Some(child_index + placed),
+      })?;
+      placed += 1;
+    }
+
+    self
+      .source
+      .splice(at..at, commands[at..at + added].iter().cloned());
+
+    Some(first_new..self.cmd_index.len())
+  }
+
+  /// Reorder a list item without rebuilding the tree — relocate its
+  /// container among the list's children and remap the shifted command
+  /// indices, keeping every view (and its state) alive. `block` is the
+  /// item's old and new command blocks; `commands` the post-move stream
+  /// the `source` mirror tracks. Returns `Some(())` on the fast path,
+  /// `None` when the item isn't placed (the caller rebuilds).
+  pub fn move_list_item(
+    &mut self,
+    block: MovedItems,
+    commands: &[UiCommand],
+  ) -> Option<()> {
+    let MovedItems {
+      from_at,
+      to_at,
+      count,
+    } = block;
+
+    if from_at == to_at {
+      return Some(());
+    }
+
+    // The moved item's placement: the leaf whose command sits in the
+    // old block.
+    let moved = (0..self.cmd_index.len()).find(|&i| {
+      self.cmd_index[i] >= from_at && self.cmd_index[i] < from_at + count
+    })?;
+    let item = self.tree.parent(self.nodes[moved])?;
+    let list_node = self.tree.parent(item)?;
+    let siblings = self.tree.children(list_node).ok()?;
+    let cur = siblings.iter().position(|&c| c == item)?;
+
+    // Item-index shift = (to - from); relocate the container that many
+    // slots, clamped into the list.
+    let step = (to_at as isize - from_at as isize) / count as isize;
+    let target = (cur as isize + step).max(0) as usize;
+    let target = target.min(siblings.len().saturating_sub(1));
+
+    self.tree.remove_child(list_node, item).ok()?;
+    self
+      .tree
+      .insert_child_at_index(list_node, target, item)
+      .ok()?;
+
+    // Remap command indices: the moved block by (to - from); the items
+    // it passed by ∓count.
+    let delta = to_at as isize - from_at as isize;
+
+    for idx in self.cmd_index.iter_mut() {
+      let cmd = *idx;
+
+      if cmd >= from_at && cmd < from_at + count {
+        *idx = (cmd as isize + delta) as usize;
+      } else if from_at < to_at && cmd >= from_at + count && cmd < to_at + count
+      {
+        *idx = cmd - count;
+      } else if from_at > to_at && cmd >= to_at && cmd < from_at {
+        *idx = cmd + count;
+      }
+    }
+
+    // Keep `source` in step with the reordered stream for the next diff.
+    if self.source.len() == commands.len() {
+      self.source.clone_from_slice(commands);
+    }
+
+    Some(())
+  }
+
+  /// Insert a list item at its `index`-th position without rebuilding —
+  /// the multi-edit counterpart of `insert_list_item`, robust to any
+  /// position. Anchors on the item currently before the target (the
+  /// `index - 1`th, insert after) or the current first item (`index`
+  /// 0, insert before) so a mid, tail, or front insert all ride one
+  /// path; the shape clones from that live neighbour. `at` is the new
+  /// item's command block, `commands` the post-insert stream. Returns
+  /// the new placement range, or `None` when no neighbour is placed
+  /// (an empty list — the caller rebuilds).
+  pub fn insert_list_item_general(
+    &mut self,
+    at: usize,
+    count: usize,
+    index: usize,
+    commands: &[UiCommand],
+  ) -> Option<std::ops::Range<usize>> {
+    // Anchor: the preceding item's leaf (its command block is
+    // `[at - count, at)`) for a mid/tail insert, or the current first
+    // item's (`[at, at + count)`) for a front insert. Exactly one
+    // placement falls in the span, so array order doesn't matter.
+    let anchor = if index > 0 {
+      let lo = at.saturating_sub(count);
+
+      self.cmd_index.iter().position(|&i| i >= lo && i < at)?
+    } else {
+      self
+        .cmd_index
+        .iter()
+        .position(|&i| i >= at && i < at + count)?
+    };
+
+    let anchor_item = self.tree.parent(self.nodes[anchor])?;
+    let list_node = self.tree.parent(anchor_item)?;
+    let item_style = self.tree.style(anchor_item).ok()?.clone();
+
+    for idx in self.cmd_index.iter_mut() {
+      if *idx >= at {
+        *idx += count;
+      }
+    }
+
+    let first_new = self.cmd_index.len();
+    let mut cursor = at;
+
+    while cursor < at + count {
+      cursor = self.splice_list_item(ItemSplice {
+        cursor,
+        end: at + count,
+        commands,
+        anchor,
+        list_node,
+        item_style: &item_style,
+        child_index: Some(index),
+      })?;
+    }
+
+    self
+      .source
+      .splice(at..at, commands[at..at + count].iter().cloned());
 
     Some(first_new..self.cmd_index.len())
   }
@@ -1782,5 +2104,279 @@ mod append_list_items_tests {
     patched.splice(1..1, li("a"));
 
     assert!(tree.append_list_items(1, 3, &patched).is_none());
+  }
+
+  #[test]
+  fn remove_drops_one_placement_and_shifts_downstream() {
+    // <ul><li>a</li><li>b</li></ul><button>go</button> — drop "a".
+    let commands = list_stream();
+    let mut tree = LayoutTree::build(&commands);
+
+    tree.solve((320.0, 480.0));
+
+    let placements_before = tree.cmd_index.len();
+    let button_before = *tree.cmd_index.last().unwrap();
+
+    // `<li>a</li>` occupies commands [1, 4).
+    let range = tree
+      .remove_list_item(1, 3)
+      .expect("remove rides the fast path");
+
+    assert_eq!(range.len(), 1, "one placement removed");
+    assert_eq!(tree.cmd_index.len(), placements_before - 1);
+    assert!(!tree.texts.iter().any(|t| t == "a"), "\"a\" is gone");
+    assert!(tree.texts.iter().any(|t| t == "b"));
+
+    // The button placement shifted back by the removed stride.
+    let button_after = *tree.cmd_index.last().unwrap();
+
+    assert_eq!(button_after, button_before - 3);
+
+    // The remaining leaves still measure into geometry.
+    let rects = tree.solve((320.0, 480.0));
+
+    assert_eq!(rects.len(), placements_before - 1);
+  }
+
+  #[test]
+  fn remove_outside_any_placement_falls_back() {
+    // A command range with no placed leaf in it — the caller rebuilds.
+    let commands = list_stream();
+    let mut tree = LayoutTree::build(&commands);
+
+    tree.solve((320.0, 480.0));
+
+    // The `</ul>` at index 7 holds no placement.
+    assert!(tree.remove_list_item(7, 1).is_none());
+  }
+
+  #[test]
+  fn insert_adds_one_placement_between_items() {
+    // <ul><li>a</li><li>b</li></ul><button>go</button> — insert "c"
+    // before "b" (item b's `<li>` is at command 4).
+    let commands = list_stream();
+    let mut tree = LayoutTree::build(&commands);
+
+    tree.solve((320.0, 480.0));
+
+    let placements_before = tree.cmd_index.len();
+    let button = tree.texts.iter().position(|t| t == "go").unwrap();
+    let button_cmd_before = tree.cmd_index[button];
+
+    let mut patched = commands.clone();
+
+    patched.splice(4..4, li("c"));
+
+    let range = tree
+      .insert_list_item(4, 3, &patched)
+      .expect("mid insert rides the fast path");
+
+    assert_eq!(range.len(), 1, "one new leaf placement");
+    assert_eq!(tree.cmd_index.len(), placements_before + 1);
+    assert!(tree.texts.iter().any(|t| t == "c"), "\"c\" was inserted");
+    assert!(tree.texts.iter().any(|t| t == "a"));
+    assert!(tree.texts.iter().any(|t| t == "b"));
+
+    // Downstream command indices shifted up by the spliced stride.
+    assert_eq!(tree.cmd_index[button], button_cmd_before + 3);
+
+    // The inserted container lands between a's and b's in the list —
+    // the mid-insert distinction from a tail append.
+    let item_of = |t: &str| {
+      let leaf = tree.nodes[tree.texts.iter().position(|x| x == t).unwrap()];
+
+      tree.tree.parent(leaf).unwrap()
+    };
+    let item_a = item_of("a");
+    let list = tree.tree.parent(item_a).unwrap();
+    let kids = tree.tree.children(list).unwrap();
+    let pos = |item| kids.iter().position(|&k| k == item).unwrap();
+
+    assert_eq!(pos(item_of("c")), pos(item_a) + 1, "c sits right after a");
+    assert_eq!(pos(item_of("b")), pos(item_a) + 2, "b shifted after c");
+
+    // The new leaf measures into geometry on the next solve.
+    let rects = tree.solve((320.0, 480.0));
+
+    assert_eq!(rects.len(), placements_before + 1);
+  }
+
+  #[test]
+  fn move_reorders_item_and_remaps_indices() {
+    // <ul><li>a</li><li>b</li></ul><button>go</button> — move b (block
+    // at command 4) to the front: from_at=4 > to_at=1.
+    let commands = list_stream();
+    let mut tree = LayoutTree::build(&commands);
+
+    tree.solve((320.0, 480.0));
+
+    let placements_before = tree.cmd_index.len();
+
+    // The post-move stream: b then a.
+    let mut moved_stream = vec![UiCommand::Element {
+      tag: ElementTag::Ul,
+      attrs: vec![],
+      self_closing: false,
+    }];
+
+    moved_stream.extend(li("b"));
+    moved_stream.extend(li("a"));
+    moved_stream.push(UiCommand::EndElement);
+    moved_stream.push(UiCommand::Element {
+      tag: ElementTag::Button,
+      attrs: vec![],
+      self_closing: false,
+    });
+    moved_stream.push(UiCommand::Text("go".into()));
+    moved_stream.push(UiCommand::EndElement);
+
+    tree
+      .move_list_item(
+        MovedItems {
+          from_at: 4,
+          to_at: 1,
+          count: 3,
+        },
+        &moved_stream,
+      )
+      .expect("reorder rides the fast path");
+
+    // No placement created or dropped — the same views, relocated.
+    assert_eq!(tree.cmd_index.len(), placements_before);
+
+    // b's container now precedes a's in the list children.
+    let item_of = |t: &str| {
+      let leaf = tree.nodes[tree.texts.iter().position(|x| x == t).unwrap()];
+
+      tree.tree.parent(leaf).unwrap()
+    };
+    let item_a = item_of("a");
+    let list = tree.tree.parent(item_a).unwrap();
+    let kids = tree.tree.children(list).unwrap();
+    let pos = |item| kids.iter().position(|&k| k == item).unwrap();
+
+    assert_eq!(pos(item_of("b")), 0, "b moved to the front");
+    assert_eq!(pos(item_a), 1, "a shifted after b");
+
+    // b's leaf command remapped to the first item's text slot, a's
+    // shifted back to the second.
+    let cmd_of =
+      |t: &str| tree.cmd_index[tree.texts.iter().position(|x| x == t).unwrap()];
+
+    assert_eq!(cmd_of("b"), 2, "b's text now at the first item");
+    assert_eq!(cmd_of("a"), 5, "a's text shifted to the second item");
+
+    // Geometry still solves for every placement.
+    let rects = tree.solve((320.0, 480.0));
+
+    assert_eq!(rects.len(), placements_before);
+  }
+
+  #[test]
+  fn general_multi_edit_replay_matches_rebuild() {
+    use crate::aot::{ListViewOp, compute_list_ops};
+    use crate::reactive::ListEdit;
+
+    let ul = || UiCommand::Element {
+      tag: ElementTag::Ul,
+      attrs: vec![],
+      self_closing: false,
+    };
+
+    // <ul>a b</ul> → remove b, insert c and d → <ul>a c d</ul>
+    // (a mixed length-changing script: one remove, two inserts).
+    let mut old = vec![ul()];
+    old.extend(li("a"));
+    old.extend(li("b"));
+    old.push(UiCommand::EndElement);
+
+    let mut new = vec![ul()];
+    new.extend(li("a"));
+    new.extend(li("c"));
+    new.extend(li("d"));
+    new.push(UiCommand::EndElement);
+
+    let mut tree = LayoutTree::build(&old);
+
+    tree.solve((320.0, 480.0));
+
+    let ops = compute_list_ops(
+      1,
+      3,
+      &[
+        ListEdit::Remove { from: 1 },
+        ListEdit::Insert { to: 1 },
+        ListEdit::Insert { to: 2 },
+      ],
+    );
+
+    for op in &ops {
+      match *op {
+        ListViewOp::Remove { at, count } => {
+          tree.remove_list_item(at, count).expect("remove applies");
+        }
+        ListViewOp::Insert { at, count, index } => {
+          tree
+            .insert_list_item_general(at, count, index, &new)
+            .expect("insert applies");
+        }
+      }
+    }
+
+    // The whole chain — script → ops → replayed splices (remove +
+    // general insert) — lands the stream where a rebuild would.
+    assert_eq!(tree.source, new, "source matches the rebuilt stream");
+    assert!(tree.texts.iter().any(|t| t == "c"), "c inserted");
+    assert!(tree.texts.iter().any(|t| t == "d"), "d inserted");
+    assert!(!tree.texts.iter().any(|t| t == "b"), "b removed");
+
+    let rects = tree.solve((320.0, 480.0));
+
+    assert_eq!(rects.len(), 3, "three items after the edit");
+  }
+
+  /// §6 headline: mutating one of N items is O(dirty), not O(N). The
+  /// view work — `apply_dirty`'s returned repaint set — is exactly one
+  /// placement whether the list holds 10 items or 1000.
+  #[test]
+  fn apply_dirty_view_work_is_one_placement_regardless_of_n() {
+    for n in [10usize, 100, 1000] {
+      // N `<p>i</p>` labels: element, text leaf, end — per item.
+      let mut commands = Vec::with_capacity(n * 3);
+
+      for i in 0..n {
+        commands.push(UiCommand::Element {
+          tag: ElementTag::P,
+          attrs: vec![],
+          self_closing: false,
+        });
+        commands.push(UiCommand::Text(i.to_string()));
+        commands.push(UiCommand::EndElement);
+      }
+
+      let mut tree = LayoutTree::build(&commands);
+
+      tree.solve((400.0, 800.0));
+
+      // Change the middle label's text only.
+      let mid_text = (n / 2) * 3 + 1;
+      let mut changed = commands.clone();
+
+      changed[mid_text] = UiCommand::Text("changed".into());
+
+      let mut dirty = DirtyCommands::with_capacity(commands.len());
+
+      dirty.mark(mid_text as u32);
+
+      let touched = tree.apply_dirty(&dirty, &changed);
+
+      assert_eq!(
+        touched.len(),
+        1,
+        "one repaint for N={n}, got {}",
+        touched.len()
+      );
+      assert_eq!(touched[0].1, "changed");
+    }
   }
 }

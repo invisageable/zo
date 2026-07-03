@@ -348,6 +348,9 @@ fn bind_params(
         .iter()
         .position(|sym| sym == name)
         .and_then(|i| args.get(i).copied()),
+      // A capture reads from the closure environment, not from
+      // an inlined argument — nothing to substitute.
+      LoadSource::Capture(_) => None,
     };
 
     if let Some(arg) = arg {

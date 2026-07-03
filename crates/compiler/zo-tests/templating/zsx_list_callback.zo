@@ -1,0 +1,23 @@
+-- test-build-pass: a component callback prop in a reactive list — each
+-- row's button dispatches the (parent-capturing) handler.
+
+struct Todo { task: str }
+
+fun todo(task: str, on_step: Fn() -> unit) -> </> {
+  return <li>{task}<button @click={on_step}>+</button></li>;
+}
+
+fun main() {
+  mut todos: []Todo = [];
+  mut count: int = 0;
+
+  imu page ::= <>
+    <button @click={fn() => todos.push(Todo { task = "wash" })}>add</button>
+    <span>{count}</span>
+    <ul>{todos.map(fn(t) =>
+      <todo task={t.task} on_step={fn() => count += 1}></todo>
+    )}</ul>
+  </>;
+
+  #render page;
+}

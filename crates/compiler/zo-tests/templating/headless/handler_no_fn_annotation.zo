@@ -1,0 +1,43 @@
+-- tests-headless-pass: a callback with NO `: Fn()` annotation still
+-- drives reactive state. `inc` captures nothing and mutates `count`
+-- through its cell because a closure writes it — a type annotation no
+-- longer changes capture semantics (0 -> 1 -> 2).
+
+load core::zsx::*;
+
+fun main() {
+  mut count: int = 0;
+
+  imu inc := fn() => count += 1;
+
+  imu app: </> ::= <>
+    <button @click={inc}>+</button>
+    {count}
+  </>;
+
+  #render app;
+}
+
+-- SCRIPT: click:0: ; click:0:
+-- EXPECTED RENDER:
+-- @@ZO_HEADLESS_STEP 0
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT +
+-- /ELEM
+-- TEXT 0
+-- @@ZO_HEADLESS_END 0
+-- @@ZO_HEADLESS_STEP 1
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT +
+-- /ELEM
+-- TEXT 1
+-- @@ZO_HEADLESS_END 1
+-- @@ZO_HEADLESS_STEP 2
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT +
+-- /ELEM
+-- TEXT 2
+-- @@ZO_HEADLESS_END 2

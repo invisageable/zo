@@ -1,0 +1,33 @@
+-- tests-headless-pass: a non-empty seeded reactive `[]Struct` list
+-- renders each row's fields on the first frame. The seed unrolls one
+-- runtime-row push per element, dereferencing each element's struct
+-- pointer to read its fields.
+
+load core::zsx::*;
+
+struct Item {
+  label: str,
+}
+
+fun main() {
+  mut items: []Item = [
+    Item { label = "a" },
+    Item { label = "b" },
+  ];
+
+  imu app: </> ::= <ul>{items.map(fn(item) => <li>{item.label}</li>)}</ul>;
+
+  #render app;
+}
+
+-- EXPECTED RENDER:
+-- @@ZO_HEADLESS_STEP 0
+-- ELEM Ul
+-- ELEM Li
+-- TEXT a
+-- /ELEM
+-- ELEM Li
+-- TEXT b
+-- /ELEM
+-- /ELEM
+-- @@ZO_HEADLESS_END 0

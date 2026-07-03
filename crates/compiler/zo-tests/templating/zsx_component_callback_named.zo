@@ -1,0 +1,33 @@
+-- test-build-pass: a callback passed to a component BY NAME — a
+-- top-level `fun` and a named `Fn`-typed closure, not an inline
+-- `fn() => …`. Before, a by-name reference stringified to an empty
+-- handler (a dead no-op); now it resolves to the real dispatchable
+-- function, exactly like the inline form.
+
+fun stepper(on_step: Fn() -> unit) -> </> {
+  return <div>
+    <button @click={on_step}>step</button>
+  </div>;
+}
+
+-- A top-level function as the callback.
+fun reset() {
+  showln("reset");
+}
+
+fun main() {
+  mut count: int = 0;
+
+  -- A named closure capturing reactive parent state. Declared
+  -- `Fn() -> unit`, so the reactive write routes through the state
+  -- cell and the closure stays a bare, dispatchable handler.
+  imu bump: Fn() -> unit = fn() => count += 1;
+
+  imu page: </> ::= <div>
+    <span>{count}</span>
+    <stepper on_step={bump} />
+    <stepper on_step={reset} />
+  </div>;
+
+  #render page;
+}

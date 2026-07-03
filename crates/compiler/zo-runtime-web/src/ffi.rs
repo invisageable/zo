@@ -12,8 +12,9 @@ use crate::runtime::Runtime;
 
 use zo_runtime_render::aot::{
   RebuildInputs, RegistryInputs, SendPtr, UpdateReport, ZoRuntimeContext,
-  build_registry, decode_attr_bindings, decode_conditional_bindings,
-  decode_list_bindings, decode_template, rebuild_with_regions,
+  build_registry, decode_attr_bindings, decode_computed_bindings,
+  decode_conditional_bindings, decode_list_bindings, decode_template,
+  rebuild_with_regions,
 };
 use zo_runtime_render::render::RuntimeConfig;
 
@@ -56,6 +57,7 @@ pub unsafe extern "C" fn zo_run_web(ctx: *const ZoRuntimeContext) {
   let lists = unsafe { decode_list_bindings(ctx_ref) };
   let attrs = unsafe { decode_attr_bindings(ctx_ref) };
   let conditionals = unsafe { decode_conditional_bindings(ctx_ref) };
+  let computed = unsafe { decode_computed_bindings(ctx_ref) };
 
   // Initial frame: bake every `mut`'s value into its `Text`, apply
   // attribute bindings, and splice each list's initial items over its
@@ -69,13 +71,16 @@ pub unsafe extern "C" fn zo_run_web(ctx: *const ZoRuntimeContext) {
       attrs: &attrs,
       lists: &lists,
       conditionals: &conditionals,
+      computed: &computed,
     })
   };
 
   let shared = Arc::new(Mutex::new(initial));
+  let report = Arc::new(Mutex::new(UpdateReport::default()));
   let mut runtime = Runtime::with_config(RuntimeConfig::default());
 
   runtime.set_shared_commands(Arc::clone(&shared));
+  runtime.set_report(Arc::clone(&report));
 
   if let Some(dispatch) = ctx_ref.handle_event {
     runtime.set_events(build_registry(
@@ -87,8 +92,9 @@ pub unsafe extern "C" fn zo_run_web(ctx: *const ZoRuntimeContext) {
         attrs,
         bindings_ptr: SendPtr(ctx_ref.text_bindings_ptr),
         bindings_count: ctx_ref.text_bindings_count,
-        report: Arc::new(Mutex::new(UpdateReport::default())),
+        report,
         conditionals,
+        computed,
       },
     ));
   }

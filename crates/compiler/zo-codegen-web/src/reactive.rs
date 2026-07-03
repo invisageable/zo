@@ -270,6 +270,16 @@ impl<'a> ReactiveJs<'a> {
         }
         ListItemCmd::Text(text) => parts.push(js_str(text)),
         ListItemCmd::TextFromItem => parts.push("esc(t)".to_string()),
+        // Struct-row field rendering is not wired on the web path
+        // yet — the executor never emits this until the egui path
+        // lands (PLAN_ZSX_LIST_ITEMS phase 1).
+        ListItemCmd::TextFromItemField { .. } => {
+          todo!("web list-item struct-field rendering")
+        }
+        // Per-row events are not wired on the web path yet.
+        ListItemCmd::Event { .. } => {
+          todo!("web list-item per-row events")
+        }
       }
     }
 
@@ -820,6 +830,7 @@ mod tests {
       computed: Vec::new(),
       list: Vec::new(),
       conditional: Vec::new(),
+      state_vars: Vec::new(),
     };
 
     let js = ReactiveJs::new(&sir, &interner)
@@ -899,6 +910,7 @@ mod tests {
         },
       )],
       conditional: Vec::new(),
+      state_vars: Vec::new(),
     };
 
     let js = ReactiveJs::new(&sir, &interner)

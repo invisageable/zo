@@ -52,12 +52,14 @@ pub fn signed_magic(d: i64) -> SignedMagic {
 
   let ad = d.unsigned_abs();
   let t = MIN.wrapping_add((d as u64) >> (BITS - 1));
-  // Initial quotient/remainder of the threshold by |d|.
-  let anc = t.wrapping_sub(1).wrapping_sub(t.wrapping_rem(ad));
+  // Magnitude of the critical value: the largest |n| in range whose
+  // remainder by |d| is |d| - 1 — the dividend where a too-small
+  // reciprocal first rounds the quotient wrong.
+  let critical_magnitude = t.wrapping_sub(1).wrapping_sub(t.wrapping_rem(ad));
 
   let mut p: u32 = BITS - 1;
-  let mut q1 = MIN / anc;
-  let mut r1 = MIN - q1 * anc;
+  let mut q1 = MIN / critical_magnitude;
+  let mut r1 = MIN - q1 * critical_magnitude;
   let mut q2 = MIN / ad;
   let mut r2 = MIN - q2 * ad;
 
@@ -66,9 +68,9 @@ pub fn signed_magic(d: i64) -> SignedMagic {
 
     q1 = q1.wrapping_mul(2);
     r1 = r1.wrapping_mul(2);
-    if r1 >= anc {
+    if r1 >= critical_magnitude {
       q1 = q1.wrapping_add(1);
-      r1 = r1.wrapping_sub(anc);
+      r1 = r1.wrapping_sub(critical_magnitude);
     }
 
     q2 = q2.wrapping_mul(2);

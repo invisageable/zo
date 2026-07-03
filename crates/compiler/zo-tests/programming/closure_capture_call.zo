@@ -1,0 +1,17 @@
+-- tests-run-pass: a closure capturing a computed value. `sum` is a
+-- call result that lives in a caller-saved register; the closure box's
+-- `malloc` clobbers that bank, so the capture must survive the call.
+
+fun add(a: int, b: int) -> int {
+  a + b
+}
+
+fun main() {
+  imu sum: int = add(10, 20);
+  imu get: Fn() -> int = fn() => sum;
+
+  showln(get());
+}
+
+-- EXPECTED OUTPUT:
+-- 30

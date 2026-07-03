@@ -376,19 +376,27 @@ mod tests {
   #[cfg(unix)]
   #[test]
   fn sigint_prints_stopping_and_exits_130() {
+    use std::io::{BufRead, BufReader, Read};
     use std::process::{Command, Stdio};
-    use std::time::Duration;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
     const GUARD: &str = "ZO_SERVE_SIGINT_CHILD";
     const TEST: &str = "serve::tests::sigint_prints_stopping_and_exits_130";
 
-    // Child role: install the handler, then block until the signal.
-    // `pause` returns only after a handler that itself returns; ours
-    // `_exit`s, so this blocks until SIGINT ends the process.
+    // Child role: arm the handler, announce readiness so the parent
+    // signals only once the handler is installed (no fixed-sleep race),
+    // then block until SIGINT ends the process. `pause` returns only
+    // after a handler that returns; ours `_exit`s.
     if std::env::var_os(GUARD).is_some() {
       Server::install_stop_handler();
 
+      // Direct fd-1 write: the test harness captures `println!`, but the
+      // parent reads the raw pipe, so the marker must bypass capture.
+      let marker = b"ARMED\n";
+
       unsafe {
+        libc::write(1, marker.as_ptr() as *const libc::c_void, marker.len());
         libc::pause();
       }
 
@@ -397,27 +405,68 @@ mod tests {
 
     // Parent role: re-run just this test as a guarded child.
     let exe = std::env::current_exe().expect("test binary path");
-    let child = Command::new(exe)
+    let mut child = Command::new(exe)
       .args(["--exact", TEST])
       .env(GUARD, "1")
-      .stdout(Stdio::null())
+      .stdout(Stdio::piped())
       .stderr(Stdio::piped())
       .spawn()
       .expect("spawn child");
 
-    // Let the child reach `install_stop_handler` before signalling.
-    std::thread::sleep(Duration::from_millis(500));
+    // Wait for "ARMED" on a reader thread so the wait is bounded — a
+    // child that never arms fails fast instead of hanging the suite.
+    let stdout = child.stdout.take().expect("child stdout");
+    let (tx, rx) = mpsc::channel();
+
+    std::thread::spawn(move || {
+      for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        if line.contains("ARMED") {
+          let _ = tx.send(());
+
+          return;
+        }
+      }
+    });
+
+    if rx.recv_timeout(Duration::from_secs(15)).is_err() {
+      let _ = child.kill();
+
+      panic!("child never armed the SIGINT handler");
+    }
 
     unsafe {
       libc::kill(child.id() as libc::pid_t, libc::SIGINT);
     }
 
-    let output = child.wait_with_output().expect("await child");
+    // Bounded exit wait: poll, and kill the child if it overruns so a
+    // lost signal can never hang the harness.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+      if let Some(status) = child.try_wait().expect("try_wait") {
+        break status;
+      }
 
-    assert_eq!(output.status.code(), Some(130), "exit code");
+      if Instant::now() > deadline {
+        let _ = child.kill();
+
+        panic!("child did not exit after SIGINT");
+      }
+
+      std::thread::sleep(Duration::from_millis(20));
+    };
+
+    let mut stderr = String::new();
+
+    let _ = child
+      .stderr
+      .take()
+      .expect("child stderr")
+      .read_to_string(&mut stderr);
+
+    assert_eq!(status.code(), Some(130), "exit code");
     assert!(
-      String::from_utf8_lossy(&output.stderr).contains("stopping"),
-      "stderr should carry the stopping line",
+      stderr.contains("stopping"),
+      "stderr should carry the stopping line: {stderr}",
     );
   }
 }

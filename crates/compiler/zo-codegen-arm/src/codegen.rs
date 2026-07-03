@@ -21,6 +21,7 @@ use zo_register_allocation::{
 use zo_sir::{BinOp, Insn, ListItemCmd, LoadSource, Sir, SpawnKind, UnOp};
 use zo_token::Base;
 use zo_ty::{Ty, TyId, TyTable, struct_leaf_words};
+use zo_ui_protocol::closure_box;
 use zo_ui_protocol::codec;
 use zo_ui_protocol::{Attr, LIST_ITEM_SENTINEL, UiCommand};
 use zo_value::{FunctionKind, ValueId};
@@ -293,13 +294,77 @@ const SYM_STATE_SET_STR: &str = "_zo_state_set_str";
 // the runtime's `ARR_STATE`; `arr.push(x)` lowers to this.
 const SYM_STATE_ARR_PUSH: &str = "_zo_state_arr_push";
 const SYM_STATE_ARR_SET: &str = "_zo_state_arr_set";
-// Struct-typed reactive slots (a `mut S` a handler mutates through a
-// `mut self` method, e.g. `Rng`) live in the runtime's `STRUCT_STATE`.
-// The get returns the slot's *address* — handed to the method as its
-// receiver so it mutates the cell in place; the set seeds the bytes
-// from a by-value (<= 8 byte) struct register.
+// Drop an element from a reactive `[]str` slot — `xs.remove(i)`.
+const SYM_STATE_ARR_REMOVE: &str = "_zo_state_arr_remove";
+// Reactive `[]Struct` lists (struct rows) — `arr.push(Struct{…})`
+// lowers to a `row_begin` / per-field `row_field` / `row_end`
+// sequence into the runtime's `ARR_ROWS_STATE`.
+const SYM_STATE_ARR_ROW_BEGIN: &str = "_zo_state_arr_row_begin";
+const SYM_STATE_ARR_ROW_FIELD: &str = "_zo_state_arr_row_field";
+const SYM_STATE_ARR_ROW_FIELD_INT: &str = "_zo_state_arr_row_field_int";
+const SYM_STATE_ARR_ROW_FIELD_BOOL: &str = "_zo_state_arr_row_field_bool";
+const SYM_STATE_ARR_ROW_FIELD_FLOAT: &str = "_zo_state_arr_row_field_float";
+const SYM_STATE_ARR_ROW_FIELD_CHAR: &str = "_zo_state_arr_row_field_char";
+const SYM_STATE_ARR_ROW_END: &str = "_zo_state_arr_row_end";
+// `todos[i].field` read/write on a reactive `[]Struct` cell, via the
+// runtime row store (the element has no heap home).
+const SYM_STATE_ARR_ROW_FIELD_GET: &str = "_zo_state_arr_row_field_get";
+const SYM_STATE_ARR_ROW_FIELD_SET_INT: &str = "_zo_state_arr_row_field_set_int";
+const SYM_STATE_ARR_ROW_FIELD_SET_BOOL: &str =
+  "_zo_state_arr_row_field_set_bool";
+const SYM_STATE_ARR_ROW_FIELD_SET_FLOAT: &str =
+  "_zo_state_arr_row_field_set_float";
+const SYM_STATE_ARR_ROW_FIELD_SET_CHAR: &str =
+  "_zo_state_arr_row_field_set_char";
+const SYM_STATE_ARR_ROW_FIELD_SET_STR: &str = "_zo_state_arr_row_field_set_str";
+// Drop a row from a reactive `[]Struct` slot — `todos.remove(i)`.
+const SYM_STATE_ARR_ROW_REMOVE: &str = "_zo_state_arr_row_remove";
+// Row count of a reactive `[]Struct` slot — `todos.len` in a handler.
+const SYM_STATE_ARR_ROWS_LEN: &str = "_zo_state_arr_rows_len";
+// Element count of a reactive `[]str` slot — `xs.len` in a handler.
+const SYM_STATE_ARR_LEN: &str = "_zo_state_arr_len";
+
+/// The runtime store backing a reactive list slot. `[]Struct` rows
+/// live in `ARR_ROWS_STATE`, `[]str` items in `ARR_STATE`, and every
+/// list-op FFI comes as a per-store pair. Symbol selection lives here
+/// so each op dispatches through one decision point — an op picking
+/// its symbol ad hoc can read the wrong (empty) store and silently
+/// no-op.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReactiveStore {
+  /// `ARR_ROWS_STATE` — serialized `[]Struct` rows.
+  Rows,
+  /// `ARR_STATE` — plain `[]str` items.
+  Strs,
+}
+
+impl ReactiveStore {
+  /// The count-items FFI for this store.
+  fn len_sym(self) -> &'static str {
+    match self {
+      Self::Rows => SYM_STATE_ARR_ROWS_LEN,
+      Self::Strs => SYM_STATE_ARR_LEN,
+    }
+  }
+
+  /// The remove-at-index FFI for this store.
+  fn remove_sym(self) -> &'static str {
+    match self {
+      Self::Rows => SYM_STATE_ARR_ROW_REMOVE,
+      Self::Strs => SYM_STATE_ARR_REMOVE,
+    }
+  }
+}
+// Struct-typed reactive slots (`mut S` mutated via a `mut self`
+// method) live in `STRUCT_STATE`. The get returns the slot's address
+// (the method's receiver); the set seeds the bytes from a by-value
+// (<= 8 byte) struct register.
 const SYM_STATE_GET_STRUCT: &str = "_zo_state_get_struct";
 const SYM_STATE_SET_STRUCT_WORD: &str = "_zo_state_set_struct_word";
+// The list row currently dispatching — read by a per-row handler's
+// captured map index (`fn(t, i) => … todos[i] …`); `-1` outside a
+// per-row event. The platform sets it from the firing widget id.
+const SYM_EVENT_ROW: &str = "_zo_event_row";
 
 /// Synthetic-symbol base for per-list item-recipe blobs embedded
 /// in `template_data`. Sits below the enum-synthetic base
@@ -308,14 +373,9 @@ const SYM_STATE_SET_STRUCT_WORD: &str = "_zo_state_set_struct_word";
 /// id via `next_recipe_blob`.
 const RECIPE_BLOB_SYM_BASE: u32 = 0xD000_0000;
 
-/// One reactive list binding, ready to emit into the
-/// `ZoRuntimeContext`'s `ListBindingAbi` array. `recipe_sym` keys
-/// the postcard `Vec<UiCommand>` item recipe in `template_data`
-/// (resolved to an address by the `string_fixups` machinery).
 /// One tier-2 conditional region, ready to emit into the
-/// `ZoRuntimeContext`'s `ConditionalBindingAbi` array.
-/// `payload_sym` keys the postcard `ConditionalPayload` blob in
-/// `template_data`.
+/// `ZoRuntimeContext`'s `ConditionalBindingAbi` array. `payload_sym`
+/// keys the postcard `ConditionalPayload` blob in `template_data`.
 struct ConditionalBindingEntry {
   /// Region start of the inline (initially-active) branch.
   cmd_idx: u32,
@@ -329,6 +389,9 @@ struct ConditionalBindingEntry {
   payload_len: u32,
 }
 
+/// One reactive list binding, ready to emit into the
+/// `ZoRuntimeContext`'s `ListBindingAbi` array. `recipe_sym` keys the
+/// postcard item recipe in `template_data`.
 struct ListBindingEntry {
   /// Index of the placeholder `Text` command the rendered list
   /// items replace.
@@ -339,6 +402,34 @@ struct ListBindingEntry {
   recipe_sym: Symbol,
   /// Byte length of the recipe blob.
   recipe_len: u32,
+}
+
+/// One reactive computed `{expr}` binding, ready to emit into the
+/// `ZoRuntimeContext`'s `ComputedBindingAbi` array. `closure` is the
+/// `__interp_N` recompute function (ADR target); `deps_sym` keys the
+/// postcard `Vec<u32>` dep-slots blob in `template_data`.
+struct ComputedBindingEntry {
+  /// Index of the placeholder `Text` command the result fills.
+  cmd_idx: u32,
+  /// Symbol of the `__interp_N` recompute closure.
+  closure: Symbol,
+  /// Symbol of the embedded dep-slots blob.
+  deps_sym: Symbol,
+  /// Byte length of the dep-slots blob.
+  deps_len: u32,
+}
+
+/// A virtual reactive `[]Struct` element — the codegen-side handle a
+/// `todos[i]` on a reactive list produces in place of a heap address.
+/// The following `TupleIndex` / `FieldStore` reads / writes a field
+/// through the row-field FFIs using the slot and the spilled row index.
+#[derive(Clone, Copy)]
+struct ReactiveElem {
+  /// The reactive list's runtime slot.
+  slot: u32,
+  /// Frame offset (from `sp`) of the spilled row index — spilled
+  /// because the field-access FFI clobbers the caller-saved bank.
+  row_off: u32,
 }
 
 /// Lower a list binding's per-item recipe to a `UiCommand`
@@ -359,6 +450,18 @@ fn convert_list_recipe(recipe: &[ListItemCmd]) -> Vec<UiCommand> {
       ListItemCmd::TextFromItem => {
         UiCommand::Text(LIST_ITEM_SENTINEL.to_string())
       }
+      ListItemCmd::TextFromItemField { field } => {
+        UiCommand::Text(zo_ui_protocol::list_item_field_sentinel(*field))
+      }
+      // The base widget id is per-row-unique-ized by `render_list`.
+      ListItemCmd::Event {
+        event_kind,
+        handler,
+      } => UiCommand::Event {
+        widget_id: handler.clone(),
+        event_kind: *event_kind,
+        handler: handler.clone(),
+      },
     })
     .collect()
 }
@@ -519,6 +622,23 @@ pub struct ARM64Gen<'a> {
   /// runtime's `ARR_STATE`) instead of the local realloc path,
   /// and scalar-state Load/Store skip them.
   reactive_arr_slots: HashSet<Symbol>,
+  /// The subset of `reactive_arr_slots` whose elements are structs,
+  /// so their rows live in `ARR_ROWS_STATE`. `remove` / `len` on
+  /// these route to the row-store FFIs (`_zo_state_arr_row_remove`
+  /// / `_zo_state_arr_rows_len`); the rest use the string-store ones.
+  reactive_row_slots: HashSet<Symbol>,
+  /// Virtual reactive `[]Struct` elements, keyed by the `ArrayIndex`
+  /// `dst` value id. A `todos[i]` on a reactive list has no heap
+  /// element — the row lives in the runtime store — so its
+  /// `ArrayIndex` records the slot + the stack offset holding the
+  /// spilled row index, and the following `TupleIndex` / `FieldStore`
+  /// read / write a field through the row-field FFIs. Cleared per
+  /// function.
+  reactive_elem: HashMap<u32, ReactiveElem>,
+  /// Element count of each `Insn::ArrayLiteral`, keyed by its `dst`
+  /// value id. Lets a reactive list's non-empty initialiser seed the
+  /// runtime cell by unrolling one push per element at the store.
+  array_literal_lens: HashMap<u32, u32>,
   /// Per-template list bindings to emit into the
   /// `ZoRuntimeContext`'s `ListBindingAbi` array at `#render`.
   /// Built by the same pre-pass that populates `reactive_slots`.
@@ -526,6 +646,10 @@ pub struct ARM64Gen<'a> {
   /// Per-template tier-2 conditional regions, emitted into the
   /// `ZoRuntimeContext` at `#render`. Built by the same pre-pass.
   template_conditional_bindings: HashMap<ValueId, Vec<ConditionalBindingEntry>>,
+  /// Per-template computed `{expr}` bindings, emitted into the
+  /// `ZoRuntimeContext`'s `ComputedBindingAbi` array at `#render`.
+  /// Built by the same pre-pass.
+  template_computed_bindings: HashMap<ValueId, Vec<ComputedBindingEntry>>,
   /// Per-template attribute bindings — `(cmd_idx, attr_idx,
   /// slot, is_str)` — to emit into the `ZoRuntimeContext`'s
   /// `AttrBindingAbi` array. The runtime re-applies each on
@@ -1020,8 +1144,12 @@ impl<'a> ARM64Gen<'a> {
       reactive_slots: HashMap::default(),
       template_text_bindings: HashMap::default(),
       reactive_arr_slots: HashSet::default(),
+      reactive_row_slots: HashSet::default(),
+      reactive_elem: HashMap::default(),
+      array_literal_lens: HashMap::default(),
       template_list_bindings: HashMap::default(),
       template_conditional_bindings: HashMap::default(),
+      template_computed_bindings: HashMap::default(),
       template_attr_bindings: HashMap::default(),
       next_recipe_blob: 0,
       fns_needing_calls: HashSet::default(),
@@ -1256,7 +1384,7 @@ impl<'a> ARM64Gen<'a> {
       | "log" | "log2" | "log10" | "exp" | "zo_str_replace"
       | "arr_int::sort" | "zo_map_len_raw" | "zo_map_free_raw"
       | "zo_vec_len_raw" | "zo_vec_free_raw" | "zo_set_len_raw"
-      | "zo_set_free_raw" => false,
+      | "zo_set_free_raw" | "zo_event_row" => false,
       // `Type::method` runtime dispatch (HashMap / Vec /
       // HashSet) and any other `::`-mangled builtin lowers
       // through a marshaling `emit_extern_call`.
@@ -1434,6 +1562,7 @@ impl<'a> ARM64Gen<'a> {
     self.current_fn_start = Some(idx);
 
     self.value_types.clear();
+    self.reactive_elem.clear();
     self.reset_value_def_idx();
     self.reload_overrides.clear();
     self.fp_reload_overrides.clear();
@@ -1488,6 +1617,7 @@ impl<'a> ARM64Gen<'a> {
         | Insn::ConstFloat { dst, .. }
         | Insn::ConstBool { dst, .. }
         | Insn::Load { dst, .. }
+        | Insn::FnAddr { dst, .. }
         | Insn::TupleIndex { dst, .. } => {
           self.value_def_insert(*dst, widx);
         }
@@ -2297,8 +2427,10 @@ impl<'a> ARM64Gen<'a> {
     self.reactive_slots.clear();
     self.template_text_bindings.clear();
     self.reactive_arr_slots.clear();
+    self.reactive_row_slots.clear();
     self.template_list_bindings.clear();
     self.template_conditional_bindings.clear();
+    self.template_computed_bindings.clear();
     self.template_attr_bindings.clear();
 
     let mut sym_first_store_ty: HashMap<Symbol, TyId> = HashMap::default();
@@ -2333,6 +2465,14 @@ impl<'a> ARM64Gen<'a> {
       }
 
       self.template_text_bindings.insert(*id, entries);
+
+      // Reserve a state cell for every event-handler-written
+      // mutable, including ones no binding displays. Without this
+      // the `state_init` count omits them and the handler's write
+      // / read lands past the allocated cells.
+      for &sym in &bindings.state_vars {
+        self.reactive_slot_for(sym);
+      }
 
       // Attribute-bound `mut`s (e.g. `value={input_val}`) and
       // computed-binding captures must survive across events, so
@@ -2369,10 +2509,38 @@ impl<'a> ARM64Gen<'a> {
         self.template_attr_bindings.insert(*id, attr_entries);
       }
 
-      for (_cmd_idx, computed) in &bindings.computed {
-        for &sym in &computed.captures {
-          self.reactive_slot_for(sym);
-        }
+      // Computed bindings: each `{expr}` resolves its reactive deps
+      // to slots (so the load/store rewrites fire inside the
+      // `__interp_N` closure) and embeds the dep-slot list as a
+      // postcard blob so the runtime can register the dirty edges.
+      let mut computed_entries = Vec::with_capacity(bindings.computed.len());
+
+      for (cmd_idx, computed) in &bindings.computed {
+        let dep_slots: Vec<u32> = computed
+          .captures
+          .iter()
+          .map(|&sym| self.reactive_slot_for(sym))
+          .collect();
+
+        let deps_bytes = codec::encode_payload(&dep_slots).unwrap_or_default();
+        let deps_len = deps_bytes.len() as u32;
+        let deps_sym = Symbol(RECIPE_BLOB_SYM_BASE + self.next_recipe_blob);
+
+        self.next_recipe_blob += 1;
+        self.template_data.push((deps_sym, deps_bytes));
+
+        computed_entries.push(ComputedBindingEntry {
+          cmd_idx: *cmd_idx as u32,
+          closure: computed.closure_name,
+          deps_sym,
+          deps_len,
+        });
+      }
+
+      if !computed_entries.is_empty() {
+        self
+          .template_computed_bindings
+          .insert(*id, computed_entries);
       }
 
       // List bindings: the `items_var` is a reactive `[]str`
@@ -2387,6 +2555,17 @@ impl<'a> ARM64Gen<'a> {
         self.reactive_arr_slots.insert(list.items_var);
 
         let recipe = convert_list_recipe(&list.item_template);
+
+        // A field-sentinel Text (`{item.field}`) means struct rows —
+        // the same signal the runtime's `recipe_is_rows` reads — so
+        // this list's edits route to the row store.
+        if recipe.iter().any(|cmd| {
+          matches!(cmd, UiCommand::Text(text)
+            if zo_ui_protocol::list_item_field_index(text).is_some())
+        }) {
+          self.reactive_row_slots.insert(list.items_var);
+        }
+
         let recipe_bytes = codec::encode(&recipe).unwrap_or_default();
         let recipe_len = recipe_bytes.len() as u32;
         let recipe_sym = Symbol(RECIPE_BLOB_SYM_BASE + self.next_recipe_blob);
@@ -2459,78 +2638,6 @@ impl<'a> ARM64Gen<'a> {
       }
     }
 
-    // Unbound reactive mutables: a `mut` an event handler reaches that
-    // has no UI binding — e.g. a captured `Rng` the handler advances
-    // with `rng.range(…)`. The executor keeps such a mutable free (a
-    // `Load Local`, not a capture param) only for event handlers, so it
-    // must route through state; here it gets a slot so the load/store
-    // rewrites fire. Scoped strictly to event-handler closures — a
-    // concurrency or `.map` closure captures by value, and slotting its
-    // locals would wrongly route them through state.
-    let mut event_handlers: HashSet<&str> = HashSet::default();
-
-    for insn in insns.iter() {
-      if let Insn::Template { commands, .. } = insn {
-        for cmd in commands {
-          if let UiCommand::Event { handler, .. } = cmd {
-            event_handlers.insert(handler.as_str());
-          }
-        }
-      }
-    }
-
-    let mut unbound_reactive: Vec<Symbol> = Vec::new();
-    let mut in_handler = false;
-    let mut inner: HashSet<Symbol> = HashSet::default();
-
-    for (i, insn) in insns.iter().enumerate() {
-      match insn {
-        Insn::FunDef { name, kind, .. } => {
-          in_handler = matches!(kind, FunctionKind::Closure { .. })
-            && event_handlers.contains(self.interner.get(*name));
-
-          if in_handler {
-            inner.clear();
-
-            // A var declared OR written inside the closure is local to
-            // it — including synthetic temps a `match` stores
-            // (`__match_scrut__`, `__match_result__`), which carry no
-            // `VarDef`. Only a var stored *elsewhere* (main) and merely
-            // read here is an outer reactive mutable like `rng`.
-            for body in &insns[i + 1..] {
-              match body {
-                Insn::FunDef { .. } => break,
-                Insn::VarDef { name, .. }
-                | Insn::ConstDef { name, .. }
-                | Insn::Store { name, .. } => {
-                  inner.insert(*name);
-                }
-                _ => {}
-              }
-            }
-          }
-        }
-        Insn::Load {
-          src: LoadSource::Local(sym),
-          ..
-        }
-        | Insn::Store { name: sym, .. }
-          if in_handler
-            && !inner.contains(sym)
-            && sym_first_store_ty.contains_key(sym)
-            && !self.reactive_slots.contains_key(sym)
-            && !unbound_reactive.contains(sym) =>
-        {
-          unbound_reactive.push(*sym);
-        }
-        _ => {}
-      }
-    }
-
-    for sym in unbound_reactive {
-      self.reactive_slot_for(sym);
-    }
-
     // Pre-pass companion: find every function whose body
     // touches a reactive symbol. The inserted state-helper
     // `bl`s clobber X30, so those functions need a
@@ -2592,7 +2699,8 @@ impl<'a> ARM64Gen<'a> {
         Insn::ConstInt { dst, .. }
         | Insn::ConstFloat { dst, .. }
         | Insn::ConstBool { dst, .. }
-        | Insn::Load { dst, .. } => {
+        | Insn::Load { dst, .. }
+        | Insn::FnAddr { dst, .. } => {
           self.value_def_insert(*dst, idx);
         }
         _ => {}
@@ -3785,6 +3893,27 @@ impl<'a> ARM64Gen<'a> {
             }
           }
         }
+        LoadSource::Capture(idx) => {
+          // The closure's environment is its trailing parameter —
+          // the untagged box pointer `{ code_ptr, cap_0, … }`. Load
+          // it, then read capture `idx` from `[env + 8 + 8*idx]`
+          // (slot 0 is the code pointer). X16 is intra-procedure
+          // scratch, free between params.
+          let env_idx = self.param_slots.len() as u32 - 1;
+
+          if let Some(&env_off) = self.param_slots.get(&env_idx) {
+            self.emit_ldr_sp(X16, env_off);
+
+            let cap_off =
+              STACK_SLOT_SIZE as i16 + (*idx as i16) * STACK_SLOT_SIZE as i16;
+
+            if let Some(fp_dst) = self.alloc_fp_reg(*dst) {
+              self.emitter.emit_ldr_fp(fp_dst, X16, cap_off as u16);
+            } else if let Some(dst_reg) = self.alloc_reg(*dst) {
+              self.emitter.emit_ldr(dst_reg, X16, cap_off);
+            }
+          }
+        }
       },
 
       Insn::BinOp {
@@ -4175,6 +4304,18 @@ impl<'a> ARM64Gen<'a> {
             self.emit_check_fail();
           }
           "flush" => {}
+
+          "zo_event_row" => {
+            // The captured map index of a per-row list-item handler.
+            // No args; the runtime returns the firing row in `x0`.
+            self.emit_extern_call(SYM_EVENT_ROW);
+
+            if let Some(dst_reg) = self.alloc_reg(*call_dst)
+              && dst_reg != X0
+            {
+              self.emitter.emit_mov_reg(dst_reg, X0);
+            }
+          }
 
           "exit" => {
             // exit(code) — move the code into X0 (the
@@ -4711,27 +4852,17 @@ impl<'a> ARM64Gen<'a> {
       }
 
       Insn::CallIndirect { callee, args, .. } => {
-        // Marshal args into the positional ABI slots exactly
-        // like a direct call. The callee pointer is loaded
-        // AFTER this so materializing it can't clobber an arg
-        // register (x0..x7) — and X16/X17 (the move scratch)
-        // are intra-procedure scratch, never arg/return regs.
+        // Marshal args into the positional ABI slots like a direct
+        // call. The callee pointer loads AFTER, so materializing it
+        // can't clobber an arg register (x0..x7); X16/X17 are
+        // intra-procedure scratch, never arg/return regs.
         let stack_arg_bytes = self.marshal_user_call_args(args);
 
-        // Bring the 64-bit code pointer into X16. Prefer
-        // re-emitting the producing load from its stable slot
-        // (the same path const/local args use); fall back to
-        // the allocator's register when the callee is a
-        // computed value the materializer can't replay.
-        //
-        // `marshal_user_call_args` already lowered SP by
-        // `stack_arg_bytes` for the overflow args, so any
-        // SP-relative callee load must add that bias to reach
-        // the real frame slot. The fallback `alloc_reg` path is
-        // bias-free: it's a pure register lookup (no memory
-        // load emitted here) — the allocator's spill reload for
-        // a value live across this call was emitted by
-        // `emit_spills(Before)` while SP was still at rest.
+        // Bring the callee VALUE into X16: a bare code pointer (a
+        // `fun` / non-capturing closure) or a tagged capturing-closure
+        // box (bit 0 set). The materializer adds the `stack_arg_bytes`
+        // SP bias for a spill reload; the `alloc_reg` fallback needs
+        // none.
         if !self.materialize_value_into_x16(*callee, all_insns, stack_arg_bytes)
           && let Some(reg) = self.alloc_reg(*callee)
           && reg != X16
@@ -4739,10 +4870,34 @@ impl<'a> ARM64Gen<'a> {
           self.emitter.emit_mov_reg(X16, reg);
         }
 
-        // Branch through the pointer. AAPCS64 reserves
-        // x16/x17 for exactly this intra-procedure indirect
-        // branch, so the callee can clobber them freely.
+        // Tag test: bit 0 set ⇒ capturing-closure box. A bare pointer
+        // takes a plain `blr`; a box is untagged, its env appended as
+        // the LAST argument (the positional prologue stays untouched),
+        // and its code pointer loaded from `[box]`.
+        self.emitter.emit_mov_imm(X17, closure_box::TAG as u16);
+        self.emitter.emit_and(X17, X16, X17);
+        self.emitter.emit_cmp_imm(X17, 0);
+
+        let to_tagged = self.emitter.forward_bne();
+
         self.emitter.emit_blr(X16);
+
+        let to_done = self.emitter.forward_b();
+
+        self.emitter.bind_here(to_tagged);
+        self.emitter.emit_sub_imm(X16, X16, closure_box::TAG as u16);
+
+        if args.len() < 8 {
+          self
+            .emitter
+            .emit_mov_reg(Register::new(args.len() as u8), X16);
+        }
+
+        self
+          .emitter
+          .emit_ldr(X16, X16, closure_box::CODE_PTR_OFFSET as i16);
+        self.emitter.emit_blr(X16);
+        self.emitter.bind_here(to_done);
 
         // Restore SP so SP-relative offsets after the call
         // match the frame the rest of the body expects.
@@ -4899,6 +5054,58 @@ impl<'a> ARM64Gen<'a> {
 
         if let Some(elems) = self.value_tuple_elem_tys.get(&value.0).cloned() {
           self.local_tuple_elem_tys.insert(name.as_u32(), elems);
+        }
+
+        // Reactive list seed: a non-empty array literal stored to a
+        // list var (`mut todos: []T = [a, b]`) seeds the runtime cell
+        // — one push per element — then stores the heap pointer as a
+        // normal local so it frees at scope exit. Without this the
+        // cell starts empty and a non-empty initial list renders
+        // nothing (the live render reads the cell, not the local).
+        if let Some(&slot) = self.reactive_slots.get(name)
+          && self.reactive_arr_slots.contains(name)
+          && let Some(&n) = self.array_literal_lens.get(&value.0)
+          && n > 0
+          && let Some(elem_ty) =
+            self.array_metas.get(&ty_id.0).map(|m| m.elem_ty)
+        {
+          let arr_reg = match self.alloc_reg(*value) {
+            Some(r) => r,
+            None => return,
+          };
+
+          // The seed's FFI calls clobber the caller-saved bank —
+          // spill the heap pointer, and store it to the local so the
+          // value still drops at scope exit.
+          let save = self.struct_base + self.next_struct_slot;
+          self.next_struct_slot += STACK_SLOT_SIZE;
+          self.emit_str_sp(arr_reg, save);
+
+          if let Some(&off) = self.mutable_slots.get(&name.as_u32()) {
+            self.emit_str_sp(arr_reg, off);
+          }
+
+          // Each `[]T` slot is one word: a `str` handle, or a POINTER
+          // to the element struct — so the struct path dereferences to
+          // the base `row_push` reads its fields from.
+          let is_struct = self.is_struct_ty(elem_ty);
+
+          for i in 0..n {
+            let elem_off =
+              (ARRAY_HEADER_SIZE as u32 + i * STACK_SLOT_SIZE) as i16;
+
+            self.emit_ldr_sp(X9, save);
+
+            if is_struct {
+              self.emitter.emit_ldr(X9, X9, elem_off);
+              self.emit_state_arr_row_push(slot, X9, elem_ty);
+            } else {
+              self.emitter.emit_ldr(X1, X9, elem_off);
+              self.emit_state_arr_push(slot, X1);
+            }
+          }
+
+          return;
         }
 
         // Reactive `mut` write: route through the runtime
@@ -5075,9 +5282,24 @@ impl<'a> ARM64Gen<'a> {
         id,
         name: tpl_name,
         commands,
+        bindings,
         ..
       } => {
-        self.handle_template(*id, *tpl_name, commands);
+        // Per-row `@event` handlers live in each list's item
+        // recipe, in `bindings.list` order — the same order the
+        // runtime decodes `lists` — so the dispatcher's index
+        // space stays in lockstep with `build_registry`.
+        let recipe_handlers: Vec<&str> = bindings
+          .list
+          .iter()
+          .flat_map(|(_, list)| list.item_template.iter())
+          .filter_map(|step| match step {
+            ListItemCmd::Event { handler, .. } => Some(handler.as_str()),
+            _ => None,
+          })
+          .collect();
+
+        self.handle_template(*id, *tpl_name, commands, &recipe_handlers);
       }
 
       Insn::Directive { name, value, .. } => {
@@ -5111,8 +5333,15 @@ impl<'a> ARM64Gen<'a> {
       }
 
       Insn::ArrayLiteral {
-        elements, ty_id, ..
+        elements,
+        ty_id,
+        dst,
+        ..
       } => {
+        // Record the element count so a reactive list's store can
+        // seed the runtime cell from this literal.
+        self.array_literal_lens.insert(dst.0, elements.len() as u32);
+
         // Two paths, picked from `Insn::ArrayTyDef.size`:
         //
         // - `[N]T` static (size = Some): stack-allocate the
@@ -5240,7 +5469,30 @@ impl<'a> ARM64Gen<'a> {
         array,
         index,
         ty_id,
+        owner,
       } => {
+        // Reactive `[]Struct` element: the row lives in the runtime
+        // store, not the heap, so there is no address to compute.
+        // Spill the row index and record a virtual element — the
+        // following `TupleIndex` / `FieldStore` accesses a field by
+        // FFI. The spilled index survives the intervening FFI's
+        // caller-saved clobbers.
+        if let Some(sym) = owner
+          && self.reactive_arr_slots.contains(sym)
+          && let Some(&slot) = self.reactive_slots.get(sym)
+        {
+          let idx_reg = self.alloc_reg(*index).unwrap_or(X1);
+          let row_off = self.struct_base + self.next_struct_slot;
+
+          self.next_struct_slot += STACK_SLOT_SIZE;
+          self.emit_str_sp(idx_reg, row_off);
+          self
+            .reactive_elem
+            .insert(dst.0, ReactiveElem { slot, row_off });
+
+          return;
+        }
+
         let arr_reg = self.alloc_reg(*array).unwrap_or(X0);
         let idx_reg = self.alloc_reg(*index).unwrap_or(X1);
         let is_str_index = ty_id.0 == CHAR_TYPE_ID;
@@ -5333,9 +5585,30 @@ impl<'a> ARM64Gen<'a> {
         }
       }
 
-      Insn::ArrayLen { dst, array, .. } => {
-        // Length at [base + 0].
+      Insn::ArrayLen {
+        dst, array, owner, ..
+      } => {
         if let Some(dst_reg) = self.alloc_reg(*dst) {
+          // A reactive list's rows live in the runtime cell, so its
+          // length comes from the cell — a handler doesn't hold the
+          // heap pointer the non-reactive path reads.
+          if let Some(sym) = owner
+            && self.reactive_arr_slots.contains(sym)
+            && let Some(&slot) = self.reactive_slots.get(sym)
+          {
+            self.ensure_runtime_dylib_registered();
+            self.emitter.emit_mov_imm(X0, slot as u16);
+
+            self.emit_extern_call(self.reactive_store(sym).len_sym());
+
+            if dst_reg != X0 {
+              self.emitter.emit_mov_reg(dst_reg, X0);
+            }
+
+            return;
+          }
+
+          // Length at [base + 0].
           let arr_reg = self.alloc_reg(*array).unwrap_or(X0);
 
           self.emitter.emit_ldr(dst_reg, arr_reg, 0);
@@ -5358,7 +5631,22 @@ impl<'a> ARM64Gen<'a> {
         {
           let val_reg = self.alloc_reg(*value).unwrap_or(X1);
 
-          self.emit_state_arr_push(slot, val_reg);
+          // The canonical struct ty rides the value (the array
+          // `ty_id` may be a narrow/alias form), matching the heap
+          // push path below. A `[]Struct` pushes rows; `[]str`
+          // pushes a string.
+          let elem_struct = self
+            .value_types
+            .get(&value.0)
+            .copied()
+            .filter(|vt| self.is_struct_ty(*vt));
+
+          match elem_struct {
+            Some(struct_ty) => {
+              self.emit_state_arr_row_push(slot, val_reg, struct_ty)
+            }
+            None => self.emit_state_arr_push(slot, val_reg),
+          }
 
           return;
         }
@@ -5476,6 +5764,76 @@ impl<'a> ARM64Gen<'a> {
 
         // Increment len: len + 1 → store back.
         self.emitter.emit_add_imm(X16, X16, 1);
+        self.emitter.emit_str(X16, arr_reg, 0);
+      }
+
+      Insn::ArrayRemove {
+        array,
+        index,
+        owner,
+        ..
+      } => {
+        // Reactive lists live in runtime cells, so removal goes through
+        // the FFI. A `[]Struct` drops a row from the row store, a
+        // `[]str` an item from the string store — the wrong FFI
+        // silently no-ops. A per-row handler's index is the map's
+        // index param, which lowers to the live `zo_event_row`.
+        if let Some(sym) = owner
+          && self.reactive_arr_slots.contains(sym)
+          && let Some(&slot) = self.reactive_slots.get(sym)
+        {
+          self.ensure_runtime_dylib_registered();
+
+          // A captured `index` has no allocated register, so re-emit
+          // it from its def into X1; a computed index (the map param's
+          // `zo_event_row` call) falls back to its register.
+          let idx_reg = if self.materialize_value_into_x16(*index, all_insns, 0)
+          {
+            X16
+          } else {
+            self.alloc_reg(*index).unwrap_or(X1)
+          };
+
+          if idx_reg != X1 {
+            self.emitter.emit_mov_reg(X1, idx_reg);
+          }
+
+          self.emitter.emit_mov_imm(X0, slot as u16);
+
+          self.emit_extern_call(self.reactive_store(sym).remove_sym());
+
+          return;
+        }
+
+        // Non-reactive heap array, laid out `[len][cap][data…]`.
+        let arr_reg = self.alloc_reg(*array).unwrap_or(X0);
+        let idx_reg = self.alloc_reg(*index).unwrap_or(X1);
+
+        // Stash the array pointer + index across the `memmove`
+        // call (C clobbers the caller-saved GPRs).
+        let remove_scratch = self.array_push_scratch_base;
+
+        self.emit_str_sp(arr_reg, remove_scratch);
+        self.emit_str_sp(idx_reg, remove_scratch + 8);
+
+        // dst = data + index*8 ; src = dst + 8.
+        self.emitter.emit_lsl(X17, idx_reg, ARRAY_ELEMENT_SHIFT);
+        self.emitter.emit_add(X17, arr_reg, X17);
+        self.emitter.emit_add_imm(X0, X17, ARRAY_HEADER_SIZE);
+        self.emitter.emit_add_imm(X1, X0, 8);
+
+        // count = (len - index - 1) * 8.
+        self.emitter.emit_ldr(X16, arr_reg, 0);
+        self.emitter.emit_sub(X2, X16, idx_reg);
+        self.emitter.emit_sub_imm(X2, X2, 1);
+        self.emitter.emit_lsl(X2, X2, ARRAY_ELEMENT_SHIFT);
+
+        self.emit_extern_call("_memmove");
+
+        // Reload the array pointer (clobbered) and decrement len.
+        self.emit_ldr_sp(arr_reg, remove_scratch);
+        self.emitter.emit_ldr(X16, arr_reg, 0);
+        self.emitter.emit_sub_imm(X16, X16, 1);
         self.emitter.emit_str(X16, arr_reg, 0);
       }
 
@@ -5671,6 +6029,23 @@ impl<'a> ARM64Gen<'a> {
         index,
         ty_id,
       } => {
+        // Reactive `[]Struct` field read: `todos[i].field`. The
+        // `tuple` is a virtual element — read the field as an `i64`
+        // through the row-field FFI. Scalar fields only (the
+        // captured key is `int`/`uint`/`bool`/`char`).
+        if let Some(elem) = self.reactive_elem.get(&tuple.0).copied() {
+          let dst_reg = self.alloc_reg(*dst);
+
+          self.emit_state_arr_row_field_get(
+            elem.slot,
+            elem.row_off,
+            *index,
+            dst_reg,
+          );
+
+          return;
+        }
+
         let base_reg = self.alloc_reg(*tuple).unwrap_or(X0);
         let offset = (*index as i16) * (STACK_SLOT_SIZE as i16);
         let is_flt =
@@ -5695,6 +6070,22 @@ impl<'a> ARM64Gen<'a> {
         value,
         ty_id,
       } => {
+        // Reactive `[]Struct` field write: `todos[i].field = v`. The
+        // `base` is a virtual element — write the field through the
+        // typed row-field setter, which overwrites the value and
+        // marks the slot dirty so the bound list re-renders.
+        if let Some(elem) = self.reactive_elem.get(&base.0).copied() {
+          self.emit_state_arr_row_field_set(
+            elem.slot,
+            elem.row_off,
+            *index,
+            *value,
+            *ty_id,
+          );
+
+          return;
+        }
+
         let base_reg = self.alloc_reg(*base).unwrap_or(X0);
         let offset = (*index as i16) * (STACK_SLOT_SIZE as i16);
         let is_flt =
@@ -5890,6 +6281,75 @@ impl<'a> ARM64Gen<'a> {
           self
             .function_addr_fixups
             .push((adr_pos, (*callee, *callee_pack)));
+        }
+      }
+      Insn::MakeClosure {
+        dst,
+        callee,
+        callee_pack,
+        captures,
+      } => {
+        // Box a first-class closure as `{ code_ptr, cap_0, … }`. The
+        // box pointer IS the closure value; `CallIndirect` loads
+        // `code_ptr` from the box and passes the box pointer as the
+        // env.
+        if let Some(dst_reg) = self.alloc_reg(*dst) {
+          // Spill each capture to a scratch slot BEFORE the malloc.
+          // `_malloc` clobbers the caller-saved bank, so a computed
+          // capture (a `len`, a binop) held there would read garbage
+          // once stored into the box after the call. A value the
+          // allocator never parked in a register (a const, a load) is
+          // re-emitted from its def; the rest spill from their live
+          // register here while it is still valid.
+          let spill_base = self.struct_base + self.next_struct_slot;
+
+          self.next_struct_slot += captures.len() as u32 * STACK_SLOT_SIZE;
+
+          for (i, capture) in captures.iter().enumerate() {
+            let off = spill_base + i as u32 * STACK_SLOT_SIZE;
+
+            if self.materialize_value_into_x16(*capture, all_insns, 0) {
+              self.emit_str_sp(X16, off);
+            } else if let Some(reg) = self.alloc_reg(*capture) {
+              self.emit_str_sp(reg, off);
+            }
+          }
+
+          let size = closure_box::HEADER_SIZE as u64
+            + (captures.len() as u64) * (STACK_SLOT_SIZE as u64);
+
+          self.emit_mov_imm_64(X0, size);
+          self.emit_extern_call("_malloc");
+          self.emitter.emit_mov_reg(dst_reg, X0);
+
+          // The code pointer (ADR placeholder + function fixup).
+          let adr_pos = self.emitter.current_offset();
+
+          self.emitter.emit_adr(X16, 0);
+          self
+            .function_addr_fixups
+            .push((adr_pos, (*callee, *callee_pack)));
+          self.emitter.emit_str(
+            X16,
+            dst_reg,
+            closure_box::CODE_PTR_OFFSET as i16,
+          );
+
+          // Each capture, reloaded from its scratch slot.
+          for i in 0..captures.len() {
+            let off = spill_base + i as u32 * STACK_SLOT_SIZE;
+
+            self.emit_ldr_sp(X16, off);
+            self.emitter.emit_str(
+              X16,
+              dst_reg,
+              closure_box::capture_offset(i) as i16,
+            );
+          }
+
+          // Tag the box so a call site tells it from a bare pointer.
+          self.emitter.emit_mov_imm(X16, closure_box::TAG as u16);
+          self.emitter.emit_orr(dst_reg, dst_reg, X16);
         }
       }
       Insn::TaskSpawn {
@@ -9243,6 +9703,24 @@ impl<'a> ARM64Gen<'a> {
 
         true
       }
+      // A bare function address (a non-capturing closure / `fun`
+      // reference). Re-emit the ADR + fixup so the value survives
+      // an intervening call (e.g. boxed as a closure capture after
+      // `_malloc`) — its producing register may have been clobbered.
+      Insn::FnAddr {
+        callee,
+        callee_pack,
+        ..
+      } => {
+        let adr_pos = self.emitter.current_offset();
+
+        self.emitter.emit_adr(X16, 0);
+        self
+          .function_addr_fixups
+          .push((adr_pos, (*callee, *callee_pack)));
+
+        true
+      }
       Insn::Load { src, .. } => match src {
         LoadSource::Local(sym) => {
           let slot = sym.as_u32();
@@ -9280,6 +9758,23 @@ impl<'a> ARM64Gen<'a> {
 
           if let Some(&offset) = self.param_slots.get(pidx) {
             self.emit_ldr_sp(X16, offset + sp_bias);
+
+            return true;
+          }
+
+          false
+        }
+        LoadSource::Capture(idx) => {
+          // Read capture `idx` from the env box (trailing param).
+          let env_idx = self.param_slots.len() as u32 - 1;
+
+          if let Some(&env_off) = self.param_slots.get(&env_idx) {
+            self.emit_ldr_sp(X16, env_off + sp_bias);
+
+            let cap_off =
+              STACK_SLOT_SIZE as i16 + (*idx as i16) * STACK_SLOT_SIZE as i16;
+
+            self.emitter.emit_ldr(X16, X16, cap_off);
 
             return true;
           }
@@ -9369,6 +9864,23 @@ impl<'a> ARM64Gen<'a> {
         LoadSource::Param(pidx) => {
           if let Some(&offset) = self.param_slots.get(pidx) {
             self.emit_ldr_fp_sp(dst_fp, offset);
+
+            return true;
+          }
+
+          false
+        }
+        LoadSource::Capture(idx) => {
+          // Float capture: read from the env box (trailing param).
+          let env_idx = self.param_slots.len() as u32 - 1;
+
+          if let Some(&env_off) = self.param_slots.get(&env_idx) {
+            self.emit_ldr_sp(X16, env_off);
+
+            let cap_off =
+              STACK_SLOT_SIZE as u16 + (*idx as u16) * STACK_SLOT_SIZE as u16;
+
+            self.emitter.emit_ldr_fp(dst_fp, X16, cap_off);
 
             return true;
           }
@@ -9745,6 +10257,18 @@ impl<'a> ARM64Gen<'a> {
       })
       .unwrap_or_default();
     let conditional_count = conditional_bindings.len();
+    // (cmd_idx, closure, deps_sym, deps_len) per computed binding.
+    let computed_bindings: Vec<(u32, Symbol, Symbol, u32)> = self
+      .template_computed_bindings
+      .get(&value)
+      .map(|entries| {
+        entries
+          .iter()
+          .map(|e| (e.cmd_idx, e.closure, e.deps_sym, e.deps_len))
+          .collect()
+      })
+      .unwrap_or_default();
+    let computed_count = computed_bindings.len();
 
     // Stack layout (mirrors `ZoRuntimeContext` in
     // `zo-runtime-render::aot`):
@@ -9759,7 +10283,9 @@ impl<'a> ARM64Gen<'a> {
     //   [sp + 64..72] attr_bindings_count
     //   [sp + 72..80] conditional_bindings_ptr
     //   [sp + 80..88] conditional_bindings_count
-    //   [sp + 88 .. +16*T] TextBinding[T] — 16B each:
+    //   [sp + 88..96] computed_bindings_ptr
+    //   [sp + 96..104] computed_bindings_count
+    //   [sp + 104 .. +16*T] TextBinding[T] — 16B each:
     //         cmd_idx u32 @0, slot_id u32 @4, is_str u32 @8,
     //         _pad u32 @12.
     //   [.. +24*L] ListBindingAbi[L] — 24B each: cmd_idx u32 @0,
@@ -9769,12 +10295,16 @@ impl<'a> ARM64Gen<'a> {
     //   [.. +32*C] ConditionalBindingAbi[C] — 32B each:
     //         cmd_idx u32 @0, len u32 @4, slot u32 @8, _pad @12,
     //         payload_ptr @16, payload_len @24.
-    const CTX_BYTES: i16 = 88;
+    //   [.. +32*M] ComputedBindingAbi[M] — 32B each:
+    //         cmd_idx u32 @0, _pad u32 @4, code_ptr @8,
+    //         deps_ptr @16, deps_len @24.
+    const CTX_BYTES: i16 = 104;
     const TEXT_BASE: i16 = CTX_BYTES;
     const TEXT_STRIDE: i16 = 16;
     const LIST_STRIDE: i16 = 24;
     const ATTR_STRIDE: i16 = 16;
     const CONDITIONAL_STRIDE: i16 = 32;
+    const COMPUTED_STRIDE: i16 = 32;
 
     let text_bytes = (bindings_count as i16) * TEXT_STRIDE;
     let list_base = TEXT_BASE + text_bytes;
@@ -9783,8 +10313,14 @@ impl<'a> ARM64Gen<'a> {
     let attr_bytes = (attr_count as i16) * ATTR_STRIDE;
     let conditional_base = attr_base + attr_bytes;
     let conditional_bytes = (conditional_count as i16) * CONDITIONAL_STRIDE;
-    let total =
-      CTX_BYTES + text_bytes + list_bytes + attr_bytes + conditional_bytes;
+    let computed_base = conditional_base + conditional_bytes;
+    let computed_bytes = (computed_count as i16) * COMPUTED_STRIDE;
+    let total = CTX_BYTES
+      + text_bytes
+      + list_bytes
+      + attr_bytes
+      + conditional_bytes
+      + computed_bytes;
     // Align up to 16; AArch64 needs sp 16-byte aligned.
     let stack_reserve = ((total + 15) & !15) as u16;
 
@@ -9954,6 +10490,52 @@ impl<'a> ARM64Gen<'a> {
     } else {
       self.emitter.emit_str(XZR, SP, 72);
       self.emitter.emit_str(XZR, SP, 80);
+    }
+
+    if computed_count > 0 {
+      // 32-byte `#[repr(C)] ComputedBindingAbi` per entry:
+      // cmd_idx (with _pad=0) @0; code_ptr (ADR fixup to the
+      // `__interp_N` closure) @8; deps_ptr (ADR fixup) @16;
+      // deps_len @24.
+      for (i, &(cmd_idx, closure, deps_sym, deps_len)) in
+        computed_bindings.iter().enumerate()
+      {
+        let entry_base = computed_base + (i as i16) * COMPUTED_STRIDE;
+
+        self.emit_mov_imm_64(X9, cmd_idx as u64);
+        self.emitter.emit_str(X9, SP, entry_base);
+
+        // code_ptr — PC-relative ADR to the recompute closure.
+        // The synthetic `__interp_N` lives in the global
+        // namespace, not a pack.
+        let adr_pos = self.emitter.current_offset();
+
+        self.function_addr_fixups.push((adr_pos, (closure, None)));
+        self.emitter.emit_adr(X9, 0);
+        self.emitter.emit_str(X9, SP, entry_base + 8);
+
+        // deps_ptr — PC-relative ADR resolved against the
+        // embedded dep-slots blob via `string_fixups`.
+        let adr_pos = self.emitter.current_offset();
+
+        self.string_fixups.push((adr_pos, deps_sym));
+        self.emitter.emit_adr(X9, 0);
+        self.emitter.emit_str(X9, SP, entry_base + 16);
+
+        self.emit_mov_imm_64(X9, deps_len as u64);
+        self.emitter.emit_str(X9, SP, entry_base + 24);
+      }
+
+      // computed_bindings_ptr = SP + computed_base.
+      self.emitter.emit_add_imm(X9, SP, computed_base as u16);
+      self.emitter.emit_str(X9, SP, 88);
+
+      // computed_bindings_count.
+      self.emit_mov_imm_64(X9, computed_count as u64);
+      self.emitter.emit_str(X9, SP, 96);
+    } else {
+      self.emitter.emit_str(XZR, SP, 88);
+      self.emitter.emit_str(XZR, SP, 96);
     }
 
     // `MOV X0, SP` — AArch64 MOV (register) is `ORR Rd,
@@ -10150,6 +10732,62 @@ impl<'a> ARM64Gen<'a> {
     self.emit_extern_call(SYM_STATE_ARR_PUSH);
   }
 
+  /// Push one struct row onto reactive list slot `slot`: a
+  /// `row_begin`, one `row_field*` per struct field, then a
+  /// `row_end`. Each field dispatches to its typed FFI — `str` passes
+  /// the value pointer, `int`/`bool`/`char` the word in `x1`, `float`
+  /// the bits in `d0` — and the runtime formats it. The live struct is
+  /// one 8-byte slot per field; its pointer is spilled across the
+  /// calls, which clobber the caller-saved bank.
+  fn emit_state_arr_row_push(
+    &mut self,
+    slot: u32,
+    struct_ptr: Register,
+    elem_ty: TyId,
+  ) {
+    self.ensure_runtime_dylib_registered();
+
+    let field_tys = self.struct_field_tys(elem_ty);
+
+    let save = self.struct_base + self.next_struct_slot;
+    self.next_struct_slot += STACK_SLOT_SIZE;
+    self.emit_str_sp(struct_ptr, save);
+
+    self.emitter.emit_mov_imm(X0, slot as u16);
+    self.emit_extern_call(SYM_STATE_ARR_ROW_BEGIN);
+
+    for (i, field_ty) in field_tys.iter().enumerate() {
+      let off = (i as u32 * STACK_SLOT_SIZE) as i16;
+      let is_float =
+        field_ty.0 >= FLOAT_TYPE_ID_MIN && field_ty.0 <= FLOAT_TYPE_ID_MAX;
+
+      // Reload the spilled struct base (the calls clobber X16), then
+      // read field `i` — one 8-byte slot each — into the argument
+      // register the field's FFI expects.
+      self.emit_ldr_sp(X16, save);
+
+      if is_float {
+        self.emitter.emit_ldr_fp(D0, X16, off as u16);
+      } else {
+        self.emitter.emit_ldr(X1, X16, off);
+      }
+
+      let sym = match field_ty.0 {
+        STR_TYPE_ID => SYM_STATE_ARR_ROW_FIELD,
+        BOOL_TYPE_ID => SYM_STATE_ARR_ROW_FIELD_BOOL,
+        CHAR_TYPE_ID => SYM_STATE_ARR_ROW_FIELD_CHAR,
+        _ if is_float => SYM_STATE_ARR_ROW_FIELD_FLOAT,
+        _ => SYM_STATE_ARR_ROW_FIELD_INT,
+      };
+
+      self.emitter.emit_mov_imm(X0, slot as u16);
+      self.emit_extern_call(sym);
+    }
+
+    self.emitter.emit_mov_imm(X0, slot as u16);
+    self.emit_extern_call(SYM_STATE_ARR_ROW_END);
+  }
+
   /// Emit `mov x2, value; mov x1, index; mov w0, slot;
   /// bl _zo_state_arr_set` — the reactive `[]str` item write.
   /// Highest registers first so a later move never clobbers an
@@ -10184,6 +10822,76 @@ impl<'a> ARM64Gen<'a> {
     self.emit_extern_call(SYM_STATE_ARR_SET);
   }
 
+  /// Emit the reactive `todos[row].field` read, leaving the field's
+  /// `i64` in `x0` (moved into `dst` when allocated). Scalar fields
+  /// only — the captured key is `int`/`uint`/`bool`/`char`.
+  fn emit_state_arr_row_field_get(
+    &mut self,
+    slot: u32,
+    row_off: u32,
+    field: u32,
+    dst: Option<Register>,
+  ) {
+    self.ensure_runtime_dylib_registered();
+
+    self.emitter.emit_mov_imm(X2, field as u16);
+    self.emit_ldr_sp(X1, row_off);
+    self.emitter.emit_mov_imm(X0, slot as u16);
+    self.emit_extern_call(SYM_STATE_ARR_ROW_FIELD_GET);
+
+    if let Some(dst_reg) = dst
+      && dst_reg != X0
+    {
+      self.emitter.emit_mov_reg(dst_reg, X0);
+    }
+  }
+
+  /// Emit the reactive `todos[row].field = value` write. Stages the
+  /// value first (GP `x3`, or `d0` for a `float`) so the later arg
+  /// moves can't clobber it, then calls the typed setter — which
+  /// marks the slot dirty so the bound list re-renders.
+  fn emit_state_arr_row_field_set(
+    &mut self,
+    slot: u32,
+    row_off: u32,
+    field: u32,
+    value: ValueId,
+    field_ty: TyId,
+  ) {
+    self.ensure_runtime_dylib_registered();
+
+    let is_float =
+      field_ty.0 >= FLOAT_TYPE_ID_MIN && field_ty.0 <= FLOAT_TYPE_ID_MAX;
+
+    if is_float {
+      let fp = self.alloc_fp_reg(value).unwrap_or(D0);
+
+      if fp != D0 {
+        self.emitter.emit_fmov_fp(D0, fp);
+      }
+    } else {
+      let val_reg = self.alloc_reg(value).unwrap_or(X3);
+
+      if val_reg != X3 {
+        self.emitter.emit_mov_reg(X3, val_reg);
+      }
+    }
+
+    self.emitter.emit_mov_imm(X2, field as u16);
+    self.emit_ldr_sp(X1, row_off);
+    self.emitter.emit_mov_imm(X0, slot as u16);
+
+    let sym = match field_ty.0 {
+      STR_TYPE_ID => SYM_STATE_ARR_ROW_FIELD_SET_STR,
+      BOOL_TYPE_ID => SYM_STATE_ARR_ROW_FIELD_SET_BOOL,
+      CHAR_TYPE_ID => SYM_STATE_ARR_ROW_FIELD_SET_CHAR,
+      _ if is_float => SYM_STATE_ARR_ROW_FIELD_SET_FLOAT,
+      _ => SYM_STATE_ARR_ROW_FIELD_SET_INT,
+    };
+
+    self.emit_extern_call(sym);
+  }
+
   /// The reactive slot id for `sym`, minting a fresh one (the
   /// next free index) when the symbol isn't bound yet. Slots
   /// share one id space across scalar, string, and array state —
@@ -10197,6 +10905,16 @@ impl<'a> ARM64Gen<'a> {
 
       self.reactive_slots.insert(sym, slot);
       slot
+    }
+  }
+
+  /// The store backing reactive list slot `sym` — the single decision
+  /// point mapping element kind to FFI symbols (see [`ReactiveStore`]).
+  fn reactive_store(&self, sym: &Symbol) -> ReactiveStore {
+    if self.reactive_row_slots.contains(sym) {
+      ReactiveStore::Rows
+    } else {
+      ReactiveStore::Strs
     }
   }
 

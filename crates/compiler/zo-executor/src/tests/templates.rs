@@ -860,7 +860,11 @@ fn test_compound_interp_emits_computed_binding() {
   // recompute the text on each state change.
   let source = r#"fun main() {
   mut count: int = 0;
-  imu view: </> ::= <p>{when count == 1 ? "x" : "y"}</p>;
+  imu inc: Fn() = fn() => count += 1;
+  imu view: </> ::= <>
+    <button @click={inc}>+</button>
+    <p>{when count == 1 ? "x" : "y"}</p>
+  </>;
   #render view;
 }"#;
 
@@ -900,20 +904,19 @@ fn test_compound_interp_emits_computed_binding() {
 
   let (_cmd_idx, cb) = &computed[0];
 
-  // Captures must list `count` (the only mut local
-  // referenced in the brace).
+  // The dependency is `count` — a reactive cell because `inc`
+  // writes it; the runtime re-runs the closure when it changes.
   let count_sym = interner.symbol("count").expect("count must be interned");
 
   assert_eq!(cb.captures, vec![count_sym]);
 
-  // The closure FunDef must be emitted with the same
-  // symbol DCE relies on for liveness.
+  // The closure reads its dep from the cell, so it takes no params.
   let has_closure = sir.instructions.iter().any(|i| {
     matches!(
       i,
       Insn::FunDef {
         name,
-        kind: FunctionKind::Closure { capture_count: 1 },
+        kind: FunctionKind::Closure { capture_count: 0 },
         ..
       } if *name == cb.closure_name
     )
@@ -1749,6 +1752,170 @@ fun main() {
   #render page;
 }"#,
     ErrorKind::StatementInTemplate,
+  );
+}
+
+#[test]
+fn field_access_list_item_lowers() {
+  // `{t.task}` over a `[]Struct` resolves to a field recipe — no
+  // longer the unsupported error (phase 1).
+  assert_no_errors(
+    r#"
+struct Todo { task: str }
+
+fun main() {
+  mut todos: []Todo = [];
+
+  imu page ::= <ul>{todos.map(fn(t) => <li>{t.task}</li>)}</ul>;
+
+  #render page;
+}"#,
+  );
+}
+
+#[test]
+fn unknown_field_list_item_reports_unsupported() {
+  // A field the struct doesn't have can't resolve to an index.
+  assert_execution_error(
+    r#"
+struct Todo { task: str }
+
+fun main() {
+  mut todos: []Todo = [];
+
+  imu page ::= <ul>{todos.map(fn(t) => <li>{t.missing}</li>)}</ul>;
+
+  #render page;
+}"#,
+    ErrorKind::UnsupportedListItem,
+  );
+}
+
+#[test]
+fn component_list_item_reports_unsupported() {
+  // `row` is not a component — an attributed unknown tag stays
+  // unsupported.
+  assert_execution_error(
+    r#"
+fun main() {
+  mut todos := ["a", "b"];
+
+  imu page ::= <ul>{todos.map(fn(t) => <row task={t}></row>)}</ul>;
+
+  #render page;
+}"#,
+    ErrorKind::UnsupportedListItem,
+  );
+}
+
+#[test]
+fn component_list_item_inlines_with_field_props() {
+  // A component used per item inlines its body, mapping each
+  // `prop={t.field}` to the item field (phase 2).
+  assert_no_errors(
+    r#"
+struct Todo { task: str }
+
+fun todo(task: str) -> </> {
+  return <li>{task}</li>;
+}
+
+fun main() {
+  mut todos: []Todo = [];
+
+  imu page ::= <ul>{todos.map(fn(t) => <todo task={t.task}></todo>)}</ul>;
+
+  #render page;
+}"#,
+  );
+}
+
+#[test]
+fn component_list_item_callback_prop_lowers() {
+  // A component callback prop `on_step={fn() => …}` synthesizes a
+  // handler; the body's `@click={on_step}` lowers to a per-row event
+  // (phase 2 callbacks, parent-capturing handler).
+  assert_no_errors(
+    r#"
+struct Todo { task: str }
+
+fun todo(task: str, on_step: Fn() -> unit) -> </> {
+  return <li>{task}<button @click={on_step}>+</button></li>;
+}
+
+fun main() {
+  mut todos: []Todo = [];
+  mut count: int = 0;
+
+  imu page ::= <ul>{todos.map(fn(t) =>
+    <todo task={t.task} on_step={fn() => count += 1}></todo>
+  )}</ul>;
+
+  #render page;
+}"#,
+  );
+}
+
+#[test]
+fn list_item_captured_index_handler_lowers() {
+  assert_no_errors(
+    r#"
+struct Todo { id: int, task: str, done: bool }
+
+fun main() {
+  mut todos: []Todo = [];
+
+  imu page ::= <ul>{todos.map(fn(t, i) =>
+    <li>{t.task}<button @click={fn() => todos[i].done = !todos[i].done}>x</button></li>
+  )}</ul>;
+
+  #render page;
+}"#,
+  );
+}
+
+#[test]
+fn list_item_self_field_handler_lowers() {
+  assert_no_errors(
+    r#"
+struct Todo { id: int, task: str, done: bool }
+
+fun main() {
+  mut todos: []Todo = [];
+
+  imu page ::= <ul>{todos.map(fn(t) =>
+    <li>{t.task}<button @click={fn() => t.done = !t.done}>x</button></li>
+  )}</ul>;
+
+  #render page;
+}"#,
+  );
+}
+
+#[test]
+fn array_elem_field_assign_carries_owner() {
+  assert_sir_structure(
+    r#"
+struct Todo { id: int, task: str, done: bool }
+
+fun main() {
+  mut todos: []Todo = [Todo { id = 1, task = "a", done = false }];
+
+  todos[0].done = !todos[0].done;
+}"#,
+    |sir| {
+      let owned_index = sir
+        .iter()
+        .any(|insn| matches!(insn, Insn::ArrayIndex { owner: Some(_), .. }));
+
+      assert!(owned_index, "todos[0] should carry its array root as owner");
+
+      let field_store = sir
+        .iter()
+        .any(|insn| matches!(insn, Insn::FieldStore { .. }));
+
+      assert!(field_store, "todos[0].done = … should emit a FieldStore");
+    },
   );
 }
 

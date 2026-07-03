@@ -12,15 +12,12 @@
 //!   reused set of `u32` indices — no per-event allocation.
 //! - [`BindingGraph`]: a CSR from state slot → the commands
 //!   that slot drives, built once from the flat binding tables.
-//! - [`reconcile_list`] / [`apply_list_bindings`] /
-//!   [`apply_computed_bindings`]: the list + computed binding
-//!   appliers, shared by the `aot` and `zo run` paths.
+//! - [`reconcile_list`] / [`apply_list_bindings`]: the list
+//!   binding appliers, shared by the `aot` and `zo run` paths.
 
-use crate::evaluator::HandlerEvaluator;
 use crate::render::{StateCell, StateValue};
 
-use zo_interner::Symbol;
-use zo_sir::{Insn, ListItemCmd};
+use zo_sir::ListItemCmd;
 use zo_ui_protocol::{Attr, UiCommand};
 
 /// A bit-packed set of `u32` indices, sized once and reused.
@@ -176,6 +173,9 @@ pub enum BindingRef {
   /// `commands[cmd_idx]` is a computed `Text`; `computed_id`
   /// indexes the bindings' computed table.
   Computed { cmd_idx: u32, computed_id: u32 },
+  /// `commands[cmd_idx]` is a conditional region anchor; `cond_id`
+  /// indexes the bindings' conditional table.
+  Conditional { cmd_idx: u32, cond_id: u32 },
 }
 
 impl BindingRef {
@@ -185,7 +185,8 @@ impl BindingRef {
       Self::Text { cmd_idx }
       | Self::Attr { cmd_idx, .. }
       | Self::List { cmd_idx, .. }
-      | Self::Computed { cmd_idx, .. } => cmd_idx,
+      | Self::Computed { cmd_idx, .. }
+      | Self::Conditional { cmd_idx, .. } => cmd_idx,
     }
   }
 }
@@ -281,6 +282,85 @@ impl BindingGraph {
         out.mark(target.cmd_idx());
       }
     }
+  }
+
+  /// Bucket the path-specific bindings the `dirty` slots drive —
+  /// attr, computed, list, conditional — into `out` (cleared
+  /// first), each id unique. `Text` targets are excluded: they
+  /// carry no closure or reconcile, so `refresh_dirty` applies
+  /// them in place. The caller then re-runs exactly these
+  /// selected bindings instead of scanning every one — the O(N)
+  /// scan replaced by an O(affected) walk. A binding reached
+  /// through two dirty deps is selected once.
+  pub fn collect(&self, dirty: &[u32], out: &mut SelectedBindings) {
+    out.clear();
+
+    for &slot in dirty {
+      for target in self.targets(slot) {
+        match *target {
+          BindingRef::Text { .. } => {}
+          BindingRef::Attr { attr_idx, .. } => out.push_attr(attr_idx),
+          BindingRef::Computed { computed_id, .. } => {
+            out.push_computed(computed_id)
+          }
+          BindingRef::List { list_id, .. } => out.push_list(list_id),
+          BindingRef::Conditional { cond_id, .. } => {
+            out.push_conditional(cond_id)
+          }
+        }
+      }
+    }
+  }
+}
+
+/// The path-specific bindings a set of dirty slots drives, keyed
+/// by table id and deduplicated. Filled by [`BindingGraph::collect`]
+/// so the refresh re-runs only the affected closures / reconciles,
+/// never the whole table. Reused across events — [`Self::clear`]
+/// keeps the allocation.
+#[derive(Clone, Debug, Default)]
+pub struct SelectedBindings {
+  /// Indices into the attr binding table.
+  pub attrs: Vec<u32>,
+  /// Indices into the computed binding table.
+  pub computed: Vec<u32>,
+  /// Indices into the list binding table.
+  pub lists: Vec<u32>,
+  /// Indices into the conditional binding table.
+  pub conditionals: Vec<u32>,
+}
+
+impl SelectedBindings {
+  /// Empty every bucket, keeping the backing capacity.
+  pub fn clear(&mut self) {
+    self.attrs.clear();
+    self.computed.clear();
+    self.lists.clear();
+    self.conditionals.clear();
+  }
+
+  fn push_attr(&mut self, id: u32) {
+    push_unique(&mut self.attrs, id);
+  }
+
+  fn push_computed(&mut self, id: u32) {
+    push_unique(&mut self.computed, id);
+  }
+
+  fn push_list(&mut self, id: u32) {
+    push_unique(&mut self.lists, id);
+  }
+
+  fn push_conditional(&mut self, id: u32) {
+    push_unique(&mut self.conditionals, id);
+  }
+}
+
+/// Append `id` unless already present. Affected sets per event are
+/// tiny, so a linear check beats a hash set's overhead.
+fn push_unique(ids: &mut Vec<u32>, id: u32) {
+  if !ids.contains(&id) {
+    ids.push(id);
   }
 }
 
@@ -452,12 +532,6 @@ fn longest_increasing_subsequence(seq: &[u32]) -> Vec<usize> {
   result
 }
 
-/// `(cmd_idx, closure_name, capture_map)` triples ready to feed
-/// [`apply_computed_bindings`]. The `capture_map` is the same
-/// `(param_index, slot_index)` shape click handlers use to
-/// resolve a closure's captures against the shared state table.
-pub type ResolvedComputedBindings = Vec<(usize, Symbol, Vec<(usize, usize)>)>;
-
 /// Splat each list binding's per-item recipe into the commands
 /// buffer. The placeholder `UiCommand::Text(_)` at `cmd_idx` is
 /// REPLACED with N rendered items — `Vec::splice` shifts the
@@ -480,14 +554,15 @@ pub fn apply_list_bindings(
   for (cmd_idx, slot_idx, recipe) in list_binds {
     let target = (*cmd_idx as isize + offset) as usize;
 
-    // Borrow the items under the cell's lock — avoids cloning
-    // `Vec<String>` per event just to walk it. `None` means the
-    // cell isn't `Strs(_)`, so leave the placeholder alone.
-    let Some(rendered) = cells[*slot_idx].with_strs(|items| {
+    // Borrow the items under the cell's lock — avoids cloning per
+    // event just to walk it. A `Strs` cell renders scalar `{item}`
+    // lists; a `Rows` cell renders `{item.field}` over a struct
+    // list. Any other variant leaves the placeholder alone.
+    let strs = cells[*slot_idx].with_strs(|items| {
       let mut out: Vec<UiCommand> =
         Vec::with_capacity(items.len() * recipe.len().max(1));
 
-      for item in items {
+      for (row_idx, item) in items.iter().enumerate() {
         for step in recipe {
           match step {
             ListItemCmd::Element { tag, attrs } => {
@@ -502,13 +577,76 @@ pub fn apply_list_bindings(
             ListItemCmd::TextFromItem => {
               out.push(UiCommand::Text(item.clone()));
             }
+            // A field recipe pairs with a `Rows` cell, never `Strs`
+            // — empty rather than panic if the pairing ever slips.
+            ListItemCmd::TextFromItemField { .. } => {
+              out.push(UiCommand::Text(String::new()));
+            }
+            ListItemCmd::Event {
+              event_kind,
+              handler,
+            } => out.push(UiCommand::Event {
+              widget_id: format!("{handler}__{row_idx}"),
+              event_kind: *event_kind,
+              handler: handler.clone(),
+            }),
           }
         }
       }
 
       out
-    }) else {
-      continue;
+    });
+
+    let rendered = match strs {
+      Some(out) => out,
+      None => {
+        let rows = cells[*slot_idx].with_rows(|rows| {
+          let mut out: Vec<UiCommand> =
+            Vec::with_capacity(rows.len() * recipe.len().max(1));
+
+          for (row_idx, row) in rows.iter().enumerate() {
+            for step in recipe {
+              match step {
+                ListItemCmd::Element { tag, attrs } => {
+                  out.push(UiCommand::Element {
+                    tag: tag.clone(),
+                    attrs: attrs.clone(),
+                    self_closing: false,
+                  });
+                }
+                ListItemCmd::EndElement => out.push(UiCommand::EndElement),
+                ListItemCmd::Text(s) => out.push(UiCommand::Text(s.clone())),
+                ListItemCmd::TextFromItemField { field } => {
+                  let text =
+                    row.get(*field as usize).cloned().unwrap_or_default();
+
+                  out.push(UiCommand::Text(text));
+                }
+                // `{item}` over a struct row has no single value —
+                // join the fields so it degrades to readable text.
+                ListItemCmd::TextFromItem => {
+                  out.push(UiCommand::Text(row.join(" ")));
+                }
+                ListItemCmd::Event {
+                  event_kind,
+                  handler,
+                } => out.push(UiCommand::Event {
+                  widget_id: format!("{handler}__{row_idx}"),
+                  event_kind: *event_kind,
+                  handler: handler.clone(),
+                }),
+              }
+            }
+          }
+
+          out
+        });
+
+        match rows {
+          Some(out) => out,
+          None => continue,
+        }
+      }
     };
 
     let new_len = rendered.len();
@@ -605,33 +743,6 @@ pub fn shift_for_deltas(cmd_idx: usize, deltas: &[(usize, isize)]) -> usize {
   shifted.max(0) as usize
 }
 
-/// Re-run each computed binding's closure over the current state
-/// cells and stamp the returned value (rendered via `display()`)
-/// into its bound `UiCommand::Text` slot. Shared by the
-/// per-event patch loop and the initial-render pass — both
-/// drive the same evaluator + string snapshot so they can't
-/// drift.
-pub fn apply_computed_bindings(
-  new_cmds: &mut [UiCommand],
-  computed_binds: &ResolvedComputedBindings,
-  cells: &[StateCell],
-  sir: &[Insn],
-  strings: &[String],
-) {
-  for (cmd_idx, closure_name, cap_map) in computed_binds {
-    let mut eval = HandlerEvaluator::new();
-
-    let result =
-      eval.execute(sir, *closure_name, cells, cap_map, strings, None);
-
-    if let Some(val) = result
-      && let Some(UiCommand::Text(s)) = new_cmds.get_mut(*cmd_idx)
-    {
-      *s = val.display();
-    }
-  }
-}
-
 /// Patch a `Text` command's content to `new` when it differs.
 /// Returns whether it changed — so the caller marks the command
 /// dirty only on a real change (steady-state UI loops re-fire on
@@ -719,7 +830,9 @@ pub fn refresh_dirty(
             out.mark(cmd_idx);
           }
         }
-        BindingRef::Computed { .. } | BindingRef::List { .. } => {}
+        BindingRef::Computed { .. }
+        | BindingRef::List { .. }
+        | BindingRef::Conditional { .. } => {}
       }
     }
   }
@@ -760,6 +873,42 @@ mod tests {
 
     assert!(set.is_empty());
     assert!(!set.contains(1000));
+  }
+
+  #[test]
+  fn apply_list_bindings_renders_struct_row_fields() {
+    // `<li>{t.task} {t.done}</li>` over two rows — a `Rows` cell
+    // resolves each `TextFromItemField` to `row[field]`.
+    let recipe = vec![
+      ListItemCmd::Element {
+        tag: zo_ui_protocol::ElementTag::Li,
+        attrs: vec![],
+      },
+      ListItemCmd::TextFromItemField { field: 0 },
+      ListItemCmd::Text(" ".to_string()),
+      ListItemCmd::TextFromItemField { field: 1 },
+      ListItemCmd::EndElement,
+    ];
+
+    let cells = vec![StateCell::new(StateValue::Rows(vec![
+      vec!["wash".to_string(), "true".to_string()],
+      vec!["cook".to_string(), "false".to_string()],
+    ]))];
+
+    let mut cmds = vec![UiCommand::Text(String::new())];
+    let binds = vec![(0usize, 0usize, recipe)];
+
+    apply_list_bindings(&mut cmds, &binds, &cells);
+
+    let texts: Vec<&str> = cmds
+      .iter()
+      .filter_map(|c| match c {
+        UiCommand::Text(s) => Some(s.as_str()),
+        _ => None,
+      })
+      .collect();
+
+    assert_eq!(texts, vec!["wash", " ", "true", "cook", " ", "false"]);
   }
 
   #[test]
@@ -850,6 +999,84 @@ mod tests {
     // Dirtying slot 1 fans out to commands 4 and 6.
     graph.dirty_commands(&[1], &mut out);
     assert_eq!(out.to_vec(), vec![4, 6]);
+  }
+
+  #[test]
+  fn collect_buckets_by_kind_and_dedups() {
+    // slot 1 → attr#0 + list#0; slots 2 AND 3 → the same
+    // computed#0 (a two-dep `{a + b}`); slot 4 → conditional#0.
+    let edges = vec![
+      (0u32, BindingRef::Text { cmd_idx: 0 }),
+      (
+        1u32,
+        BindingRef::Attr {
+          cmd_idx: 1,
+          attr_idx: 0,
+        },
+      ),
+      (
+        1u32,
+        BindingRef::List {
+          cmd_idx: 2,
+          list_id: 0,
+        },
+      ),
+      (
+        2u32,
+        BindingRef::Computed {
+          cmd_idx: 3,
+          computed_id: 0,
+        },
+      ),
+      (
+        3u32,
+        BindingRef::Computed {
+          cmd_idx: 3,
+          computed_id: 0,
+        },
+      ),
+      (
+        4u32,
+        BindingRef::Conditional {
+          cmd_idx: 4,
+          cond_id: 0,
+        },
+      ),
+    ];
+    let graph = BindingGraph::from_edges(5, &edges);
+    let mut selected = SelectedBindings::default();
+
+    graph.collect(&[1, 2, 3, 4], &mut selected);
+
+    assert_eq!(selected.attrs, vec![0]);
+    assert_eq!(selected.lists, vec![0]);
+    // Reached through both slot 2 and slot 3 — selected once.
+    assert_eq!(selected.computed, vec![0]);
+    assert_eq!(selected.conditionals, vec![0]);
+  }
+
+  #[test]
+  fn collect_excludes_text_and_clears_stale() {
+    let edges = vec![
+      (0u32, BindingRef::Text { cmd_idx: 0 }),
+      (
+        1u32,
+        BindingRef::Computed {
+          cmd_idx: 1,
+          computed_id: 7,
+        },
+      ),
+    ];
+    let graph = BindingGraph::from_edges(2, &edges);
+    let mut selected = SelectedBindings::default();
+
+    // A prior fill that `collect` must clear first.
+    selected.attrs.push(99);
+    graph.collect(&[0, 1], &mut selected);
+
+    // Text drives no selection; the stale attr id is gone.
+    assert!(selected.attrs.is_empty());
+    assert_eq!(selected.computed, vec![7]);
   }
 
   #[test]

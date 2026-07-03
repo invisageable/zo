@@ -1,0 +1,23 @@
+-- test-build-pass: struct list item with int, str, and bool fields.
+-- Each field formats through its typed row FFI at push.
+
+struct Todo { id: int, task: str, done: bool }
+
+fun main() {
+  mut todos: []Todo = [];
+
+  imu page ::= <>
+    <button @click={fn() => todos.push(Todo {
+      id = 1,
+      task = "wash",
+      done = false,
+    })}>
+      add
+    </button>
+    <ul>
+      {todos.map(fn(todo) => <li>{todo.id} {todo.task} {todo.done}</li>)}
+    </ul>
+  </>;
+
+  #render page;
+}

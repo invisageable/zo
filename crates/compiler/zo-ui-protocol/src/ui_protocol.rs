@@ -15,6 +15,47 @@ use serde::{Deserialize, Serialize};
 /// wrapping makes a collision with real user text impossible.
 pub const LIST_ITEM_SENTINEL: &str = "\u{0}__zo_list_item__\u{0}";
 
+/// The per-field placeholder inside a struct-list recipe, with the
+/// field index appended (`…__N`). `<li>{t.task}</li>` over a
+/// `[]Struct` embeds one of these per `{t.field}`; the runtime
+/// substitutes `row[N]` for it. Same NUL-wrapped collision-proof
+/// shape as [`LIST_ITEM_SENTINEL`].
+pub const LIST_ITEM_FIELD_SENTINEL_PREFIX: &str = "\u{0}__zo_list_field__\u{0}";
+
+/// Encode a field-`N` list placeholder (`LIST_ITEM_FIELD_SENTINEL_PREFIX`
+/// + the index).
+pub fn list_item_field_sentinel(field: u16) -> String {
+  format!("{LIST_ITEM_FIELD_SENTINEL_PREFIX}{field}")
+}
+
+/// Decode a field-`N` list placeholder back to its index, or `None`
+/// when `text` is not a field sentinel.
+pub fn list_item_field_index(text: &str) -> Option<u16> {
+  text
+    .strip_prefix(LIST_ITEM_FIELD_SENTINEL_PREFIX)
+    .and_then(|n| n.parse().ok())
+}
+
+/// Handler-name prefix for a row control wired to the item's own
+/// closure field (`@change={t.on_click}` over a `Fn` field). The
+/// suffix is the field index; each row dispatches the closure stored
+/// at that field. Distinct from a synthesized parent-captured handler.
+pub const LIST_ITEM_CLOSURE_HANDLER_PREFIX: &str = "__zo_item_closure_";
+
+/// Encode the handler name for the item closure stored at field `N`.
+pub fn list_item_closure_handler(field: u16) -> String {
+  format!("{LIST_ITEM_CLOSURE_HANDLER_PREFIX}{field}")
+}
+
+/// Decode an item-closure handler name back to its field index, or
+/// `None` for an ordinary handler. The dispatcher reads the firing
+/// row's field-`N` value (the closure box pointer) and invokes it.
+pub fn list_item_closure_field(name: &str) -> Option<u16> {
+  name
+    .strip_prefix(LIST_ITEM_CLOSURE_HANDLER_PREFIX)
+    .and_then(|n| n.parse().ok())
+}
+
 /// Stylesheet scope.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub enum StyleScope {

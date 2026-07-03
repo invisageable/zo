@@ -2,6 +2,7 @@
 
 use zo_codegen_web::WebGen;
 
+use zo_runtime_render::aot::{ListViewOp, UpdateReport, ViewDelta};
 use zo_runtime_render::render::{
   EventPayload, EventRegistry, RuntimeConfig, build_event_map,
 };
@@ -13,6 +14,10 @@ pub struct Runtime {
   events: EventRegistry,
   /// Shared command buffer — single source of truth.
   commands: std::sync::Arc<std::sync::Mutex<Vec<UiCommand>>>,
+  /// Per-event report the registry fills; the patch loop reads its
+  /// `removed` to drop a popped list item without an `innerHTML`
+  /// rebuild.
+  report: std::sync::Arc<std::sync::Mutex<UpdateReport>>,
 }
 
 impl Runtime {
@@ -27,6 +32,9 @@ impl Runtime {
       config,
       events: EventRegistry::new(),
       commands: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+      report: std::sync::Arc::new(std::sync::Mutex::new(
+        UpdateReport::default(),
+      )),
     }
   }
 
@@ -41,6 +49,15 @@ impl Runtime {
   /// Set event handler registry.
   pub fn set_events(&mut self, events: EventRegistry) {
     self.events = events;
+  }
+
+  /// Share the registry's update report so the patch loop can read what
+  /// each event did (e.g. a popped list item).
+  pub fn set_report(
+    &mut self,
+    report: std::sync::Arc<std::sync::Mutex<UpdateReport>>,
+  ) {
+    self.report = report;
   }
 
   /// Run the application with HTML in webview
@@ -66,6 +83,9 @@ impl Runtime {
       commands: Vec<UiCommand>,
       /// Shared buffer — handlers write here.
       shared: std::sync::Arc<std::sync::Mutex<Vec<UiCommand>>>,
+      /// Shared report — handlers fill it; the patch loop reads
+      /// `removed` to drop a popped list item in place.
+      report: std::sync::Arc<std::sync::Mutex<UpdateReport>>,
       /// Reused across patch-loop frames so the
       /// length-mismatch fallback's `render_body_inner`
       /// doesn't allocate a fresh `String` buffer +
@@ -173,10 +193,42 @@ impl Runtime {
           .cloned();
 
         if let Some(name) = handler_name {
+          // Decode the firing row from the widget id (the DOM
+          // `data-id` is the encoded decimal) so a per-row handler
+          // (`fn(t, i) => … todos[i] …`) reads `i` via `zo_event_row`;
+          // `-1` for a top-level control.
+          zo_runtime_render::aot::set_event_row(
+            zo_runtime_render::aot::decode_row(widget_id.parse().unwrap_or(0)),
+          );
+
           self.events.dispatch(&name, &payload);
 
-          // Read updated commands from shared buffer.
+          // Read updated commands + what the event did from shared
+          // state.
           let updated = self.shared.lock().unwrap().clone();
+          let delta = self.report.lock().unwrap().delta.clone();
+
+          // `ZO_UI_TRACE=1` prints the patch path per event so a manual
+          // run confirms the incremental path fired, not a silent
+          // rebuild.
+          if std::env::var_os("ZO_UI_TRACE").is_some() {
+            let path = match &delta {
+              ViewDelta::Removed(_) => "list-remove (removeChild + re-index)",
+              ViewDelta::Inserted(_) => {
+                "list-insert (insertAdjacentHTML + re-index)"
+              }
+              ViewDelta::Moved(_) => "list-move (relocate + re-index)",
+              ViewDelta::MultiEdit(_) => {
+                "list-multi-edit (replay ops + re-index)"
+              }
+              _ if self.commands.len() != updated.len() => {
+                "rebuild (innerHTML)"
+              }
+              _ => "patch (text/attr in place)",
+            };
+
+            eprintln!("[zo-ui] {path}");
+          }
 
           // Granular DOM update: walk the command diff and
           // emit a targeted JS patch for each changed
@@ -185,8 +237,12 @@ impl Runtime {
           // works for text, attributes, and future element
           // types.
           if let Some(wv) = &self.webview {
-            let js =
-              build_patch_js(&mut self.renderer, &self.commands, &updated);
+            let js = build_patch_js(
+              &mut self.renderer,
+              &self.commands,
+              &updated,
+              &delta,
+            );
 
             if !js.is_empty() {
               wv.evaluate_script(&js).ok();
@@ -209,6 +265,7 @@ impl Runtime {
       events: self.events,
       commands,
       shared: self.commands,
+      report: self.report,
       renderer: html_renderer,
       proxy,
       webview: None,
@@ -398,8 +455,130 @@ fn build_patch_js(
   renderer: &mut WebGen,
   old: &[UiCommand],
   new: &[UiCommand],
+  delta: &ViewDelta,
 ) -> String {
+  // A length-changing multi-edit: replay the lowered op sequence —
+  // removes (descending) then inserts (ascending) — each editing the
+  // DOM by data-zo-cmd id and re-indexing so the next op sees the
+  // right ids. The aot gate guarantees a survivor throughout, so every
+  // insert finds a live anchor (a full clear-then-refill reports
+  // `Rebuild` instead).
+  if let ViewDelta::MultiEdit(list_ops) = delta {
+    let mut js = String::new();
+
+    for op in list_ops {
+      match *op {
+        ListViewOp::Remove { at, count } => {
+          let shifted = at + count;
+
+          js.push_str(&format!(
+            "var e=document.querySelector('[data-zo-cmd=\"{at}\"]');\
+             if(e)e.remove();\
+             document.querySelectorAll('[data-zo-cmd]').forEach(function(n){{\
+             var i=+n.getAttribute('data-zo-cmd');\
+             if(i>={shifted})n.setAttribute('data-zo-cmd',i-{count});}});",
+          ));
+        }
+        ListViewOp::Insert { at, count, .. } => {
+          let displaced = at + count;
+          let preceding = at.saturating_sub(count);
+          let fragment = renderer.render_fragment(&new[at..at + count], at);
+
+          // Bump ids at/after the splice to make room, then anchor on
+          // the displaced item (mid / front) or, failing that, the
+          // preceding item (tail).
+          js.push_str(&format!(
+            "document.querySelectorAll('[data-zo-cmd]').forEach(function(n){{\
+             var i=+n.getAttribute('data-zo-cmd');\
+             if(i>={at})n.setAttribute('data-zo-cmd',i+{count});}});\
+             var d=document.querySelector('[data-zo-cmd=\"{displaced}\"]');\
+             if(d)d.insertAdjacentHTML('beforebegin',{frag});\
+             else{{var p=document.querySelector('[data-zo-cmd=\"{preceding}\"]');\
+             if(p)p.insertAdjacentHTML('afterend',{frag});}}",
+            frag = escape_js_string(&fragment),
+          ));
+        }
+      }
+    }
+
+    return js;
+  }
+
+  // A reorder is same-length, so it must be caught before the pairwise
+  // diff (which would text-patch every displaced item). Relocate the
+  // item's DOM node, then re-number the two shifted id ranges: the
+  // moved block by `to_at - from_at`, the items it passed by ∓count.
+  if let ViewDelta::Moved(block) = delta
+    && matches!(new.get(block.to_at), Some(UiCommand::Element { .. }))
+  {
+    let from_at = block.from_at;
+    let to_at = block.to_at;
+    let count = block.count;
+    let from_end = from_at + count;
+    let moved_delta = to_at as isize - from_at as isize;
+    let (place, between_lo, between_hi, between_delta) = if from_at < to_at {
+      ("after", from_end, to_at + count, -(count as isize))
+    } else {
+      ("before", to_at, from_at, count as isize)
+    };
+
+    return format!(
+      "var m=document.querySelector('[data-zo-cmd=\"{from_at}\"]');\
+       var a=document.querySelector('[data-zo-cmd=\"{to_at}\"]');\
+       if(m&&a){{a.{place}(m);\
+       document.querySelectorAll('[data-zo-cmd]').forEach(function(n){{\
+       var i=+n.getAttribute('data-zo-cmd');var v=i;\
+       if(i>={from_at}&&i<{from_end})v=i+({moved_delta});\
+       else if(i>={between_lo}&&i<{between_hi})v=i+({between_delta});\
+       n.setAttribute('data-zo-cmd',v);}});}}",
+    );
+  }
+
   if old.len() != new.len() {
+    // A single list item popped: drop its root element by id and shift
+    // every later element's id back over the gap. This keeps the
+    // surviving DOM — and so its focus, scroll, and IME state — where a
+    // full `innerHTML` rebuild would lose them.
+    if let ViewDelta::Removed(block) = delta
+      && old.len() == new.len() + block.count
+      && matches!(old.get(block.at), Some(UiCommand::Element { .. }))
+    {
+      let at = block.at;
+      let count = block.count;
+      let shifted = at + count;
+
+      return format!(
+        "var e=document.querySelector('[data-zo-cmd=\"{at}\"]');\
+         if(e)e.remove();\
+         document.querySelectorAll('[data-zo-cmd]').forEach(function(n){{\
+         var i=+n.getAttribute('data-zo-cmd');\
+         if(i>={shifted})n.setAttribute('data-zo-cmd',i-{count});}});",
+      );
+    }
+
+    // A single list item inserted mid-list: bump every id at or after
+    // the splice up to make room, then splice just the new item's DOM
+    // in before the element it displaced — the surviving DOM (and its
+    // focus / scroll / IME state) stays put.
+    if let ViewDelta::Inserted(block) = delta
+      && new.len() == old.len() + block.count
+      && matches!(new.get(block.at), Some(UiCommand::Element { .. }))
+    {
+      let at = block.at;
+      let count = block.count;
+      let anchor = at + count;
+      let fragment = renderer.render_fragment(&new[at..at + count], at);
+
+      return format!(
+        "document.querySelectorAll('[data-zo-cmd]').forEach(function(n){{\
+         var i=+n.getAttribute('data-zo-cmd');\
+         if(i>={at})n.setAttribute('data-zo-cmd',i+{count});}});\
+         var a=document.querySelector('[data-zo-cmd=\"{anchor}\"]');\
+         if(a)a.insertAdjacentHTML('beforebegin',{});",
+        escape_js_string(&fragment),
+      );
+    }
+
     let html = renderer.render_body_inner(new);
 
     // The bridge.js click/input handlers were registered
@@ -408,8 +587,8 @@ fn build_patch_js(
     //
     // KNOWN: a full innerHTML replacement loses input
     // focus, scroll position, and IME composition state.
-    // Acceptable for the wip's empty-list-grows-by-one
-    // shape; revisit when keyed reconciliation lands.
+    // Still the path for inserts / reorders / multi-edits until
+    // their keyed view ops land.
     return format!("document.body.innerHTML={};", escape_js_string(&html),);
   }
 
@@ -698,6 +877,7 @@ mod tests {
 
   // ─── build_patch_js tests ──────────────────────────────
 
+  use zo_runtime_render::aot::{InsertedItems, MovedItems, RemovedItems};
   use zo_ui_protocol::{Attr, ElementTag, PropValue};
 
   fn text(s: &str) -> UiCommand {
@@ -717,7 +897,10 @@ mod tests {
     let old = vec![text("hello"), text("world")];
     let new = old.clone();
 
-    assert_eq!(build_patch_js(&mut WebGen::new(), &old, &new), "");
+    assert_eq!(
+      build_patch_js(&mut WebGen::new(), &old, &new, &ViewDelta::InPlace),
+      ""
+    );
   }
 
   #[test]
@@ -725,7 +908,8 @@ mod tests {
     let old = vec![text("hello"), text("world")];
     let new = vec![text("hello"), text("zo")];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new);
+    let js =
+      build_patch_js(&mut WebGen::new(), &old, &new, &ViewDelta::InPlace);
 
     // Only the second command changed — expect one patch on
     // idx=1 with the new content.
@@ -752,7 +936,8 @@ mod tests {
       Attr::str_prop("src", "/b.png"),
     ])];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new);
+    let js =
+      build_patch_js(&mut WebGen::new(), &old, &new, &ViewDelta::InPlace);
 
     assert!(js.contains("setAttribute"), "should setAttribute: {js}");
     assert!(js.contains("src"), "should target src attr: {js}");
@@ -779,7 +964,8 @@ mod tests {
       },
     ])];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new);
+    let js =
+      build_patch_js(&mut WebGen::new(), &old, &new, &ViewDelta::InPlace);
 
     assert!(js.contains("setAttribute"), "should setAttribute: {js}");
     assert!(js.contains("width"), "should target width attr: {js}");
@@ -799,7 +985,8 @@ mod tests {
       Attr::str_prop("src", "/b.png"),
     ])];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new);
+    let js =
+      build_patch_js(&mut WebGen::new(), &old, &new, &ViewDelta::InPlace);
 
     assert_eq!(
       js.matches("setAttribute").count(),
@@ -821,7 +1008,8 @@ mod tests {
       img(vec![Attr::str_prop("src", "/d.png")]),
     ];
 
-    let js = build_patch_js(&mut WebGen::new(), &old, &new);
+    let js =
+      build_patch_js(&mut WebGen::new(), &old, &new, &ViewDelta::InPlace);
 
     // Two attr changes (idx 0 and idx 2), no text change.
     assert_eq!(
@@ -834,5 +1022,331 @@ mod tests {
       0,
       "no textContent calls expected, got: {js}"
     );
+  }
+
+  #[test]
+  fn build_patch_js_list_remove_drops_item_in_place_not_innerhtml() {
+    // <ul><li>a</li><li>b</li></ul> → pop "a": item root at cmd 1,
+    // stride 3.
+    let li = |s: &str| {
+      vec![
+        UiCommand::Element {
+          tag: ElementTag::Li,
+          attrs: vec![],
+          self_closing: false,
+        },
+        text(s),
+        UiCommand::EndElement,
+      ]
+    };
+    let ul = || UiCommand::Element {
+      tag: ElementTag::Ul,
+      attrs: vec![],
+      self_closing: false,
+    };
+
+    let mut old = vec![ul()];
+    old.extend(li("a"));
+    old.extend(li("b"));
+    old.push(UiCommand::EndElement);
+
+    let mut new = vec![ul()];
+    new.extend(li("b"));
+    new.push(UiCommand::EndElement);
+
+    let js = build_patch_js(
+      &mut WebGen::new(),
+      &old,
+      &new,
+      &ViewDelta::Removed(RemovedItems { at: 1, count: 3 }),
+    );
+
+    assert!(!js.contains("innerHTML"), "a pop must not rebuild: {js}");
+    assert!(js.contains(".remove()"), "drops the item element: {js}");
+    assert!(
+      js.contains("[data-zo-cmd=\"1\"]"),
+      "targets the removed item root at index 1: {js}"
+    );
+    assert!(
+      js.contains("forEach") && js.contains("setAttribute"),
+      "re-indexes the surviving elements: {js}"
+    );
+  }
+
+  #[test]
+  fn build_patch_js_length_change_without_hint_rebuilds() {
+    // A length change with no `removed` / `inserted` hint falls back
+    // to innerHTML.
+    let old = vec![text("a")];
+    let new = vec![text("a"), text("b")];
+
+    let js =
+      build_patch_js(&mut WebGen::new(), &old, &new, &ViewDelta::Rebuild);
+
+    assert!(js.contains("innerHTML"), "no hint rebuilds: {js}");
+  }
+
+  #[test]
+  fn build_patch_js_mid_insert_splices_in_place() {
+    // <ul><li>a</li><li>b</li></ul> — insert "c" before "b" (item b's
+    // `<li>` is at command 4). The hint drives an in-place splice, not
+    // an innerHTML rebuild.
+    let li = |t: &str| {
+      vec![
+        UiCommand::Element {
+          tag: ElementTag::Li,
+          attrs: vec![],
+          self_closing: false,
+        },
+        UiCommand::Text(t.into()),
+        UiCommand::EndElement,
+      ]
+    };
+    let ul = || UiCommand::Element {
+      tag: ElementTag::Ul,
+      attrs: vec![],
+      self_closing: false,
+    };
+
+    let mut old = vec![ul()];
+    old.extend(li("a"));
+    old.extend(li("b"));
+    old.push(UiCommand::EndElement);
+
+    let mut new = vec![ul()];
+    new.extend(li("a"));
+    new.extend(li("c"));
+    new.extend(li("b"));
+    new.push(UiCommand::EndElement);
+
+    let js = build_patch_js(
+      &mut WebGen::new(),
+      &old,
+      &new,
+      &ViewDelta::Inserted(InsertedItems { at: 4, count: 3 }),
+    );
+
+    assert!(
+      !js.contains("innerHTML"),
+      "a mid insert must not rebuild: {js}"
+    );
+    assert!(
+      js.contains("insertAdjacentHTML"),
+      "splices the new item's DOM in: {js}"
+    );
+    assert!(
+      js.contains("[data-zo-cmd=\"7\"]"),
+      "inserts before the displaced element (id 4 bumped to 7): {js}"
+    );
+    assert!(
+      js.contains("forEach") && js.contains("setAttribute"),
+      "re-indexes the shifted elements: {js}"
+    );
+    assert!(
+      js.contains("data-zo-cmd=\\\"4\\\"") || js.contains("data-zo-cmd=\"4\""),
+      "the inserted item carries its global id 4: {js}"
+    );
+  }
+
+  #[test]
+  fn build_patch_js_reorder_relocates_node_in_place() {
+    // <ul><li>a</li><li>b</li><li>c</li></ul> — move c (root id 7) to
+    // the front: from_at=7 > to_at=1, so it slots before "a", not a
+    // rebuild.
+    let li = |t: &str| {
+      vec![
+        UiCommand::Element {
+          tag: ElementTag::Li,
+          attrs: vec![],
+          self_closing: false,
+        },
+        UiCommand::Text(t.into()),
+        UiCommand::EndElement,
+      ]
+    };
+    let ul = || UiCommand::Element {
+      tag: ElementTag::Ul,
+      attrs: vec![],
+      self_closing: false,
+    };
+
+    let mut old = vec![ul()];
+    old.extend(li("a"));
+    old.extend(li("b"));
+    old.extend(li("c"));
+    old.push(UiCommand::EndElement);
+
+    let mut new = vec![ul()];
+    new.extend(li("c"));
+    new.extend(li("a"));
+    new.extend(li("b"));
+    new.push(UiCommand::EndElement);
+
+    let js = build_patch_js(
+      &mut WebGen::new(),
+      &old,
+      &new,
+      &ViewDelta::Moved(MovedItems {
+        from_at: 7,
+        to_at: 1,
+        count: 3,
+      }),
+    );
+
+    assert!(
+      !js.contains("innerHTML"),
+      "a reorder must not rebuild: {js}"
+    );
+    assert!(
+      js.contains("a.before(m)"),
+      "moves the node up, before the target position: {js}"
+    );
+    assert!(
+      js.contains("[data-zo-cmd=\"7\"]") && js.contains("[data-zo-cmd=\"1\"]"),
+      "grabs the moved item (7) and its anchor (1): {js}"
+    );
+    assert!(
+      js.contains("forEach") && js.contains("setAttribute"),
+      "re-indexes the shifted ranges: {js}"
+    );
+    assert!(
+      js.contains("(-6)") && js.contains("(3)"),
+      "moved block shifts by to-from, passed items by +count: {js}"
+    );
+  }
+
+  #[test]
+  fn build_patch_js_multi_remove_drops_each_in_place() {
+    // <ul>a b c</ul> → remove a (root id 1) and c (root id 7). The ops
+    // arrive descending, so each removeChild + re-index composes; no
+    // rebuild.
+    let li = |t: &str| {
+      vec![
+        UiCommand::Element {
+          tag: ElementTag::Li,
+          attrs: vec![],
+          self_closing: false,
+        },
+        UiCommand::Text(t.into()),
+        UiCommand::EndElement,
+      ]
+    };
+    let ul = || UiCommand::Element {
+      tag: ElementTag::Ul,
+      attrs: vec![],
+      self_closing: false,
+    };
+
+    let mut old = vec![ul()];
+    old.extend(li("a"));
+    old.extend(li("b"));
+    old.extend(li("c"));
+    old.push(UiCommand::EndElement);
+
+    let mut new = vec![ul()];
+    new.extend(li("b"));
+    new.push(UiCommand::EndElement);
+
+    let ops = [
+      ListViewOp::Remove { at: 7, count: 3 },
+      ListViewOp::Remove { at: 1, count: 3 },
+    ];
+    let js = build_patch_js(
+      &mut WebGen::new(),
+      &old,
+      &new,
+      &ViewDelta::MultiEdit(ops.to_vec()),
+    );
+
+    assert!(
+      !js.contains("innerHTML"),
+      "a multi-remove must not rebuild: {js}"
+    );
+    assert_eq!(
+      js.matches(".remove()").count(),
+      2,
+      "one removeChild per dropped item: {js}"
+    );
+    assert!(
+      js.contains("[data-zo-cmd=\"7\"]") && js.contains("[data-zo-cmd=\"1\"]"),
+      "targets both dropped item roots (7 and 1): {js}"
+    );
+    assert!(
+      js.contains("forEach") && js.contains("setAttribute"),
+      "re-indexes the survivors: {js}"
+    );
+  }
+
+  #[test]
+  fn build_patch_js_mixed_multi_edit_replays_ops() {
+    // <ul>a b</ul> → <ul>a c d</ul>: remove b, insert c and d. The
+    // lowered ops — one remove then two inserts — replay in place, not
+    // an innerHTML rebuild.
+    let li = |t: &str| {
+      vec![
+        UiCommand::Element {
+          tag: ElementTag::Li,
+          attrs: vec![],
+          self_closing: false,
+        },
+        UiCommand::Text(t.into()),
+        UiCommand::EndElement,
+      ]
+    };
+    let ul = || UiCommand::Element {
+      tag: ElementTag::Ul,
+      attrs: vec![],
+      self_closing: false,
+    };
+
+    let mut old = vec![ul()];
+    old.extend(li("a"));
+    old.extend(li("b"));
+    old.push(UiCommand::EndElement);
+
+    let mut new = vec![ul()];
+    new.extend(li("a"));
+    new.extend(li("c"));
+    new.extend(li("d"));
+    new.push(UiCommand::EndElement);
+
+    let ops = [
+      ListViewOp::Remove { at: 4, count: 3 },
+      ListViewOp::Insert {
+        at: 4,
+        count: 3,
+        index: 1,
+      },
+      ListViewOp::Insert {
+        at: 7,
+        count: 3,
+        index: 2,
+      },
+    ];
+    let js = build_patch_js(
+      &mut WebGen::new(),
+      &old,
+      &new,
+      &ViewDelta::MultiEdit(ops.to_vec()),
+    );
+
+    assert!(
+      !js.contains("innerHTML"),
+      "a mixed multi-edit must not rebuild: {js}"
+    );
+    assert_eq!(
+      js.matches(".remove()").count(),
+      1,
+      "one removeChild for b: {js}"
+    );
+    assert_eq!(
+      js.matches("insertAdjacentHTML").count(),
+      4,
+      "two anchor branches (displaced / preceding) per inserted item: {js}"
+    );
+    // The fragment HTML is `escape_js_string`d, so `>c<` reads as the
+    // escaped `\x3ec\x3c`.
+    assert!(js.contains("\\x3ec\\x3c"), "renders the inserted c: {js}");
+    assert!(js.contains("\\x3ed\\x3c"), "renders the inserted d: {js}");
   }
 }

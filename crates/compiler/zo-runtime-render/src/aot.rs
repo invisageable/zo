@@ -11,16 +11,18 @@
 //! and builds the registry through here, then drives its own UI.
 
 use crate::reactive::{
-  BindingGraph, BindingRef, DirtyCommands, DirtySet, ListEdit, reconcile_list,
-  refresh_dirty,
+  BindingGraph, BindingRef, DirtyCommands, DirtySet, ListEdit,
+  SelectedBindings, reconcile_list, refresh_dirty,
 };
 use crate::render::{EventHandler, EventRegistry};
 
+use zo_ui_protocol::closure_box;
 use zo_ui_protocol::codec::{self, CodecError};
-use zo_ui_protocol::{ConditionalPayload, LIST_ITEM_SENTINEL, UiCommand};
+use zo_ui_protocol::{Attr, ConditionalPayload, LIST_ITEM_SENTINEL, UiCommand};
 
 use std::collections::HashSet;
 use std::slice;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// The global reactive state, one `Vec<i64>` per program.
@@ -30,27 +32,116 @@ static STATE: OnceLock<Mutex<Vec<i64>>> = OnceLock::new();
 static STR_STATE: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
 
 /// The array-typed reactive state — one `Vec<String>` per slot,
-/// backing `mut []str` reactive arrays (the list-binding
-/// `items_var`). A compiled handler's `todos.push(x)` lowers to
-/// `zo_state_arr_push`, which the list refresh reads to re-render
-/// the `<ul>`. Slots share the one id space with `STATE` /
-/// `STR_STATE`; a given slot is only ever one kind.
+/// backing a `mut []str` reactive list. Slots share one id space
+/// with the scalar stores; a slot is only ever one kind.
 static ARR_STATE: OnceLock<Mutex<Vec<Vec<String>>>> = OnceLock::new();
 
-/// The struct-typed reactive state — the raw bytes of one struct
-/// value per slot, backing a `mut S` (a user struct) that a handler
-/// captures and mutates through a `mut self` method (e.g. a `Rng` the
-/// handler advances with `rng.range(…)`). Unlike a scalar, the value
-/// has no UI binding; `zo_state_get_struct` hands back a *stable*
-/// pointer into the slot so the method mutates it in place and the
-/// next event sees the advanced state. Slots share the one id space
-/// with `STATE` / `STR_STATE` / `ARR_STATE`.
+/// The struct-typed reactive state — raw bytes of one struct per
+/// slot, backing a `mut S` a handler mutates through a `mut self`
+/// method. `zo_state_get_struct` returns a stable pointer into the
+/// slot, so the mutation persists into the next event. Shares the
+/// one id space; a slot is only ever one kind.
 static STRUCT_STATE: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
 
-/// Slots written since the last drain. A state write marks its
-/// slot here; `drain_dirty` empties it after each event so the
-/// runtime refreshes only the bindings that actually changed.
+/// One typed field of a reactive struct row. Stored typed, not
+/// stringified, so the list formats it on demand and a per-row event
+/// can hand it to its handler.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FieldVal {
+  /// An `int` / `uint` field.
+  Int(i64),
+  /// A `str` field.
+  Str(String),
+  /// A `bool` field.
+  Bool(bool),
+  /// A `float` field.
+  Float(f64),
+  /// A `char` field.
+  Char(char),
+}
+
+impl FieldVal {
+  /// Format the field as the text replacing its `{item.field}`
+  /// placeholder.
+  pub fn display(&self) -> String {
+    match self {
+      FieldVal::Int(value) => value.to_string(),
+      FieldVal::Str(text) => text.clone(),
+      FieldVal::Bool(flag) => flag.to_string(),
+      FieldVal::Float(value) => value.to_string(),
+      FieldVal::Char(value) => value.to_string(),
+    }
+  }
+
+  /// The field as an `i64` event argument. `str` is not a scalar, so
+  /// it yields 0.
+  pub fn as_i64(&self) -> i64 {
+    match self {
+      FieldVal::Int(value) => *value,
+      FieldVal::Bool(flag) => *flag as i64,
+      FieldVal::Char(value) => *value as i64,
+      FieldVal::Float(value) => *value as i64,
+      FieldVal::Str(_) => 0,
+    }
+  }
+}
+
+/// The struct-row reactive state — one `Vec<Vec<FieldVal>>` per slot
+/// (rows × typed fields), backing a `mut []Struct` reactive list.
+/// Shares the one id space; a slot is only ever one kind.
+static ARR_ROWS_STATE: OnceLock<Mutex<Vec<Vec<Vec<FieldVal>>>>> =
+  OnceLock::new();
+
+/// Slots written since the last drain, so the runtime refreshes only
+/// the bindings that changed. `drain_dirty` empties it.
 static DIRTY: OnceLock<Mutex<DirtySet>> = OnceLock::new();
+
+/// Flag bit marking a `u32` widget id as a per-row list control. A
+/// top-level id is a small dense counter below this bit, so the two
+/// id spaces never overlap.
+pub const LIST_WIDGET_FLAG: u32 = 0x8000_0000;
+
+/// Row bits in the low end of a per-row widget id — 65 536 rows per
+/// list.
+const LIST_ROW_BITS: u32 = 16;
+
+/// Mask selecting the row out of a per-row widget id.
+const LIST_ROW_MASK: u32 = (1 << LIST_ROW_BITS) - 1;
+
+/// Pack a per-row widget id: `flag | base | row`. `base` (the event's
+/// ordinal in its list) sits above the row, so every `(event, row)`
+/// pair gets a distinct `u32`. Overflowing rows saturate into
+/// aliasing rather than corrupt another control.
+pub fn encode_list_widget(base: u32, row: usize) -> u32 {
+  LIST_WIDGET_FLAG | (base << LIST_ROW_BITS) | (row as u32 & LIST_ROW_MASK)
+}
+
+/// The row carried by a per-row widget id, or `-1` for a top-level
+/// control.
+pub fn decode_row(widget_id: u32) -> i64 {
+  if widget_id & LIST_WIDGET_FLAG != 0 {
+    (widget_id & LIST_ROW_MASK) as i64
+  } else {
+    -1
+  }
+}
+
+/// The list row currently dispatching, or `-1` outside a per-row
+/// event. Dispatch is synchronous on the UI thread, so a relaxed
+/// atomic suffices.
+static CURRENT_EVENT_ROW: AtomicI64 = AtomicI64::new(-1);
+
+/// Record the row about to dispatch, or `-1` for a non-row event.
+pub fn set_event_row(row: i64) {
+  CURRENT_EVENT_ROW.store(row, Ordering::Relaxed);
+}
+
+/// The list row currently dispatching, or `-1` outside a per-row
+/// event.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_event_row() -> i64 {
+  CURRENT_EVENT_ROW.load(Ordering::Relaxed)
+}
 
 fn state() -> &'static Mutex<Vec<i64>> {
   STATE.get_or_init(|| Mutex::new(Vec::new()))
@@ -68,6 +159,10 @@ fn struct_state() -> &'static Mutex<Vec<Vec<u8>>> {
   STRUCT_STATE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+fn arr_rows_state() -> &'static Mutex<Vec<Vec<Vec<FieldVal>>>> {
+  ARR_ROWS_STATE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
 fn dirty() -> &'static Mutex<DirtySet> {
   DIRTY.get_or_init(|| Mutex::new(DirtySet::default()))
 }
@@ -77,7 +172,10 @@ fn dirty() -> &'static Mutex<DirtySet> {
 /// caller's reused scratch buffer — no allocation on the event
 /// path.
 pub fn drain_dirty(into: &mut Vec<u32>) {
-  dirty().lock().unwrap().drain_into(into);
+  dirty()
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .drain_into(into);
 }
 
 /// Encode `bytes` into `[len: u64][bytes][null]` layout — mirrors
@@ -145,6 +243,23 @@ pub struct ConditionalBindingAbi {
   pub _pad: u32,
   pub payload_ptr: *const u8,
   pub payload_len: usize,
+}
+
+/// One reactive computed `{expr}` binding (`<p>{n * 2}</p>`). The
+/// runtime invokes `code_ptr` — the bare, no-capture `__interp_N`
+/// recompute closure (`extern "C" fn() -> i64`) — takes the returned
+/// length-prefixed `str`, and sets `commands[cmd_idx]`'s `Text`. The
+/// blob at `(deps_ptr, deps_len)` is a postcard `Vec<u32>` of the
+/// state slots the closure reads, so the dirty path re-fires only
+/// when one of them changes. Field order + sizes are ABI: `cmd_idx`@0,
+/// `_pad`@4, `code_ptr`@8, `deps_ptr`@16, `deps_len`@24 (32 bytes).
+#[repr(C)]
+pub struct ComputedBindingAbi {
+  pub cmd_idx: u32,
+  pub _pad: u32,
+  pub code_ptr: *const (),
+  pub deps_ptr: *const u8,
+  pub deps_len: usize,
 }
 
 /// One reactive attribute binding (`<input value={input_val}>`).
@@ -226,6 +341,12 @@ pub struct ZoRuntimeContext {
   /// Number of `ConditionalBindingAbi`s at
   /// `conditional_bindings_ptr`.
   pub conditional_bindings_count: usize,
+  /// Pointer to an array of `ComputedBindingAbi` records —
+  /// reactive `{expr}` text (`<p>{n * 2}</p>`). Null / count 0 =
+  /// none. Read only when the program ships computed bindings.
+  pub computed_bindings_ptr: *const ComputedBindingAbi,
+  /// Number of `ComputedBindingAbi`s at `computed_bindings_ptr`.
+  pub computed_bindings_count: usize,
 }
 
 /// Send wrapper for a raw pointer or fn pointer. The exe's
@@ -262,33 +383,44 @@ pub unsafe fn decode_template(
 /// valid empty-string pointer rather than crashing.
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_init(count: u32) {
-  let mut state = state().lock().unwrap();
+  let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
 
   if state.len() < count as usize {
     state.resize(count as usize, 0);
   }
 
-  let mut str_state = str_state().lock().unwrap();
+  let mut str_state = str_state().lock().unwrap_or_else(|e| e.into_inner());
 
   if str_state.len() < count as usize {
     str_state.resize_with(count as usize, || encode_length_prefixed(b""));
   }
 
-  let mut arr_state = arr_state().lock().unwrap();
+  let mut arr_state = arr_state().lock().unwrap_or_else(|e| e.into_inner());
 
   if arr_state.len() < count as usize {
     arr_state.resize_with(count as usize, Vec::new);
   }
 
-  let mut struct_state = struct_state().lock().unwrap();
+  let mut struct_state =
+    struct_state().lock().unwrap_or_else(|e| e.into_inner());
 
   if struct_state.len() < count as usize {
     struct_state.resize_with(count as usize, Vec::new);
   }
 
+  let mut arr_rows_state =
+    arr_rows_state().lock().unwrap_or_else(|e| e.into_inner());
+
+  if arr_rows_state.len() < count as usize {
+    arr_rows_state.resize_with(count as usize, Vec::new);
+  }
+
   // Size the dirty set in lockstep (grow-only) so every
   // declared slot has a bit before the first write.
-  dirty().lock().unwrap().ensure(count as usize);
+  dirty()
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .ensure(count as usize);
 }
 
 /// Read state slot `slot`. Returns 0 for out-of-range
@@ -297,7 +429,7 @@ pub extern "C" fn zo_state_init(count: u32) {
 /// against a newer runtime should fail soft, not crash).
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_get(slot: u32) -> i64 {
-  let state = state().lock().unwrap();
+  let state = state().lock().unwrap_or_else(|e| e.into_inner());
 
   state.get(slot as usize).copied().unwrap_or(0)
 }
@@ -308,7 +440,7 @@ pub extern "C" fn zo_state_get(slot: u32) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_set(slot: u32, value: i64) {
   {
-    let mut state = state().lock().unwrap();
+    let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(s) = state.get_mut(slot as usize) else {
       return;
     };
@@ -318,7 +450,7 @@ pub extern "C" fn zo_state_set(slot: u32, value: i64) {
 
   // Mark dirty only after a successful write — a dropped
   // out-of-range write changes nothing, so it stays clean.
-  dirty().lock().unwrap().mark(slot);
+  dirty().lock().unwrap_or_else(|e| e.into_inner()).mark(slot);
 }
 
 /// Copy the length-prefixed string at `ptr` into the
@@ -344,7 +476,7 @@ pub unsafe extern "C" fn zo_state_set_str(slot: u32, ptr: *const u8) {
   let encoded = encode_length_prefixed(bytes);
 
   {
-    let mut str_state = str_state().lock().unwrap();
+    let mut str_state = str_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(slot_buf) = str_state.get_mut(slot as usize) else {
       return;
     };
@@ -352,23 +484,20 @@ pub unsafe extern "C" fn zo_state_set_str(slot: u32, ptr: *const u8) {
     *slot_buf = encoded;
   }
 
-  dirty().lock().unwrap().mark(slot);
+  dirty().lock().unwrap_or_else(|e| e.into_inner()).mark(slot);
 }
 
-/// Return a pointer to `slot`'s length-prefixed bytes.
-/// The pointer dangles only if a subsequent
-/// `zo_state_set_str` overwrites the same slot — same
-/// hazard the Rust borrow checker would reject for
-/// `let r = &v; v = ...; *r`. Out-of-range reads return a
-/// static empty length-prefixed buffer (never null), so
-/// codegen can unconditionally dereference.
+/// Return a pointer to `slot`'s length-prefixed bytes; it dangles if
+/// a later `zo_state_set_str` overwrites the slot. Out-of-range reads
+/// return a static empty buffer (never null) so codegen can
+/// dereference unconditionally.
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_get_str(slot: u32) -> *const u8 {
   // Matches `encode_length_prefixed(b"")` byte-for-byte;
   // `empty_static_matches_encoded_empty` enforces lockstep.
   static EMPTY: [u8; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0];
 
-  let str_state = str_state().lock().unwrap();
+  let str_state = str_state().lock().unwrap_or_else(|e| e.into_inner());
 
   match str_state.get(slot as usize) {
     Some(buf) => buf.as_ptr(),
@@ -376,17 +505,14 @@ pub extern "C" fn zo_state_get_str(slot: u32) -> *const u8 {
   }
 }
 
-/// Write the 8 bytes of `val` into struct slot `slot` — the seed
-/// write for a reactive `mut S` whose value lives in a register
-/// (a struct up to 8 bytes, like `Rng { bits }`, which AAPCS64
-/// returns by value). `main`'s `mut rng = Rng::new(seed)` lowers
-/// to this so the cell owns the bytes before any event reads them;
-/// the slot's address (from `zo_state_get_struct`) is then handed
-/// to the `mut self` method, which mutates these bytes in place.
+/// Seed-write the 8 bytes of `val` into struct slot `slot` — a
+/// reactive `mut S` up to 8 bytes (AAPCS64 returns it by value). The
+/// cell owns the bytes before any event reads the slot.
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_set_struct_word(slot: u32, val: i64) {
   {
-    let mut struct_state = struct_state().lock().unwrap();
+    let mut struct_state =
+      struct_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(slot_buf) = struct_state.get_mut(slot as usize) else {
       return;
     };
@@ -395,23 +521,19 @@ pub extern "C" fn zo_state_set_struct_word(slot: u32, val: i64) {
     slot_buf.extend_from_slice(&val.to_le_bytes());
   }
 
-  dirty().lock().unwrap().mark(slot);
+  dirty().lock().unwrap_or_else(|e| e.into_inner()).mark(slot);
 }
 
-/// Return a *stable* pointer to struct slot `slot`'s bytes. Unlike a
-/// scalar read, the caller mutates the struct in place through this
-/// pointer — a `mut self` method (`rng.range(…)`) writes the slot's
-/// fields directly, so the next event sees the advanced state. The
-/// slot Vec is pre-sized and never reallocated between events (only
-/// `set_struct` resizes it, and that runs in `main` before any
-/// event), so the pointer stays valid for the handler's duration.
-/// Out-of-range / unseeded reads return a static zeroed buffer so a
-/// stray dereference reads zeros instead of crashing.
+/// Return a stable pointer to struct slot `slot`'s bytes, so a `mut
+/// self` method mutates the struct in place and the next event sees
+/// the result. The slot Vec is never reallocated between events, so
+/// the pointer stays valid. Out-of-range reads return a static zeroed
+/// buffer.
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_get_struct(slot: u32) -> *const u8 {
   static EMPTY: [u8; 16] = [0; 16];
 
-  let struct_state = struct_state().lock().unwrap();
+  let struct_state = struct_state().lock().unwrap_or_else(|e| e.into_inner());
 
   match struct_state.get(slot as usize) {
     Some(buf) if !buf.is_empty() => buf.as_ptr(),
@@ -419,11 +541,9 @@ pub extern "C" fn zo_state_get_struct(slot: u32) -> *const u8 {
   }
 }
 
-/// Push the length-prefixed string at `ptr` onto array slot
-/// `slot`, marking the slot dirty. The compiled `todos.push(x)`
-/// on a reactive `[]str` lowers to this — the runtime copies the
-/// bytes, so they outlive the closure frame, and the dirty mark
-/// drives the list re-render.
+/// Push the length-prefixed string at `ptr` onto array slot `slot`
+/// and mark it dirty. The runtime copies the bytes, so they outlive
+/// the closure frame; the dirty mark drives the list re-render.
 ///
 /// # Safety
 ///
@@ -440,7 +560,7 @@ pub unsafe extern "C" fn zo_state_arr_push(slot: u32, ptr: *const u8) {
   let item = String::from_utf8_lossy(bytes).into_owned();
 
   {
-    let mut arr_state = arr_state().lock().unwrap();
+    let mut arr_state = arr_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(slot_vec) = arr_state.get_mut(slot as usize) else {
       return;
     };
@@ -448,14 +568,12 @@ pub unsafe extern "C" fn zo_state_arr_push(slot: u32, ptr: *const u8) {
     slot_vec.push(item);
   }
 
-  dirty().lock().unwrap().mark(slot);
+  dirty().lock().unwrap_or_else(|e| e.into_inner()).mark(slot);
 }
 
-/// Assign one item of a reactive `[]str` slot in place — the
-/// sibling of `zo_state_arr_push` for `todos[i] = v`. The value
-/// pointer is a length-prefixed string; an out-of-range index or
-/// slot is a no-op (never panic across the FFI boundary). Marks
-/// the slot dirty so the bound list re-renders.
+/// Assign one item of a reactive `[]str` slot in place — `todos[i] =
+/// v`. An out-of-range index or slot is a no-op (no panic across the
+/// FFI boundary). Marks the slot dirty so the list re-renders.
 ///
 /// # Safety
 ///
@@ -474,7 +592,7 @@ pub unsafe extern "C" fn zo_state_arr_set(
   let item = String::from_utf8_lossy(bytes).into_owned();
 
   {
-    let mut arr_state = arr_state().lock().unwrap();
+    let mut arr_state = arr_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(slot_vec) = arr_state.get_mut(slot as usize) else {
       return;
     };
@@ -485,14 +603,37 @@ pub unsafe extern "C" fn zo_state_arr_set(
     *entry = item;
   }
 
-  dirty().lock().unwrap().mark(slot);
+  dirty().lock().unwrap_or_else(|e| e.into_inner()).mark(slot);
+}
+
+/// Remove the element at `index` from array slot `slot` — the
+/// reactive `xs.remove(i)` for a `[]str` list (the string-store
+/// counterpart of `zo_state_arr_row_remove`). An out-of-range index
+/// or slot is a no-op and does NOT dirty the slot. Marks the slot
+/// dirty only on a real removal so the list re-renders.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_remove(slot: u32, index: u64) {
+  {
+    let mut arr_state = arr_state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(slot_vec) = arr_state.get_mut(slot as usize) else {
+      return;
+    };
+
+    if (index as usize) >= slot_vec.len() {
+      return;
+    }
+
+    slot_vec.remove(index as usize);
+  }
+
+  dirty().lock().unwrap_or_else(|e| e.into_inner()).mark(slot);
 }
 
 /// Number of elements in array slot `slot` (0 for an unset /
 /// out-of-range slot). The reactive `todos.len` read.
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_arr_len(slot: u32) -> u64 {
-  let arr_state = arr_state().lock().unwrap();
+  let arr_state = arr_state().lock().unwrap_or_else(|e| e.into_inner());
 
   arr_state.get(slot as usize).map_or(0, |v| v.len() as u64)
 }
@@ -502,24 +643,433 @@ pub extern "C" fn zo_state_arr_len(slot: u32) -> u64 {
 /// `ARR_STATE` lock while it walks the recipe. Empty for an
 /// unset / out-of-range slot.
 pub fn arr_slot_items(slot: u32) -> Vec<String> {
-  let arr_state = arr_state().lock().unwrap();
+  let arr_state = arr_state().lock().unwrap_or_else(|e| e.into_inner());
 
   arr_state.get(slot as usize).cloned().unwrap_or_default()
 }
 
+/// Begin a new struct row on row-slot `slot`. Codegen emits this,
+/// then one `zo_state_arr_row_field` per field, then
+/// `zo_state_arr_row_end` — the `mut []Struct` analogue of
+/// `zo_state_arr_push`. Out-of-range slots no-op.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_row_begin(slot: u32) {
+  let mut rows = arr_rows_state().lock().unwrap_or_else(|e| e.into_inner());
+
+  if let Some(slot_rows) = rows.get_mut(slot as usize) {
+    slot_rows.push(Vec::new());
+  }
+}
+
+/// Append one stringified field to the current row on slot `slot`.
+/// `ptr` is a length-prefixed string (already formatted by codegen);
+/// the bytes are copied so the row outlives the push.
+///
+/// # Safety
+///
+/// `ptr` must be null (empty field) or a valid length-prefixed
+/// string pointer that lives for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zo_state_arr_row_field(slot: u32, ptr: *const u8) {
+  let bytes: &[u8] = if ptr.is_null() {
+    b""
+  } else {
+    unsafe { read_length_prefixed(ptr) }
+  };
+
+  push_row_field(
+    slot,
+    FieldVal::Str(String::from_utf8_lossy(bytes).into_owned()),
+  );
+}
+
+/// Append an `int` field to the current row.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_row_field_int(slot: u32, value: i64) {
+  push_row_field(slot, FieldVal::Int(value));
+}
+
+/// Append a `bool` field to the current row.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_row_field_bool(slot: u32, value: i64) {
+  push_row_field(slot, FieldVal::Bool(value != 0));
+}
+
+/// Append a `float` field to the current row.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_row_field_float(slot: u32, value: f64) {
+  push_row_field(slot, FieldVal::Float(value));
+}
+
+/// Append a `char` field (a Unicode scalar by code point) to the row.
+/// An invalid scalar falls back to an empty `str` field.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_row_field_char(slot: u32, value: u32) {
+  let field = char::from_u32(value)
+    .map(FieldVal::Char)
+    .unwrap_or_else(|| FieldVal::Str(String::new()));
+
+  push_row_field(slot, field);
+}
+
+/// Append `field` to the current (last) row on slot `slot` — the
+/// shared tail of every `zo_state_arr_row_field*`.
+fn push_row_field(slot: u32, field: FieldVal) {
+  let mut rows = arr_rows_state().lock().unwrap_or_else(|e| e.into_inner());
+
+  if let Some(slot_rows) = rows.get_mut(slot as usize)
+    && let Some(row) = slot_rows.last_mut()
+  {
+    row.push(field);
+  }
+}
+
+/// Finish the current row on slot `slot`, marking it dirty so the
+/// bound list re-renders.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_row_end(slot: u32) {
+  dirty().lock().unwrap_or_else(|e| e.into_inner()).mark(slot);
+}
+
+/// Row count of the reactive `[]Struct` slot — `todos.len()` over a
+/// list state cell. Out-of-range / unset slots are length 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_rows_len(slot: u32) -> i64 {
+  let rows = arr_rows_state().lock().unwrap_or_else(|e| e.into_inner());
+
+  rows.get(slot as usize).map(Vec::len).unwrap_or(0) as i64
+}
+
+/// Read `row[field]` of the reactive `[]Struct` slot as an `i64` —
+/// `todos[row].field` for a scalar field (`int`/`uint`/`bool`/`char`).
+/// An out-of-range row or field yields 0 (`str` is not a scalar — it
+/// reads back as 0; rendering still uses the typed value).
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_row_field_get(
+  slot: u32,
+  row: u32,
+  field: u32,
+) -> i64 {
+  let rows = arr_rows_state().lock().unwrap_or_else(|e| e.into_inner());
+
+  rows
+    .get(slot as usize)
+    .and_then(|slot_rows| slot_rows.get(row as usize))
+    .and_then(|row| row.get(field as usize))
+    .map(FieldVal::as_i64)
+    .unwrap_or(0)
+}
+
+/// Write `row[field] = value` of the reactive `[]Struct` slot and
+/// mark it dirty so the bound list re-renders — `todos[row].field = v`
+/// for an `int` field. Out-of-range row/field no-op.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_row_field_set_int(
+  slot: u32,
+  row: u32,
+  field: u32,
+  value: i64,
+) {
+  set_row_field(slot, row, field, FieldVal::Int(value));
+}
+
+/// Write a `bool` field — `todos[row].field = v`.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_row_field_set_bool(
+  slot: u32,
+  row: u32,
+  field: u32,
+  value: i64,
+) {
+  set_row_field(slot, row, field, FieldVal::Bool(value != 0));
+}
+
+/// Write a `float` field — `todos[row].field = v`.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_row_field_set_float(
+  slot: u32,
+  row: u32,
+  field: u32,
+  value: f64,
+) {
+  set_row_field(slot, row, field, FieldVal::Float(value));
+}
+
+/// Write a `char` field — `todos[row].field = v`. An invalid scalar
+/// falls back to an empty `str` field.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_row_field_set_char(
+  slot: u32,
+  row: u32,
+  field: u32,
+  value: u32,
+) {
+  let field_val = char::from_u32(value)
+    .map(FieldVal::Char)
+    .unwrap_or_else(|| FieldVal::Str(String::new()));
+
+  set_row_field(slot, row, field, field_val);
+}
+
+/// Write a `str` field — `todos[row].field = v`.
+///
+/// # Safety
+///
+/// `ptr` must be null (empty field) or a valid length-prefixed
+/// string pointer that lives for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zo_state_arr_row_field_set_str(
+  slot: u32,
+  row: u32,
+  field: u32,
+  ptr: *const u8,
+) {
+  let bytes: &[u8] = if ptr.is_null() {
+    b""
+  } else {
+    unsafe { read_length_prefixed(ptr) }
+  };
+
+  set_row_field(
+    slot,
+    row,
+    field,
+    FieldVal::Str(String::from_utf8_lossy(bytes).into_owned()),
+  );
+}
+
+/// Overwrite `row[field]` on slot `slot` with `value` and mark the
+/// slot dirty — the shared tail of every `zo_state_arr_row_field_set_*`.
+fn set_row_field(slot: u32, row: u32, field: u32, value: FieldVal) {
+  let mut rows = arr_rows_state().lock().unwrap_or_else(|e| e.into_inner());
+
+  if let Some(slot_rows) = rows.get_mut(slot as usize)
+    && let Some(row_fields) = slot_rows.get_mut(row as usize)
+    && let Some(cell) = row_fields.get_mut(field as usize)
+  {
+    *cell = value;
+  }
+
+  drop(rows);
+  dirty().lock().unwrap_or_else(|e| e.into_inner()).mark(slot);
+}
+
+/// Remove row `row` from the reactive `[]Struct` slot and mark it
+/// dirty so the bound list re-renders without it — `todos.remove(i)`.
+/// An out-of-range row no-ops. The caller (a per-row event handler)
+/// passes the FIRING row, so repeated deletes stay correct even as
+/// earlier removals shift later rows down.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_arr_row_remove(slot: u32, row: u32) {
+  let mut rows = arr_rows_state().lock().unwrap_or_else(|e| e.into_inner());
+
+  if let Some(slot_rows) = rows.get_mut(slot as usize)
+    && (row as usize) < slot_rows.len()
+  {
+    slot_rows.remove(row as usize);
+  }
+
+  drop(rows);
+  dirty().lock().unwrap_or_else(|e| e.into_inner()).mark(slot);
+}
+
+/// Snapshot the struct rows of slot `slot` for the list re-render —
+/// cloned so the renderer never holds the `ARR_ROWS_STATE` lock
+/// while it walks the recipe. Empty for an unset / out-of-range slot.
+pub fn arr_slot_rows(slot: u32) -> Vec<Vec<FieldVal>> {
+  let rows = arr_rows_state().lock().unwrap_or_else(|e| e.into_inner());
+
+  rows.get(slot as usize).cloned().unwrap_or_default()
+}
+
 /// Render `recipe` once per element of `items`, substituting the
-/// element value for each sentinel `Text` placeholder. The
-/// per-item building block the list re-render splices over a
-/// placeholder command. An empty `items` yields no commands —
-/// the list collapses to nothing, as it should.
-pub fn render_list(items: &[String], recipe: &[UiCommand]) -> Vec<UiCommand> {
+/// element value for each sentinel `Text` placeholder. An empty
+/// `items` yields no commands.
+pub fn render_list(
+  items: &[String],
+  recipe: &[UiCommand],
+  slot: u32,
+) -> Vec<UiCommand> {
   let mut out = Vec::with_capacity(items.len() * recipe.len());
 
-  for item in items {
+  for (row_idx, item) in items.iter().enumerate() {
+    let mut event_ordinal = 0u32;
+
     for cmd in recipe {
       match cmd {
         UiCommand::Text(text) if text == LIST_ITEM_SENTINEL => {
           out.push(UiCommand::Text(item.clone()));
+        }
+        UiCommand::Event {
+          event_kind,
+          handler,
+          ..
+        } => {
+          push_per_row_event(
+            &mut out,
+            slot,
+            event_ordinal,
+            event_kind,
+            handler,
+            row_idx,
+          );
+
+          event_ordinal += 1;
+        }
+        other => out.push(other.clone()),
+      }
+    }
+  }
+
+  out
+}
+
+/// Emit a per-row event and tag its control with a `u32`-encoded
+/// `data-id` (`flag | base | row`). `base` (the slot and the event's
+/// ordinal) keeps one list's controls distinct from another's; the
+/// platform decodes the row at dispatch.
+fn push_per_row_event(
+  out: &mut Vec<UiCommand>,
+  slot: u32,
+  event_ordinal: u32,
+  event_kind: &zo_ui_protocol::EventKind,
+  handler: &str,
+  row_idx: usize,
+) {
+  let base = (slot << 8) | (event_ordinal & 0xFF);
+  let widget = encode_list_widget(base, row_idx).to_string();
+
+  if let Some(UiCommand::Element { attrs, .. }) = out
+    .iter_mut()
+    .rev()
+    .find(|cmd| matches!(cmd, UiCommand::Element { .. }))
+  {
+    attrs.push(Attr::str_prop("data-id", &widget));
+  }
+
+  out.push(UiCommand::Event {
+    widget_id: widget,
+    event_kind: *event_kind,
+    handler: handler.to_string(),
+  });
+}
+
+/// `true` when `recipe` is a struct-row recipe — it carries at least
+/// one field placeholder (`{item.field}`). Lets the re-render pick
+/// the row store + [`render_list_rows`] over the scalar path.
+pub fn recipe_is_rows(recipe: &[UiCommand]) -> bool {
+  recipe.iter().any(|cmd| {
+    matches!(cmd, UiCommand::Text(t)
+      if zo_ui_protocol::list_item_field_index(t).is_some())
+  })
+}
+
+/// The per-item diff keys for a list, read from whichever store backs
+/// it: the string items for a `[]str` list (`ARR_STATE`), or one key
+/// per struct row — its fields joined by a unit separator — for a
+/// `[]Struct` list (`ARR_ROWS_STATE`). The keyed diff and `list_keys`
+/// seed both go through here, so a struct list reconciles by row
+/// identity exactly as a value list does by its string — without this,
+/// a struct list's keys read the empty `ARR_STATE` and every edit
+/// falls to a full rebuild.
+pub fn list_item_keys(list: &ListBindingDecoded) -> Vec<String> {
+  if recipe_is_rows(&list.recipe) {
+    arr_slot_rows(list.items_slot)
+      .iter()
+      .map(|row| {
+        row
+          .iter()
+          .map(FieldVal::display)
+          .collect::<Vec<_>>()
+          .join("\u{1f}")
+      })
+      .collect()
+  } else {
+    arr_slot_items(list.items_slot)
+  }
+}
+
+/// Render `recipe` once per struct row, substituting `row[field]`
+/// for each field placeholder. The `mut []Struct` analogue of
+/// [`render_list`]; an out-of-range field renders empty.
+pub fn render_list_rows(
+  rows: &[Vec<FieldVal>],
+  recipe: &[UiCommand],
+  slot: u32,
+) -> Vec<UiCommand> {
+  let mut out = Vec::with_capacity(rows.len() * recipe.len());
+
+  for (row_idx, row) in rows.iter().enumerate() {
+    let mut event_ordinal = 0u32;
+
+    for cmd in recipe {
+      match cmd {
+        UiCommand::Text(text) => {
+          match zo_ui_protocol::list_item_field_index(text) {
+            Some(field) => {
+              let value = row
+                .get(field as usize)
+                .map(FieldVal::display)
+                .unwrap_or_default();
+
+              out.push(UiCommand::Text(value));
+            }
+            None => out.push(cmd.clone()),
+          }
+        }
+        UiCommand::Event {
+          event_kind,
+          handler,
+          ..
+        } => {
+          push_per_row_event(
+            &mut out,
+            slot,
+            event_ordinal,
+            event_kind,
+            handler,
+            row_idx,
+          );
+
+          event_ordinal += 1;
+        }
+        UiCommand::Element {
+          tag,
+          attrs,
+          self_closing,
+        } if attrs.iter().any(|attr| {
+          attr
+            .as_str()
+            .and_then(zo_ui_protocol::list_item_field_index)
+            .is_some()
+        }) =>
+        {
+          // A per-row dynamic attr (`checked={t.delete}`) encodes its
+          // item-field index as a sentinel — swap in this row's field.
+          let attrs = attrs
+            .iter()
+            .map(|attr| {
+              match attr
+                .as_str()
+                .and_then(zo_ui_protocol::list_item_field_index)
+              {
+                Some(field) => zo_ui_protocol::Attr::str_prop(
+                  attr.name(),
+                  &row
+                    .get(field as usize)
+                    .map(FieldVal::display)
+                    .unwrap_or_default(),
+                ),
+                None => attr.clone(),
+              }
+            })
+            .collect();
+
+          out.push(UiCommand::Element {
+            tag: tag.clone(),
+            attrs,
+            self_closing: *self_closing,
+          });
         }
         other => out.push(other.clone()),
       }
@@ -671,38 +1221,135 @@ pub unsafe fn decode_attr_bindings(
     .collect()
 }
 
+/// One computed `{expr}` binding decoded from the AOT context: the
+/// placeholder `Text` command it fills, the bare recompute-closure
+/// address, and the state slots it reads.
+pub struct ComputedBindingDecoded {
+  pub cmd_idx: usize,
+  pub code_ptr: u64,
+  pub dep_slots: Vec<u32>,
+}
+
+/// Decode the context's `ComputedBindingAbi` array. Null pointer →
+/// no bindings.
+///
+/// # Safety
+///
+/// `ctx.computed_bindings_ptr` must be null or point to
+/// `ctx.computed_bindings_count` valid entries whose `deps_ptr`
+/// ranges hold postcard-encoded `Vec<u32>` slot lists.
+pub unsafe fn decode_computed_bindings(
+  ctx: &ZoRuntimeContext,
+) -> Vec<ComputedBindingDecoded> {
+  if ctx.computed_bindings_ptr.is_null() {
+    return Vec::new();
+  }
+
+  let abis = unsafe {
+    slice::from_raw_parts(
+      ctx.computed_bindings_ptr,
+      ctx.computed_bindings_count,
+    )
+  };
+  let mut out = Vec::with_capacity(abis.len());
+
+  for abi in abis {
+    let bytes = unsafe { slice::from_raw_parts(abi.deps_ptr, abi.deps_len) };
+    let dep_slots =
+      codec::decode_payload::<Vec<u32>>(bytes).unwrap_or_default();
+
+    out.push(ComputedBindingDecoded {
+      cmd_idx: abi.cmd_idx as usize,
+      code_ptr: abi.code_ptr as u64,
+      dep_slots,
+    });
+  }
+
+  out
+}
+
 /// Re-apply each attribute binding whose slot passes `should_fire`
 /// — read the slot's current value and `set_attr` it on the bound
 /// element's attribute. The element already carries the attr name
 /// (it's `commands[cmd_idx].attrs[attr_idx]`), so no name blob
 /// crosses the ABI. A program-side `input_val = ""` clears the
 /// input this way.
+/// Re-apply one attribute binding — read the slot's current value
+/// and `set_attr` it on the bound element's attribute. The element
+/// already carries the attr name (`commands[cmd_idx].attrs[attr_idx]`),
+/// so no name blob crosses the ABI.
+fn apply_one_attr(cmds: &mut [UiCommand], attr: &AttrBindingDecoded) {
+  let Some(value) = state_slot_text(attr.slot, attr.is_str) else {
+    return;
+  };
+
+  // Resolve the attr name (immutable peek), then set it.
+  let name = match cmds.get(attr.cmd_idx) {
+    Some(UiCommand::Element { attrs: a, .. }) => {
+      a.get(attr.attr_idx).map(|x| x.name().to_string())
+    }
+    _ => None,
+  };
+
+  if let Some(name) = name
+    && let Some(cmd) = cmds.get_mut(attr.cmd_idx)
+  {
+    cmd.set_attr(&name, &value);
+  }
+}
+
 fn apply_attr_bindings(
   cmds: &mut [UiCommand],
   attrs: &[AttrBindingDecoded],
   should_fire: impl Fn(u32) -> bool,
 ) {
   for attr in attrs {
-    if !should_fire(attr.slot) {
-      continue;
+    if should_fire(attr.slot) {
+      apply_one_attr(cmds, attr);
+    }
+  }
+}
+
+/// Recompute each computed `{expr}` whose dep slots pass `should_fire`
+/// — invoke its bare closure, read the returned length-prefixed `str`,
+/// and write it into the bound `Text`. The closure reads its deps from
+/// the state cells, so it takes no arguments.
+/// Recompute one computed `{expr}` — invoke its bare closure, read
+/// the returned length-prefixed `str`, and write it into the bound
+/// `Text`. The closure reads its deps from the state cells, so it
+/// takes no arguments.
+fn recompute_computed(
+  cmds: &mut [UiCommand],
+  binding: &ComputedBindingDecoded,
+) {
+  // SAFETY: `code_ptr` is the bare, even code pointer of a
+  // no-capture `__interp_N` closure emitted by codegen
+  // (`extern "C" fn() -> i64`); it returns a pointer to a
+  // length-prefixed `str` buffer that outlives the call.
+  let text = unsafe {
+    let invoke: extern "C" fn() -> i64 = std::mem::transmute(binding.code_ptr);
+    let ptr = invoke() as *const u8;
+
+    if ptr.is_null() {
+      return;
     }
 
-    let Some(value) = state_slot_text(attr.slot, attr.is_str) else {
-      continue;
-    };
+    String::from_utf8_lossy(read_length_prefixed(ptr)).into_owned()
+  };
 
-    // Resolve the attr name (immutable peek), then set it.
-    let name = match cmds.get(attr.cmd_idx) {
-      Some(UiCommand::Element { attrs: a, .. }) => {
-        a.get(attr.attr_idx).map(|x| x.name().to_string())
-      }
-      _ => None,
-    };
+  if let Some(UiCommand::Text(text_cmd)) = cmds.get_mut(binding.cmd_idx) {
+    *text_cmd = text;
+  }
+}
 
-    if let Some(name) = name
-      && let Some(cmd) = cmds.get_mut(attr.cmd_idx)
-    {
-      cmd.set_attr(&name, &value);
+fn apply_computed_bindings(
+  cmds: &mut [UiCommand],
+  computed: &[ComputedBindingDecoded],
+  should_fire: impl Fn(u32) -> bool,
+) {
+  for binding in computed {
+    if binding.dep_slots.iter().any(|&slot| should_fire(slot)) {
+      recompute_computed(cmds, binding);
     }
   }
 }
@@ -732,6 +1379,7 @@ pub unsafe fn rebuild_with_regions(
     attrs,
     lists,
     conditionals,
+    computed,
   } = inputs;
   let mut cmds = base.to_vec();
 
@@ -747,6 +1395,10 @@ pub unsafe fn rebuild_with_regions(
   // commands (e.g. the `<input>`), all of which sit before any
   // region in the current shapes.
   apply_attr_bindings(&mut cmds, attrs, |_| true);
+
+  // Computed text applies before splices too — `<p>{n * 2}</p>` sits
+  // in the base, ahead of any region in the current shapes.
+  apply_computed_bindings(&mut cmds, computed, |_| true);
 
   // Conditional regions splice FIRST, against base coordinates;
   // their deltas shift every later list anchor — the same order
@@ -808,8 +1460,21 @@ pub unsafe fn rebuild_with_regions(
       continue;
     }
 
-    let items = arr_slot_items(list.items_slot);
-    let rendered = render_list(&items, &list.recipe);
+    // A struct-row recipe (`{item.field}`) reads the row store; a
+    // scalar recipe (`{item}`) reads the string store.
+    let rendered = if recipe_is_rows(&list.recipe) {
+      render_list_rows(
+        &arr_slot_rows(list.items_slot),
+        &list.recipe,
+        list.items_slot,
+      )
+    } else {
+      render_list(
+        &arr_slot_items(list.items_slot),
+        &list.recipe,
+        list.items_slot,
+      )
+    };
     let new_len = rendered.len();
 
     cmds.splice(target..target + 1, rendered);
@@ -828,6 +1493,7 @@ pub struct RebuildInputs<'a> {
   pub attrs: &'a [AttrBindingDecoded],
   pub lists: &'a [ListBindingDecoded],
   pub conditionals: &'a [ConditionalDecoded],
+  pub computed: &'a [ComputedBindingDecoded],
 }
 
 /// Refresh every reactive `commands[cmd_idx]` from
@@ -911,8 +1577,8 @@ pub unsafe fn refresh_bindings_from_global(
   bindings_count: usize,
   commands: &mut [UiCommand],
 ) {
-  let state = state().lock().unwrap();
-  let str_state = str_state().lock().unwrap();
+  let state = state().lock().unwrap_or_else(|e| e.into_inner());
+  let str_state = str_state().lock().unwrap_or_else(|e| e.into_inner());
 
   unsafe {
     refresh_bindings(&state, &str_state, bindings_ptr, bindings_count, commands)
@@ -928,39 +1594,123 @@ pub unsafe fn refresh_bindings_from_global(
 ///
 /// `bindings_ptr` must be null or point to `bindings_count`
 /// valid `TextBinding` entries that live for the call.
-unsafe fn build_text_binding_graph(
-  bindings_ptr: *const TextBinding,
-  bindings_count: usize,
+/// The binding tables a `BindingGraph` is built from: the raw
+/// `TextBinding` array (still ABI-shaped) plus the decoded attr /
+/// computed / list / conditional tables.
+struct GraphInputs<'a> {
+  text_ptr: *const TextBinding,
+  text_count: usize,
+  attrs: &'a [AttrBindingDecoded],
+  computed: &'a [ComputedBindingDecoded],
+  lists: &'a [ListBindingDecoded],
+  conditionals: &'a [ConditionalDecoded],
+}
+
+/// Fold every reactive read into one reverse index: a `slot →
+/// binding` edge for each text, attr, computed (one per dependency
+/// slot), list, and conditional binding. Over-approximating is
+/// safe — an extra refresh is cheap, a missing edge is a stale-UI
+/// bug — so a computed `{a + b}` registers under both `a` and `b`.
+/// Returns the graph and `is_str` (per text slot, selects
+/// `STR_STATE` over `STATE`).
+///
+/// # Safety
+///
+/// `inputs.text_ptr` must be null or point to `inputs.text_count`
+/// valid `TextBinding` entries.
+unsafe fn build_binding_graph(
+  inputs: GraphInputs<'_>,
 ) -> (BindingGraph, Vec<bool>) {
-  if bindings_ptr.is_null() {
-    return (BindingGraph::default(), Vec::new());
+  let GraphInputs {
+    text_ptr,
+    text_count,
+    attrs,
+    computed,
+    lists,
+    conditionals,
+  } = inputs;
+  let mut edges: Vec<(u32, BindingRef)> = Vec::new();
+  let mut is_str = Vec::new();
+  // The slot axis must span every edge kind, not just text — an
+  // attr / list slot past the last text slot would otherwise be
+  // dropped by `from_edges`.
+  let mut max_slot = 0u32;
+
+  if !text_ptr.is_null() {
+    let bindings = unsafe { slice::from_raw_parts(text_ptr, text_count) };
+
+    for binding in bindings {
+      edges.push((
+        binding.slot_id,
+        BindingRef::Text {
+          cmd_idx: binding.cmd_idx,
+        },
+      ));
+      max_slot = max_slot.max(binding.slot_id);
+
+      let slot = binding.slot_id as usize;
+
+      if slot >= is_str.len() {
+        is_str.resize(slot + 1, false);
+      }
+
+      is_str[slot] = binding.is_str != 0;
+    }
   }
 
-  let bindings = unsafe { slice::from_raw_parts(bindings_ptr, bindings_count) };
-  let mut edges = Vec::with_capacity(bindings_count);
-  // `is_str[slot]` selects `STR_STATE` over `STATE` when reading
-  // the slot's text — a slot's type is fixed, so this is keyed
-  // by slot, not by binding.
-  let mut is_str = Vec::new();
-
-  for binding in bindings {
+  for (attr_id, attr) in attrs.iter().enumerate() {
     edges.push((
-      binding.slot_id,
-      BindingRef::Text {
-        cmd_idx: binding.cmd_idx,
+      attr.slot,
+      BindingRef::Attr {
+        cmd_idx: attr.cmd_idx as u32,
+        attr_idx: attr_id as u32,
       },
     ));
-
-    let slot = binding.slot_id as usize;
-
-    if slot >= is_str.len() {
-      is_str.resize(slot + 1, false);
-    }
-
-    is_str[slot] = binding.is_str != 0;
+    max_slot = max_slot.max(attr.slot);
   }
 
-  (BindingGraph::from_edges(is_str.len(), &edges), is_str)
+  for (computed_id, binding) in computed.iter().enumerate() {
+    for &dep in &binding.dep_slots {
+      edges.push((
+        dep,
+        BindingRef::Computed {
+          cmd_idx: binding.cmd_idx as u32,
+          computed_id: computed_id as u32,
+        },
+      ));
+      max_slot = max_slot.max(dep);
+    }
+  }
+
+  for (list_id, list) in lists.iter().enumerate() {
+    edges.push((
+      list.items_slot,
+      BindingRef::List {
+        cmd_idx: list.cmd_idx as u32,
+        list_id: list_id as u32,
+      },
+    ));
+    max_slot = max_slot.max(list.items_slot);
+  }
+
+  for (cond_id, cond) in conditionals.iter().enumerate() {
+    edges.push((
+      cond.slot,
+      BindingRef::Conditional {
+        cmd_idx: cond.cmd_idx as u32,
+        cond_id: cond_id as u32,
+      },
+    ));
+    max_slot = max_slot.max(cond.slot);
+  }
+
+  let num_slots = if edges.is_empty() {
+    0
+  } else {
+    max_slot as usize + 1
+  };
+
+  (BindingGraph::from_edges(num_slots, &edges), is_str)
 }
 
 /// The display string of state `slot` — the decimal of
@@ -970,7 +1720,7 @@ unsafe fn build_text_binding_graph(
 /// the per-event `refresh_dirty` reads.
 fn state_slot_text(slot: u32, is_str: bool) -> Option<String> {
   if is_str {
-    let str_state = str_state().lock().unwrap();
+    let str_state = str_state().lock().unwrap_or_else(|e| e.into_inner());
     let buf = str_state.get(slot as usize)?;
 
     if buf.len() < 8 {
@@ -985,15 +1735,12 @@ fn state_slot_text(slot: u32, is_str: bool) -> Option<String> {
 
     Some(String::from_utf8_lossy(&buf[8..8 + len]).into_owned())
   } else {
-    let state = state().lock().unwrap();
+    let state = state().lock().unwrap_or_else(|e| e.into_inner());
 
     Some(state.get(slot as usize)?.to_string())
   }
 }
 
-/// Per-program inputs threaded into [`build_registry`] beyond the
-/// dispatcher and shared buffer — grouped so the call stays
-/// within the argument budget.
 /// What the last event's refresh did to the shared stream. A
 /// retained-mode view layer (iOS) patches exactly this instead of
 /// re-diffing the whole stream; immediate-mode targets ignore it.
@@ -1001,26 +1748,57 @@ fn state_slot_text(slot: u32, is_str: bool) -> Option<String> {
 pub struct UpdateReport {
   /// Command indices the refresh rewrote in place.
   pub touched: DirtyCommands,
-  /// The refresh replaced the stream wholesale (a list write
-  /// changed the item count), so indices shifted — the view must
-  /// rebuild until it consumes `list_edits`.
-  pub structural: bool,
-  /// Set when the structural change is a pure tail append on the
-  /// template's single list (the push case): the command block
-  /// `[at, at + count)` in the rebuilt stream is new, everything
-  /// before it is unchanged. A view layer can build just those
-  /// items instead of rebuilding.
-  pub appended: Option<AppendedItems>,
+  /// The event's structural outcome — which fast path (if any) a
+  /// view applies instead of rebuilding.
+  pub delta: ViewDelta,
   /// Keyed edit script per written list (list index in the
   /// decoded order, edits from [`reconcile_list`]). A
-  /// same-length write reports no structural flag — its regions
-  /// land in `touched` instead.
+  /// same-length write reports [`ViewDelta::InPlace`] — its
+  /// regions land in `touched` instead.
   pub list_edits: Vec<(usize, Vec<ListEdit>)>,
 }
 
+/// The structural outcome of one event's refresh — exactly one
+/// variant per event. A single field (instead of one optional hint
+/// per fast path) makes the paths' mutual exclusion structural:
+/// writing an event's delta atomically replaces the previous one,
+/// so a stale hint can't leak into a later event and re-apply a
+/// dead view op.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ViewDelta {
+  /// In-place refresh: indices did not shift and `touched` carries
+  /// every rewritten command.
+  #[default]
+  InPlace,
+  /// The stream was rebuilt and indices shifted with no applicable
+  /// fast path — the view must rebuild.
+  Rebuild,
+  /// A pure tail append on the edited list (the push case): the
+  /// command block is new, everything before it is unchanged. A
+  /// view builds just those items.
+  Appended(AppendedItems),
+  /// A single item removed (the pop / remove-one case): the command
+  /// block is gone, everything else is unchanged. A view drops just
+  /// those item views.
+  Removed(RemovedItems),
+  /// A single item inserted at a non-tail position (the tail case
+  /// is `Appended`): the command block is new and every later item
+  /// shifted right. A view splices just those item views in.
+  Inserted(InsertedItems),
+  /// A single item reordered within the edited list — same length,
+  /// so `touched` still carries the residual text diffs. A view
+  /// relocates just that item's views; declining the relocate and
+  /// applying `touched` alone is also correct.
+  Moved(MovedItems),
+  /// A length-changing multi-edit lowered to an ordered op
+  /// sequence — removes, then inserts. A view replays the ops
+  /// instead of rebuilding the whole region.
+  MultiEdit(Vec<ListViewOp>),
+}
+
 /// A pure tail append's command block — see
-/// [`UpdateReport::appended`].
-#[derive(Clone, Copy, Debug)]
+/// [`ViewDelta::Appended`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AppendedItems {
   /// First command index of the appended block.
   pub at: usize,
@@ -1028,6 +1806,204 @@ pub struct AppendedItems {
   pub count: usize,
 }
 
+/// A removed item's command block — see [`ViewDelta::Removed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemovedItems {
+  /// First command index of the removed block, in the pre-removal
+  /// stream the view tree still holds.
+  pub at: usize,
+  /// How many commands the block spanned.
+  pub count: usize,
+}
+
+/// An inserted item's command block — see [`ViewDelta::Inserted`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InsertedItems {
+  /// First command index of the inserted block in the post-insert
+  /// stream. Every command at or after `at` in the pre-insert stream
+  /// the view tree holds has shifted right by `count`.
+  pub at: usize,
+  /// How many commands the block spans.
+  pub count: usize,
+}
+
+/// A moved item's command blocks — see [`ViewDelta::Moved`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MovedItems {
+  /// The item's block in the pre-move stream the view tree holds.
+  pub from_at: usize,
+  /// The item's block in the post-move stream.
+  pub to_at: usize,
+  /// How many commands the block spans.
+  pub count: usize,
+}
+
+/// The tail-append fast path for one list: the appended command block
+/// when `edits` are all inserts landing at the tail, else `None`.
+/// `new_count` is the post-edit item count; `stride` the per-item
+/// command span. The view hint a runtime applies instead of rebuilding.
+pub fn compute_appended(
+  list_cmd_idx: usize,
+  stride: usize,
+  new_count: usize,
+  edits: &[ListEdit],
+) -> Option<AppendedItems> {
+  let inserts = edits.len();
+  let old_count = new_count - inserts.min(new_count);
+  let tail_only = old_count > 0
+    && edits.iter().enumerate().all(|(offset, edit)| {
+      matches!(edit, ListEdit::Insert { to }
+        if *to as usize == old_count + offset)
+    });
+
+  tail_only.then(|| AppendedItems {
+    at: list_cmd_idx + old_count * stride,
+    count: inserts * stride,
+  })
+}
+
+/// The pop fast path for one list: the removed command block when
+/// `edits` are exactly one `Remove`, else `None`. `stride` is the
+/// per-item command span.
+pub fn compute_removed(
+  list_cmd_idx: usize,
+  stride: usize,
+  edits: &[ListEdit],
+) -> Option<RemovedItems> {
+  match edits {
+    [ListEdit::Remove { from }] => Some(RemovedItems {
+      at: list_cmd_idx + (*from as usize) * stride,
+      count: stride,
+    }),
+    _ => None,
+  }
+}
+
+/// The insert fast path for one list: the inserted command block when
+/// `edits` are exactly one `Insert` (at any position), else `None`.
+/// `stride` is the per-item command span. The tail case is caught
+/// earlier by [`compute_appended`]; the caller falls through to here
+/// for a non-tail insert.
+pub fn compute_inserted(
+  list_cmd_idx: usize,
+  stride: usize,
+  edits: &[ListEdit],
+) -> Option<InsertedItems> {
+  match edits {
+    [ListEdit::Insert { to }] => Some(InsertedItems {
+      at: list_cmd_idx + (*to as usize) * stride,
+      count: stride,
+    }),
+    _ => None,
+  }
+}
+
+/// The reorder fast path for one list: the item's old and new command
+/// blocks when `edits` are exactly one `Move`, else `None`. `stride`
+/// is the per-item command span. `from` indexes the old stream the
+/// view tree holds; `to` the post-move stream.
+pub fn compute_moved(
+  list_cmd_idx: usize,
+  stride: usize,
+  edits: &[ListEdit],
+) -> Option<MovedItems> {
+  match edits {
+    [ListEdit::Move { from, to }] => Some(MovedItems {
+      from_at: list_cmd_idx + (*from as usize) * stride,
+      to_at: list_cmd_idx + (*to as usize) * stride,
+      count: stride,
+    }),
+    _ => None,
+  }
+}
+
+/// One view op in a lowered multi-edit script — see
+/// [`UpdateReport::list_ops`]. A command-space position in the stream
+/// the op sees when the sequence is applied in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListViewOp {
+  /// Drop the `count`-command item block at `at`.
+  Remove { at: usize, count: usize },
+  /// Insert the `count`-command item block at `at` (read from the
+  /// post-edit stream) as the list's `index`-th item — a view anchors
+  /// on the preceding item (`index > 0`) or the current first item.
+  Insert {
+    at: usize,
+    count: usize,
+    index: usize,
+  },
+}
+
+/// Lower a length-changing multi-edit script to an ordered op
+/// sequence a view applies against the shifting stream: every removal
+/// (old index, DESCENDING so lower blocks keep their position), then
+/// every insertion (new index, ASCENDING so the list rebuilds front
+/// to back). A `Move` lowers to a removal at its old index plus an
+/// insertion at its new one — the multi-edit path recreates a moved
+/// item's view rather than relocating it (the single-`Move` fast path
+/// does the view-preserving relocate). `stride` is the per-item span.
+pub fn compute_list_ops(
+  list_cmd_idx: usize,
+  stride: usize,
+  script: &[ListEdit],
+) -> Vec<ListViewOp> {
+  let mut removes: Vec<u32> = Vec::new();
+  let mut inserts: Vec<u32> = Vec::new();
+
+  for edit in script {
+    match *edit {
+      ListEdit::Remove { from } => removes.push(from),
+      ListEdit::Insert { to } => inserts.push(to),
+      ListEdit::Move { from, to } => {
+        removes.push(from);
+        inserts.push(to);
+      }
+    }
+  }
+
+  removes.sort_unstable_by(|a, b| b.cmp(a));
+  inserts.sort_unstable();
+
+  removes
+    .into_iter()
+    .map(|from| ListViewOp::Remove {
+      at: list_cmd_idx + from as usize * stride,
+      count: stride,
+    })
+    .chain(inserts.into_iter().map(|to| ListViewOp::Insert {
+      at: list_cmd_idx + to as usize * stride,
+      count: stride,
+      index: to as usize,
+    }))
+    .collect()
+}
+
+/// The current first-item command position of list `k` in the live
+/// stream. `lists[k].cmd_idx` is the base anchor — a single
+/// placeholder — so a later list's items sit past every earlier list's
+/// rendered length (`items * stride`, less its one placeholder
+/// command). Positions the fast-path hints when a template holds
+/// several lists; for a single list it returns the base anchor
+/// unchanged.
+fn list_current_cmd_idx(
+  lists: &[ListBindingDecoded],
+  keys: &[Vec<String>],
+  k: usize,
+) -> usize {
+  let earlier: usize = (0..k)
+    .map(|j| {
+      let items = keys.get(j).map_or(0, |items| items.len());
+
+      (items * lists[j].recipe.len()).saturating_sub(1)
+    })
+    .sum();
+
+  lists[k].cmd_idx + earlier
+}
+
+/// Per-program inputs threaded into [`build_registry`] beyond the
+/// dispatcher and shared buffer — grouped so the call stays within
+/// the argument budget.
 pub struct RegistryInputs {
   /// The static template (placeholders unbaked). The dedup walk
   /// reads it for `Event` commands, and the handler rebuilds the
@@ -1044,6 +2020,8 @@ pub struct RegistryInputs {
   pub report: Arc<Mutex<UpdateReport>>,
   /// Decoded tier-2 conditionals (empty when none).
   pub conditionals: Vec<ConditionalDecoded>,
+  /// Decoded computed `{expr}` bindings (empty when none).
+  pub computed: Vec<ComputedBindingDecoded>,
 }
 
 /// Build an `EventRegistry` whose callbacks dispatch through
@@ -1073,33 +2051,49 @@ pub fn build_registry(
     bindings_count,
     report,
     conditionals,
+    computed,
   } = inputs;
   let mut registry = EventRegistry::new();
 
   // Last-rendered item keys per list, diffed against the next
   // write. Seeded from the current state so the first event diffs
   // against the initial render, not an empty list.
-  let list_keys: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(
-    lists
-      .iter()
-      .map(|list| arr_slot_items(list.items_slot))
-      .collect(),
-  ));
+  let list_keys: Arc<Mutex<Vec<Vec<String>>>> =
+    Arc::new(Mutex::new(lists.iter().map(list_item_keys).collect()));
   let conditionals = Arc::new(conditionals);
+  let computed = Arc::new(computed);
   let mut seen: HashSet<String> = HashSet::new();
   let mut handler_idx: u32 = 0;
 
-  // One reverse index for every handler — the binding array is
+  // One reverse index for every handler — the binding tables are
   // immutable for the program's life, so build it once.
-  let (graph, is_str) =
-    unsafe { build_text_binding_graph(bindings_ptr.0, bindings_count) };
+  let (graph, is_str) = unsafe {
+    build_binding_graph(GraphInputs {
+      text_ptr: bindings_ptr.0,
+      text_count: bindings_count,
+      attrs: &attrs,
+      computed: computed.as_slice(),
+      lists: &lists,
+      conditionals: conditionals.as_slice(),
+    })
+  };
   let graph = Arc::new(graph);
   let is_str = Arc::new(is_str);
   let base = Arc::new(base);
   let lists = Arc::new(lists);
   let attrs = Arc::new(attrs);
 
-  for cmd in base.iter() {
+  // Register handlers from the base stream AND every list item recipe —
+  // a per-row control's `@click` handler lives in the list recipe, not
+  // the base, so a base-only scan left it unregistered and its dispatch
+  // a silent no-op.
+  let base_handlers = base.iter().map(|cmd| (cmd, None));
+  let list_handlers = lists.iter().flat_map(|list| {
+    let slot = list.items_slot;
+    list.recipe.iter().map(move |cmd| (cmd, Some(slot)))
+  });
+
+  for (cmd, list_slot) in base_handlers.chain(list_handlers) {
     let UiCommand::Event {
       handler,
       event_kind,
@@ -1112,6 +2106,11 @@ pub fn build_registry(
     if !seen.insert(handler.clone()) {
       continue;
     }
+
+    // `__zo_item_closure_<field>` handlers invoke the firing row's own
+    // stored closure (boxed at field `N`), not a compiled named handler.
+    let closure_field = zo_ui_protocol::list_item_closure_field(handler);
+    let closure_slot = list_slot.unwrap_or(0);
 
     let idx = handler_idx;
     let kind_u32 = *event_kind as u32;
@@ -1129,6 +2128,7 @@ pub fn build_registry(
     let report = Arc::clone(&report);
     let list_keys = Arc::clone(&list_keys);
     let conditionals = Arc::clone(&conditionals);
+    let computed = Arc::clone(&computed);
     let cb: EventHandler = Box::new(move |payload| {
       // RFC 2229 disjoint captures would otherwise pull
       // `dispatch_send.0` / `bindings_send.0` directly into the
@@ -1145,15 +2145,61 @@ pub fn build_registry(
       let payload_buf = encode_length_prefixed(payload.value.as_bytes());
       let event_holder: u64 = payload_buf.as_ptr() as u64;
 
-      // Dispatcher's `mov x1, x2` forwards `&event_holder`
-      // into the closure's `param[1]`, then tail-calls.
-      unsafe {
-        (dispatch_send.0)(
-          idx,
-          kind_u32,
-          &event_holder as *const u64 as *const u8,
-        )
-      };
+      match closure_field {
+        Some(field) => {
+          let row = zo_event_row();
+
+          if row >= 0 {
+            let box_ptr = arr_rows_state()
+              .lock()
+              .unwrap()
+              .get(closure_slot as usize)
+              .and_then(|rows| rows.get(row as usize))
+              .and_then(|fields| fields.get(field as usize))
+              .map(|fv| fv.as_i64())
+              .unwrap_or(0) as u64;
+
+            // Tag-test the stored `Fn` value, mirroring codegen's
+            // `CallIndirect`: a capturing closure is a heap box with
+            // the low bit set; a non-capturing closure / `fun` ref is
+            // a bare, even code pointer.
+            if box_ptr & closure_box::TAG != 0 {
+              let env = box_ptr & !closure_box::TAG;
+
+              // SAFETY: `env` is a program-allocated closure box
+              // (this dylib shares the program's address space).
+              // Its code-pointer slot holds an `extern "C" fn(u64)`
+              // (env-last), emitted by codegen's `MakeClosure`; the box
+              // outlives this call (it lives in the row's `Fn` field).
+              // The tag bit guaranteed `env != 0`.
+              unsafe {
+                let code_ptr =
+                  *((env + closure_box::CODE_PTR_OFFSET as u64) as *const u64);
+                let invoke: extern "C" fn(u64) = std::mem::transmute(code_ptr);
+
+                invoke(env);
+              }
+            } else if box_ptr != 0 {
+              // SAFETY: a non-capturing closure / `fun` reference
+              // lowers to a bare, even code pointer with an
+              // `extern "C" fn()` signature (no environment). The
+              // `!= 0` guard rules out an unset field.
+              unsafe {
+                let invoke: extern "C" fn() = std::mem::transmute(box_ptr);
+
+                invoke();
+              }
+            }
+          }
+        }
+        None => unsafe {
+          (dispatch_send.0)(
+            idx,
+            kind_u32,
+            &event_holder as *const u64 as *const u8,
+          )
+        },
+      }
 
       // The dispatcher's `zo_state_set` / `zo_state_arr_push`
       // calls marked every written slot. Drain them: a write to a
@@ -1164,10 +2210,16 @@ pub fn build_registry(
 
       drain_dirty(&mut written);
 
-      let hits_list = lists.iter().any(|l| written.contains(&l.items_slot));
-      let hits_conditional =
-        conditionals.iter().any(|c| written.contains(&c.slot));
-      let mut cmds = cmds_arc.lock().unwrap();
+      // One reverse-index walk selects every binding the write
+      // drives; the per-kind O(N) scans (computed, attr, list,
+      // conditional) collapse into an O(affected) lookup.
+      let mut selected = SelectedBindings::default();
+
+      graph.collect(&written, &mut selected);
+
+      let hits_list = !selected.lists.is_empty();
+      let hits_conditional = !selected.conditionals.is_empty();
+      let mut cmds = cmds_arc.lock().unwrap_or_else(|e| e.into_inner());
 
       if hits_list || hits_conditional {
         // Keyed diff per written list: same item count means the
@@ -1177,17 +2229,24 @@ pub fn build_registry(
         // shifts every index after the splice; report it
         // structural and carry the edit script for view layers
         // that can apply it.
-        let mut keys = list_keys.lock().unwrap();
+        let mut keys = list_keys.lock().unwrap_or_else(|e| e.into_inner());
         let mut edits = Vec::new();
         let mut shape_kept = true;
+        // The edited list's item count BEFORE this event — a multi-edit
+        // that removes every item (a full replace) leaves no survivor to
+        // anchor an incremental insert on, so it must rebuild.
+        // Meaningful only for a single-list edit (the fast-path case).
+        let mut edited_old_len = 0;
 
         for (list_idx, list) in lists.iter().enumerate() {
           if !written.contains(&list.items_slot) {
             continue;
           }
 
-          let new_items = arr_slot_items(list.items_slot);
+          let new_items = list_item_keys(list);
           let old_items = keys.get(list_idx).cloned().unwrap_or_default();
+
+          edited_old_len = old_items.len();
 
           if old_items.len() != new_items.len() {
             shape_kept = false;
@@ -1210,38 +2269,77 @@ pub fn build_registry(
             attrs: attrs.as_slice(),
             lists: lists.as_slice(),
             conditionals: conditionals.as_slice(),
+            computed: computed.as_slice(),
           })
         };
 
-        let mut report = report.lock().unwrap();
+        let mut report = report.lock().unwrap_or_else(|e| e.into_inner());
 
-        // The push fast path: one list, all edits tail inserts,
-        // existing items to anchor on — the appended command
-        // block is everything past the old region end.
-        report.appended =
-          if lists.len() == 1 && edits.len() == 1 && !keys.is_empty() {
-            let stride = lists[0].recipe.len();
-            let new_count = keys[0].len();
-            let inserts = edits[0].1.len();
-            let old_count = new_count - inserts.min(new_count);
-            let tail_only = old_count > 0
-              && edits[0].1.iter().enumerate().all(|(offset, edit)| {
-                matches!(edit, ListEdit::Insert { to }
-                if *to as usize == old_count + offset)
-              });
+        // The one list this event edited, if exactly one, paired with
+        // its CURRENT first-item command position. `cmd_idx` is the base
+        // anchor (a single placeholder); each earlier list rendered to
+        // `items * stride` commands past that placeholder, so a later
+        // list's items sit that much further along — the offset that
+        // makes the fast paths work with several lists in one template.
+        let edited_list = if let [(list_idx, _)] = edits.as_slice() {
+          let k = *list_idx;
 
-            tail_only.then(|| AppendedItems {
-              at: lists[0].cmd_idx + old_count * stride,
-              count: inserts * stride,
+          Some((k, list_current_cmd_idx(&lists, &keys, k)))
+        } else {
+          None
+        };
+
+        // Single edited-list fast paths, tried in precedence order:
+        // tail append, pop, mid-insert, reorder (each unambiguous only
+        // once the earlier shapes declined), then length-changing
+        // multi-edit. The first hit is this event's delta; no hit
+        // falls to `Rebuild` / `InPlace` after the shape check below.
+        let fast_path = edited_list.and_then(|(k, cmd_idx)| {
+          let stride = lists[k].recipe.len();
+          let script = edits[0].1.as_slice();
+
+          compute_appended(cmd_idx, stride, keys[k].len(), script)
+            .map(ViewDelta::Appended)
+            .or_else(|| {
+              compute_removed(cmd_idx, stride, script).map(ViewDelta::Removed)
             })
-          } else {
-            None
-          };
+            .or_else(|| {
+              compute_inserted(cmd_idx, stride, script).map(ViewDelta::Inserted)
+            })
+            .or_else(|| {
+              compute_moved(cmd_idx, stride, script).map(ViewDelta::Moved)
+            })
+            .or_else(|| {
+              // Multi-edit only when the item count actually changed —
+              // a same-length reorder / reassign rides `touched`.
+              if shape_kept {
+                return None;
+              }
+
+              let ops = compute_list_ops(cmd_idx, stride, script);
+              let removes = ops
+                .iter()
+                .filter(|op| matches!(op, ListViewOp::Remove { .. }))
+                .count();
+              let inserts = ops.len() - removes;
+
+              // A full clear-then-refill empties the list mid-sequence,
+              // so an insert has no live neighbour to anchor on —
+              // rebuild.
+              if inserts > 0 && removes >= edited_old_len {
+                None
+              } else {
+                Some(ViewDelta::MultiEdit(ops))
+              }
+            })
+        });
 
         report.list_edits = edits;
 
         if shape_kept && rebuilt.len() == cmds.len() {
-          report.structural = false;
+          // Only a same-length delta (a reorder) can hold here; the
+          // text diffs land in `touched` either way.
+          report.delta = fast_path.unwrap_or_default();
           report.touched.clear();
           report.touched.ensure(rebuilt.len());
 
@@ -1251,7 +2349,7 @@ pub fn build_registry(
             }
           }
         } else {
-          report.structural = true;
+          report.delta = fast_path.unwrap_or(ViewDelta::Rebuild);
           report.touched.clear();
         }
 
@@ -1266,24 +2364,30 @@ pub fn build_registry(
           )
         });
 
-        // Re-apply attribute bindings whose slot the handler
-        // wrote (e.g. `value={input_val}` after `input_val = ""`).
-        apply_attr_bindings(&mut cmds, attrs.as_slice(), |slot| {
-          written.contains(&slot)
-        });
+        // Re-apply only the attr bindings the write drove (e.g.
+        // `value={input_val}` after `input_val = ""`); the view
+        // re-reads each even though no text moved.
+        for &attr_id in &selected.attrs {
+          let attr = &attrs[attr_id as usize];
 
-        // Attr-bound commands count as touched: the view re-reads
-        // their attrs even though no text moved.
-        for binding in attrs.iter() {
-          if written.contains(&binding.slot) {
-            touched.mark(binding.cmd_idx as u32);
-          }
+          apply_one_attr(&mut cmds, attr);
+          touched.mark(attr.cmd_idx as u32);
         }
 
-        let mut report = report.lock().unwrap();
+        // Recompute only the computed `{expr}` bindings the write
+        // drove, then mark each bound command touched.
+        for &computed_id in &selected.computed {
+          let binding = &computed[computed_id as usize];
 
-        report.structural = false;
-        report.appended = None;
+          recompute_computed(&mut cmds, binding);
+          touched.mark(binding.cmd_idx as u32);
+        }
+
+        let mut report = report.lock().unwrap_or_else(|e| e.into_inner());
+
+        // One delta per event: this overwrite is what retires a prior
+        // event's structural hint — nothing stale can survive it.
+        report.delta = ViewDelta::InPlace;
         report.touched = touched;
       }
     });
@@ -1302,6 +2406,293 @@ mod tests {
   use crate::render::EventPayload;
 
   use zo_ui_protocol::{ElementTag, EventKind, UiCommand};
+
+  // Decision-layer proofs: the view hint a runtime trusts (`removed` /
+  // `appended`) matches the keyed edit script, before any view code.
+
+  #[test]
+  fn compute_removed_maps_pop_to_its_command_block() {
+    // List anchored at command 1, 3 commands per item; pop item 2.
+    let edits = [ListEdit::Remove { from: 2 }];
+    let block = compute_removed(1, 3, &edits).expect("a single Remove");
+
+    assert_eq!(block.at, 1 + 2 * 3, "item 2's root command");
+    assert_eq!(block.count, 3, "one item's stride");
+  }
+
+  #[test]
+  fn compute_removed_none_for_non_single_remove() {
+    assert!(compute_removed(1, 3, &[]).is_none());
+    assert!(compute_removed(1, 3, &[ListEdit::Insert { to: 0 }]).is_none());
+    assert!(
+      compute_removed(
+        1,
+        3,
+        &[ListEdit::Remove { from: 0 }, ListEdit::Remove { from: 1 }],
+      )
+      .is_none(),
+      "multi-remove rebuilds",
+    );
+  }
+
+  #[test]
+  fn compute_appended_maps_tail_push_to_the_new_block() {
+    // Two items existed; push one at the tail (new index 2).
+    let edits = [ListEdit::Insert { to: 2 }];
+    let block = compute_appended(1, 3, 3, &edits).expect("a tail insert");
+
+    assert_eq!(block.at, 1 + 2 * 3, "after the two existing items");
+    assert_eq!(block.count, 3);
+  }
+
+  #[test]
+  fn compute_appended_none_for_a_non_tail_insert() {
+    // Insert at the front of a 3-item result — not a tail push.
+    assert!(compute_appended(1, 3, 3, &[ListEdit::Insert { to: 0 }]).is_none());
+  }
+
+  #[test]
+  fn compute_inserted_maps_mid_insert_to_its_command_block() {
+    // List anchored at command 1, 3 commands per item; insert at
+    // index 2 — the new item's block lands at item 2.
+    let edits = [ListEdit::Insert { to: 2 }];
+    let block = compute_inserted(1, 3, &edits).expect("a single Insert");
+
+    assert_eq!(block.at, 1 + 2 * 3, "item 2's root command");
+    assert_eq!(block.count, 3, "one item's stride");
+  }
+
+  #[test]
+  fn compute_inserted_none_for_non_single_insert() {
+    assert!(compute_inserted(1, 3, &[]).is_none());
+    assert!(compute_inserted(1, 3, &[ListEdit::Remove { from: 0 }]).is_none());
+    assert!(
+      compute_inserted(
+        1,
+        3,
+        &[ListEdit::Insert { to: 0 }, ListEdit::Insert { to: 1 }],
+      )
+      .is_none(),
+      "multi-insert rebuilds",
+    );
+  }
+
+  #[test]
+  fn compute_moved_maps_reorder_to_its_blocks() {
+    // List anchored at command 1, 3 commands per item; move item 2 to
+    // the front (index 0).
+    let edits = [ListEdit::Move { from: 2, to: 0 }];
+    let block = compute_moved(1, 3, &edits).expect("a single Move");
+
+    assert_eq!(block.from_at, 1 + 2 * 3, "item 2's old block");
+    assert_eq!(block.to_at, 1, "its new block at the front (item 0)");
+    assert_eq!(block.count, 3, "one item's stride");
+  }
+
+  #[test]
+  fn compute_moved_none_for_non_single_move() {
+    assert!(compute_moved(1, 3, &[]).is_none());
+    assert!(compute_moved(1, 3, &[ListEdit::Insert { to: 0 }]).is_none());
+    assert!(
+      compute_moved(
+        1,
+        3,
+        &[
+          ListEdit::Move { from: 0, to: 2 },
+          ListEdit::Move { from: 2, to: 0 },
+        ],
+      )
+      .is_none(),
+      "multi-move rebuilds",
+    );
+  }
+
+  #[test]
+  fn compute_list_ops_removes_descending_then_inserts_ascending() {
+    // Multi-remove: drop items 2 and 4 — removes emit highest-first so
+    // lower blocks keep their command positions.
+    let script = [ListEdit::Remove { from: 2 }, ListEdit::Remove { from: 4 }];
+
+    assert_eq!(
+      compute_list_ops(1, 3, &script),
+      vec![
+        ListViewOp::Remove {
+          at: 1 + 4 * 3,
+          count: 3
+        },
+        ListViewOp::Remove {
+          at: 1 + 2 * 3,
+          count: 3
+        },
+      ]
+    );
+
+    // Multi-insert: add at 2 and 4 — inserts emit lowest-first so the
+    // list rebuilds front to back.
+    let script = [ListEdit::Insert { to: 4 }, ListEdit::Insert { to: 2 }];
+
+    assert_eq!(
+      compute_list_ops(1, 3, &script),
+      vec![
+        ListViewOp::Insert {
+          at: 1 + 2 * 3,
+          count: 3,
+          index: 2
+        },
+        ListViewOp::Insert {
+          at: 1 + 4 * 3,
+          count: 3,
+          index: 4
+        },
+      ]
+    );
+  }
+
+  #[test]
+  fn compute_list_ops_lowers_move_and_mixes() {
+    // A `Move` lowers to a remove at its old index + an insert at the
+    // new one.
+    assert_eq!(
+      compute_list_ops(1, 3, &[ListEdit::Move { from: 4, to: 2 }]),
+      vec![
+        ListViewOp::Remove {
+          at: 1 + 4 * 3,
+          count: 3
+        },
+        ListViewOp::Insert {
+          at: 1 + 2 * 3,
+          count: 3,
+          index: 2
+        },
+      ]
+    );
+
+    // Mixed remove + inserts: removes (descending) then inserts
+    // (ascending).
+    let script = [
+      ListEdit::Remove { from: 2 },
+      ListEdit::Insert { to: 4 },
+      ListEdit::Insert { to: 2 },
+    ];
+
+    assert_eq!(
+      compute_list_ops(1, 3, &script),
+      vec![
+        ListViewOp::Remove {
+          at: 1 + 2 * 3,
+          count: 3
+        },
+        ListViewOp::Insert {
+          at: 1 + 2 * 3,
+          count: 3,
+          index: 2
+        },
+        ListViewOp::Insert {
+          at: 1 + 4 * 3,
+          count: 3,
+          index: 4
+        },
+      ]
+    );
+  }
+
+  #[test]
+  fn compute_list_ops_replay_reconstructs_the_list() {
+    // Model each item as one command (anchor 0, stride 1) so an op's
+    // command position is its item index. Replaying the lowered ops —
+    // removes (descending) then inserts (ascending, reading the new
+    // stream) — must turn old into new for any script, proving the
+    // lowering and ordering are correct.
+    fn replay(old: &[char], new: &[char], script: &[ListEdit]) -> Vec<char> {
+      let mut stream = old.to_vec();
+
+      for op in compute_list_ops(0, 1, script) {
+        match op {
+          ListViewOp::Remove { at, .. } => {
+            stream.remove(at);
+          }
+          ListViewOp::Insert { at, .. } => {
+            stream.insert(at, new[at]);
+          }
+        }
+      }
+
+      stream
+    }
+
+    // Multi-remove: drop b and d.
+    assert_eq!(
+      replay(
+        &['a', 'b', 'c', 'd', 'e'],
+        &['a', 'c', 'e'],
+        &[ListEdit::Remove { from: 1 }, ListEdit::Remove { from: 3 }],
+      ),
+      vec!['a', 'c', 'e'],
+    );
+
+    // Multi-insert: add b and d.
+    assert_eq!(
+      replay(
+        &['a', 'c', 'e'],
+        &['a', 'b', 'c', 'd', 'e'],
+        &[ListEdit::Insert { to: 1 }, ListEdit::Insert { to: 3 }],
+      ),
+      vec!['a', 'b', 'c', 'd', 'e'],
+    );
+
+    // Mixed: b → X (remove + insert) plus a tail append.
+    assert_eq!(
+      replay(
+        &['a', 'b', 'c'],
+        &['a', 'x', 'c', 'f'],
+        &[
+          ListEdit::Remove { from: 1 },
+          ListEdit::Insert { to: 1 },
+          ListEdit::Insert { to: 3 },
+        ],
+      ),
+      vec!['a', 'x', 'c', 'f'],
+    );
+
+    // A move lowered to remove + insert.
+    assert_eq!(
+      replay(
+        &['a', 'b', 'c'],
+        &['c', 'a', 'b'],
+        &[ListEdit::Move { from: 2, to: 0 }],
+      ),
+      vec!['c', 'a', 'b'],
+    );
+  }
+
+  #[test]
+  fn list_current_cmd_idx_offsets_later_lists_by_earlier_sizes() {
+    let recipe = |n: usize| vec![UiCommand::Text(String::new()); n];
+    // List 0: base anchor 1, 2 commands per item. List 1: base anchor
+    // 2, 3 commands per item.
+    let lists = vec![
+      ListBindingDecoded {
+        cmd_idx: 1,
+        items_slot: 0,
+        recipe: recipe(2),
+      },
+      ListBindingDecoded {
+        cmd_idx: 2,
+        items_slot: 1,
+        recipe: recipe(3),
+      },
+    ];
+    let keys = vec![
+      vec!["a".to_string(), "b".to_string(), "c".to_string()],
+      vec!["x".to_string()],
+    ];
+
+    // The first list stays at its base anchor.
+    assert_eq!(list_current_cmd_idx(&lists, &keys, 0), 1);
+    // The second shifts by list 0's rendered length (3 items * 2)
+    // past its single placeholder command.
+    assert_eq!(list_current_cmd_idx(&lists, &keys, 1), 2 + (3 * 2 - 1));
+  }
 
   /// Serializes tests that touch the process-global state cells.
   /// `drain_dirty` empties the WHOLE dirty set, so two tests
@@ -1326,6 +2717,8 @@ mod tests {
       attr_bindings_count: 0,
       conditional_bindings_ptr: std::ptr::null(),
       conditional_bindings_count: 0,
+      computed_bindings_ptr: std::ptr::null(),
+      computed_bindings_count: 0,
     }
   }
 
@@ -1652,7 +3045,7 @@ mod tests {
     let items = vec!["a".to_string(), "b".to_string()];
 
     assert_eq!(
-      render_list(&items, &recipe),
+      render_list(&items, &recipe, 0),
       vec![
         li(),
         UiCommand::Text("a".into()),
@@ -1664,7 +3057,301 @@ mod tests {
     );
 
     // Empty array → the list collapses to nothing.
-    assert!(render_list(&[], &recipe).is_empty());
+    assert!(render_list(&[], &recipe, 0).is_empty());
+  }
+
+  #[test]
+  fn arr_row_field_typed_formatting() {
+    let _serial = state_lock();
+    // Slot 411 is unique to this test.
+    zo_state_init(420);
+
+    zo_state_arr_row_begin(411);
+    zo_state_arr_row_field_int(411, 42);
+
+    let s = encode_length_prefixed(b"wash");
+    unsafe { zo_state_arr_row_field(411, s.as_ptr()) };
+
+    zo_state_arr_row_field_bool(411, 0);
+    zo_state_arr_row_field_float(411, 3.5);
+    zo_state_arr_row_field_char(411, 'z' as u32);
+    zo_state_arr_row_end(411);
+
+    assert_eq!(
+      arr_slot_rows(411),
+      vec![vec![
+        FieldVal::Int(42),
+        FieldVal::Str("wash".to_string()),
+        FieldVal::Bool(false),
+        FieldVal::Float(3.5),
+        FieldVal::Char('z'),
+      ]]
+    );
+  }
+
+  #[test]
+  fn arr_row_field_get_set_len_roundtrip() {
+    let _serial = state_lock();
+    zo_state_init(420);
+
+    zo_state_arr_row_begin(412);
+    zo_state_arr_row_field_int(412, 1);
+    zo_state_arr_row_field_bool(412, 0);
+    zo_state_arr_row_end(412);
+
+    zo_state_arr_row_begin(412);
+    zo_state_arr_row_field_int(412, 2);
+    zo_state_arr_row_field_bool(412, 0);
+    zo_state_arr_row_end(412);
+
+    assert_eq!(zo_state_arr_rows_len(412), 2);
+    assert_eq!(zo_state_arr_row_field_get(412, 1, 0), 2);
+    assert_eq!(zo_state_arr_row_field_get(412, 1, 1), 0);
+
+    zo_state_arr_row_field_set_bool(412, 1, 1, 1);
+    assert_eq!(zo_state_arr_row_field_get(412, 1, 1), 1);
+    assert_eq!(zo_state_arr_row_field_get(412, 0, 1), 0);
+    assert_eq!(arr_slot_rows(412)[1][1], FieldVal::Bool(true));
+
+    assert_eq!(zo_state_arr_row_field_get(412, 9, 0), 0);
+    assert_eq!(zo_state_arr_rows_len(999_999), 0);
+    zo_state_arr_row_field_set_int(999_999, 0, 0, 7);
+  }
+
+  #[test]
+  fn list_widget_id_encodes_row_and_roundtrips() {
+    let a = encode_list_widget(3, 0);
+    let b = encode_list_widget(3, 7);
+    let c = encode_list_widget(4, 7);
+
+    assert_eq!(decode_row(a), 0);
+    assert_eq!(decode_row(b), 7);
+    assert_eq!(decode_row(c), 7);
+    assert_ne!(b, c);
+    assert_ne!(a, b);
+
+    assert_eq!(decode_row(0), -1);
+    assert_eq!(decode_row(42), -1);
+
+    set_event_row(5);
+    assert_eq!(zo_event_row(), 5);
+    set_event_row(-1);
+    assert_eq!(zo_event_row(), -1);
+  }
+
+  #[test]
+  fn render_list_rows_substitutes_fields_per_row() {
+    use zo_ui_protocol::list_item_field_sentinel;
+
+    let li = || UiCommand::Element {
+      tag: ElementTag::Li,
+      attrs: vec![],
+      self_closing: false,
+    };
+    // Recipe for `<li>{t.task} {t.done}</li>`.
+    let recipe = vec![
+      li(),
+      UiCommand::Text(list_item_field_sentinel(0)),
+      UiCommand::Text(" ".into()),
+      UiCommand::Text(list_item_field_sentinel(1)),
+      UiCommand::EndElement,
+    ];
+
+    assert!(recipe_is_rows(&recipe));
+
+    let rows = vec![
+      vec![FieldVal::Str("wash".into()), FieldVal::Bool(true)],
+      vec![FieldVal::Str("cook".into()), FieldVal::Bool(false)],
+    ];
+
+    assert_eq!(
+      render_list_rows(&rows, &recipe, 0),
+      vec![
+        li(),
+        UiCommand::Text("wash".into()),
+        UiCommand::Text(" ".into()),
+        UiCommand::Text("true".into()),
+        UiCommand::EndElement,
+        li(),
+        UiCommand::Text("cook".into()),
+        UiCommand::Text(" ".into()),
+        UiCommand::Text("false".into()),
+        UiCommand::EndElement,
+      ]
+    );
+
+    assert!(render_list_rows(&[], &recipe, 0).is_empty());
+  }
+
+  #[test]
+  fn render_list_rows_substitutes_field_bound_attrs_per_row() {
+    use zo_ui_protocol::{Attr, list_item_field_sentinel};
+
+    let input = |checked: &str| UiCommand::Element {
+      tag: ElementTag::Input,
+      attrs: vec![
+        Attr::str_prop("type", "checkbox"),
+        Attr::str_prop("checked", checked),
+      ],
+      self_closing: false,
+    };
+    let recipe = vec![
+      UiCommand::Element {
+        tag: ElementTag::Input,
+        attrs: vec![
+          Attr::str_prop("type", "checkbox"),
+          Attr::str_prop("checked", &list_item_field_sentinel(0)),
+        ],
+        self_closing: false,
+      },
+      UiCommand::EndElement,
+    ];
+
+    let rows = vec![vec![FieldVal::Bool(true)], vec![FieldVal::Bool(false)]];
+
+    assert_eq!(
+      render_list_rows(&rows, &recipe, 0),
+      vec![
+        input("true"),
+        UiCommand::EndElement,
+        input("false"),
+        UiCommand::EndElement,
+      ]
+    );
+  }
+
+  #[test]
+  fn render_list_rows_gives_each_row_event_a_unique_widget() {
+    let recipe = vec![
+      UiCommand::Element {
+        tag: ElementTag::Li,
+        attrs: vec![],
+        self_closing: false,
+      },
+      UiCommand::Text(zo_ui_protocol::list_item_field_sentinel(0)),
+      UiCommand::Event {
+        widget_id: "step".into(),
+        event_kind: zo_ui_protocol::EventKind::Click,
+        handler: "step".into(),
+      },
+      UiCommand::EndElement,
+    ];
+
+    let rows = vec![
+      vec![FieldVal::Str("a".into())],
+      vec![FieldVal::Str("b".into())],
+    ];
+    let rendered = render_list_rows(&rows, &recipe, 7);
+
+    let widgets: Vec<u32> = rendered
+      .iter()
+      .filter_map(|cmd| match cmd {
+        UiCommand::Event { widget_id, .. } => widget_id.parse().ok(),
+        _ => None,
+      })
+      .collect();
+
+    assert_eq!(widgets.len(), 2);
+    assert_eq!(decode_row(widgets[0]), 0);
+    assert_eq!(decode_row(widgets[1]), 1);
+    assert_ne!(widgets[0], widgets[1]);
+
+    let data_ids: Vec<u32> = rendered
+      .iter()
+      .filter_map(|cmd| match cmd {
+        UiCommand::Element { attrs, .. } => attrs.iter().find_map(|a| {
+          (a.name() == "data-id")
+            .then(|| a.as_str()?.parse().ok())
+            .flatten()
+        }),
+        _ => None,
+      })
+      .collect();
+
+    assert_eq!(data_ids, widgets);
+  }
+
+  #[test]
+  fn per_row_toggle_round_trips_through_the_live_path() {
+    let _serial = state_lock();
+    zo_state_init(440);
+    let slot = 433;
+
+    for (id, task) in [(1i64, "wash"), (2, "cook")] {
+      zo_state_arr_row_begin(slot);
+      zo_state_arr_row_field_int(slot, id);
+      let s = encode_length_prefixed(task.as_bytes());
+      unsafe { zo_state_arr_row_field(slot, s.as_ptr()) };
+      zo_state_arr_row_field_bool(slot, 0);
+      zo_state_arr_row_end(slot);
+    }
+
+    let recipe = vec![
+      UiCommand::Element {
+        tag: ElementTag::Li,
+        attrs: vec![],
+        self_closing: false,
+      },
+      UiCommand::Text(zo_ui_protocol::list_item_field_sentinel(1)),
+      UiCommand::Text(" ".into()),
+      UiCommand::Text(zo_ui_protocol::list_item_field_sentinel(2)),
+      UiCommand::Element {
+        tag: ElementTag::Button,
+        attrs: vec![],
+        self_closing: false,
+      },
+      UiCommand::Event {
+        widget_id: "toggle".into(),
+        event_kind: zo_ui_protocol::EventKind::Click,
+        handler: "toggle".into(),
+      },
+      UiCommand::EndElement,
+      UiCommand::EndElement,
+    ];
+
+    let rendered = render_list_rows(&arr_slot_rows(slot), &recipe, slot);
+
+    let dones: Vec<&String> = rendered
+      .iter()
+      .filter_map(|c| match c {
+        UiCommand::Text(t) if t == "false" || t == "true" => Some(t),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(dones, vec!["false", "false"]);
+
+    let widgets: Vec<u32> = rendered
+      .iter()
+      .filter_map(|c| match c {
+        UiCommand::Event { widget_id, .. } => widget_id.parse().ok(),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(widgets.len(), 2);
+    let row1 = decode_row(widgets[1]);
+    assert_eq!(row1, 1);
+
+    set_event_row(decode_row(widgets[1]));
+    let cur = zo_state_arr_row_field_get(slot, zo_event_row() as u32, 2);
+    zo_state_arr_row_field_set_bool(
+      slot,
+      zo_event_row() as u32,
+      2,
+      (cur == 0) as i64,
+    );
+
+    assert_eq!(zo_state_arr_row_field_get(slot, 0, 2), 0);
+    assert_eq!(zo_state_arr_row_field_get(slot, 1, 2), 1);
+
+    let after = render_list_rows(&arr_slot_rows(slot), &recipe, slot);
+    let dones_after: Vec<&String> = after
+      .iter()
+      .filter_map(|c| match c {
+        UiCommand::Text(t) if t == "false" || t == "true" => Some(t),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(dones_after, vec!["false", "true"]);
   }
 
   #[test]
@@ -1719,6 +3406,57 @@ mod tests {
   }
 
   #[test]
+  fn arr_state_remove_drops_item_and_marks_dirty() {
+    let _serial = state_lock();
+
+    zo_state_init(480);
+
+    let a = encode_length_prefixed(b"a");
+    let b = encode_length_prefixed(b"b");
+    let c = encode_length_prefixed(b"c");
+
+    unsafe {
+      zo_state_arr_push(476, a.as_ptr());
+      zo_state_arr_push(476, b.as_ptr());
+      zo_state_arr_push(476, c.as_ptr());
+    }
+
+    let mut scratch = Vec::new();
+
+    drain_dirty(&mut scratch);
+
+    // Drop the middle item from the string store.
+    zo_state_arr_remove(476, 1);
+
+    assert_eq!(
+      arr_slot_items(476),
+      vec!["a", "c"],
+      "the []str item is gone"
+    );
+
+    let mut drained = Vec::new();
+
+    drain_dirty(&mut drained);
+
+    assert!(drained.contains(&476), "a removal marks the slot dirty");
+
+    // Out-of-range index and slot are no-ops — no panic, no dirty.
+    zo_state_arr_remove(476, 99);
+    zo_state_arr_remove(999_999, 0);
+
+    assert_eq!(arr_slot_items(476), vec!["a", "c"]);
+
+    let mut after = Vec::new();
+
+    drain_dirty(&mut after);
+
+    assert!(
+      !after.contains(&476),
+      "an out-of-range remove leaves the slot clean"
+    );
+  }
+
+  #[test]
   fn list_write_reports_keyed_edit_script() {
     let _serial = state_lock();
 
@@ -1760,6 +3498,7 @@ mod tests {
         bindings_count: 0,
         report: Arc::clone(&report),
         conditionals: Vec::new(),
+        computed: Vec::new(),
       },
     );
 
@@ -1777,9 +3516,13 @@ mod tests {
     registry.dispatch("__push", &EventPayload::default());
 
     {
-      let report = report.lock().unwrap();
+      let report = report.lock().unwrap_or_else(|e| e.into_inner());
 
-      assert!(report.structural, "a push changes the item count");
+      assert!(
+        matches!(report.delta, ViewDelta::Appended(_)),
+        "a push is a structural tail append, got {:?}",
+        report.delta
+      );
       assert_eq!(
         report.list_edits,
         vec![(0, vec![ListEdit::Insert { to: 2 }])],
@@ -1794,7 +3537,7 @@ mod tests {
     unsafe { zo_state_arr_push(460, d.as_ptr()) };
     registry.dispatch("__push", &EventPayload::default());
 
-    let report = report.lock().unwrap();
+    let report = report.lock().unwrap_or_else(|e| e.into_inner());
 
     assert_eq!(
       report.list_edits,
@@ -1803,7 +3546,7 @@ mod tests {
     );
 
     // The stream itself grew by one recipe stride per push.
-    let cmds = shared.lock().unwrap();
+    let cmds = shared.lock().unwrap_or_else(|e| e.into_inner());
     let li_count = cmds
       .iter()
       .filter(
@@ -1856,6 +3599,8 @@ mod tests {
       attr_bindings_count: 0,
       conditional_bindings_ptr: std::ptr::null(),
       conditional_bindings_count: 0,
+      computed_bindings_ptr: std::ptr::null(),
+      computed_bindings_count: 0,
     };
 
     let decoded = unsafe { decode_list_bindings(&ctx) };
@@ -1903,6 +3648,7 @@ mod tests {
         attrs: &[],
         lists: &lists,
         conditionals: &[],
+        computed: &[],
       })
     };
 
@@ -1986,8 +3732,6 @@ mod tests {
     drain_dirty(&mut drained);
     drained.clear();
 
-    // Way past the initialized range — write is dropped, so
-    // no slot is marked.
     zo_state_set(900_001, 1);
 
     drain_dirty(&mut drained);
@@ -2005,12 +3749,6 @@ mod tests {
   }
 
   // --- dispatcher index assignment ---
-  //
-  // We can't easily test the dispatcher itself (cross-thread
-  // fn-ptr call without a real runtime), but we CAN verify
-  // the index-assignment logic that has to mirror codegen's
-  // dedupe scheme. If these diverge the dispatcher routes
-  // events to wrong handlers.
 
   unsafe extern "C" fn noop_dispatch(
     _idx: u32,
@@ -2031,6 +3769,7 @@ mod tests {
         bindings_count: 0,
         report: Arc::new(Mutex::new(UpdateReport::default())),
         conditionals: Vec::new(),
+        computed: Vec::new(),
       },
     );
     let mut out: Vec<String> = cmds
@@ -2089,6 +3828,210 @@ mod tests {
     assert_eq!(
       names,
       vec!["__closure_0".to_string(), "__closure_1".to_string()]
+    );
+  }
+
+  #[test]
+  fn build_registry_registers_list_recipe_handlers() {
+    let recipe = vec![
+      li(),
+      UiCommand::Text(zo_ui_protocol::list_item_field_sentinel(0)),
+      UiCommand::Element {
+        tag: ElementTag::Button,
+        attrs: vec![],
+        self_closing: false,
+      },
+      UiCommand::Event {
+        widget_id: "__row_toggle".into(),
+        event_kind: EventKind::Click,
+        handler: "__row_toggle".into(),
+      },
+      UiCommand::EndElement,
+      UiCommand::EndElement,
+    ];
+
+    let registry = build_registry(
+      SendPtr(noop_dispatch as _),
+      Arc::new(Mutex::new(vec![])),
+      RegistryInputs {
+        base: Vec::new(),
+        lists: vec![ListBindingDecoded {
+          cmd_idx: 0,
+          items_slot: 1,
+          recipe,
+        }],
+        attrs: Vec::new(),
+        bindings_ptr: SendPtr(std::ptr::null()),
+        bindings_count: 0,
+        report: Arc::new(Mutex::new(UpdateReport::default())),
+        conditionals: Vec::new(),
+        computed: Vec::new(),
+      },
+    );
+
+    assert!(
+      registry.has("__row_toggle"),
+      "the list recipe's per-row handler must be registered"
+    );
+  }
+
+  #[test]
+  fn per_instance_stored_closure_dispatches_through_the_box() {
+    // Reads its captures at the layout codegen emits — the same
+    // `closure_box` offsets the runtime untags and dispatches through.
+    extern "C" fn toggle_captured_row(env: u64) {
+      let slot = unsafe {
+        *((env + closure_box::capture_offset(0) as u64) as *const u64)
+      } as u32;
+      let row = unsafe {
+        *((env + closure_box::capture_offset(1) as u64) as *const u64)
+      } as u32;
+      let done = zo_state_arr_row_field_get(slot, row, 1);
+
+      zo_state_arr_row_field_set_bool(slot, row, 1, (done == 0) as i64);
+    }
+
+    let _serial = state_lock();
+    zo_state_init(460);
+    let slot: u32 = 451;
+
+    for row in 0u64..2 {
+      zo_state_arr_row_begin(slot);
+      let task = encode_length_prefixed(b"x");
+      unsafe { zo_state_arr_row_field(slot, task.as_ptr()) };
+      zo_state_arr_row_field_bool(slot, 0);
+
+      let code_ptr = toggle_captured_row as *const () as u64;
+      let boxed = Box::into_raw(Box::new([code_ptr, slot as u64, row]));
+      let tagged = (boxed as u64) | closure_box::TAG;
+      zo_state_arr_row_field_int(slot, tagged as i64);
+      zo_state_arr_row_end(slot);
+    }
+
+    let recipe = vec![
+      li(),
+      UiCommand::Element {
+        tag: ElementTag::Input,
+        attrs: vec![],
+        self_closing: true,
+      },
+      UiCommand::Event {
+        widget_id: "c".into(),
+        event_kind: EventKind::Change,
+        handler: zo_ui_protocol::list_item_closure_handler(2),
+      },
+      UiCommand::EndElement,
+    ];
+
+    let registry = build_registry(
+      SendPtr(noop_dispatch as _),
+      Arc::new(Mutex::new(vec![])),
+      RegistryInputs {
+        base: Vec::new(),
+        lists: vec![ListBindingDecoded {
+          cmd_idx: 0,
+          items_slot: slot,
+          recipe,
+        }],
+        attrs: Vec::new(),
+        bindings_ptr: SendPtr(std::ptr::null()),
+        bindings_count: 0,
+        report: Arc::new(Mutex::new(UpdateReport::default())),
+        conditionals: Vec::new(),
+        computed: Vec::new(),
+      },
+    );
+
+    set_event_row(1);
+    let fired = registry.dispatch(
+      &zo_ui_protocol::list_item_closure_handler(2),
+      &crate::render::EventPayload::with_value(""),
+    );
+    set_event_row(-1);
+
+    assert!(fired, "the per-row closure handler must be registered");
+    assert_eq!(
+      zo_state_arr_row_field_get(slot, 0, 1),
+      0,
+      "row 0's closure must NOT run"
+    );
+    assert_eq!(
+      zo_state_arr_row_field_get(slot, 1, 1),
+      1,
+      "row 1's OWN stored closure ran and toggled its `done`"
+    );
+  }
+
+  #[test]
+  fn per_instance_bare_closure_dispatches_directly() {
+    extern "C" fn toggle_row_zero() {
+      let done = zo_state_arr_row_field_get(453, 0, 1);
+      zo_state_arr_row_field_set_bool(453, 0, 1, (done == 0) as i64);
+    }
+
+    let _serial = state_lock();
+    zo_state_init(460);
+    let slot: u32 = 453;
+
+    zo_state_arr_row_begin(slot);
+    let task = encode_length_prefixed(b"x");
+    unsafe { zo_state_arr_row_field(slot, task.as_ptr()) };
+    zo_state_arr_row_field_bool(slot, 0);
+    let bare = toggle_row_zero as *const () as i64;
+    assert_eq!(
+      bare & closure_box::TAG as i64,
+      0,
+      "a bare fn must be untagged"
+    );
+    zo_state_arr_row_field_int(slot, bare);
+    zo_state_arr_row_end(slot);
+
+    let recipe = vec![
+      li(),
+      UiCommand::Element {
+        tag: ElementTag::Input,
+        attrs: vec![],
+        self_closing: true,
+      },
+      UiCommand::Event {
+        widget_id: "c".into(),
+        event_kind: EventKind::Change,
+        handler: zo_ui_protocol::list_item_closure_handler(2),
+      },
+      UiCommand::EndElement,
+    ];
+
+    let registry = build_registry(
+      SendPtr(noop_dispatch as _),
+      Arc::new(Mutex::new(vec![])),
+      RegistryInputs {
+        base: Vec::new(),
+        lists: vec![ListBindingDecoded {
+          cmd_idx: 0,
+          items_slot: slot,
+          recipe,
+        }],
+        attrs: Vec::new(),
+        bindings_ptr: SendPtr(std::ptr::null()),
+        bindings_count: 0,
+        report: Arc::new(Mutex::new(UpdateReport::default())),
+        conditionals: Vec::new(),
+        computed: Vec::new(),
+      },
+    );
+
+    set_event_row(0);
+    let fired = registry.dispatch(
+      &zo_ui_protocol::list_item_closure_handler(2),
+      &crate::render::EventPayload::with_value(""),
+    );
+    set_event_row(-1);
+
+    assert!(fired);
+    assert_eq!(
+      zo_state_arr_row_field_get(slot, 0, 1),
+      1,
+      "the bare (non-capturing) closure ran and flipped its row"
     );
   }
 }

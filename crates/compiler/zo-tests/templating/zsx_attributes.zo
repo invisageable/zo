@@ -1,8 +1,10 @@
 -- test-build-pass: attribute extraction.
 
 fun main() {
+  imu src: str = "../../zo-notes/public/assets/roll-safe-meme-1.jpg";
+
   imu form: </> ::= <>
-    <img src="../../zo-notes/public/assets/roll-safe-meme-1.jpg" width="128" height="128" />
+    <img {src} width="128" height="128" />
     <input type="text" placeholder="Enter name" />
     <button class="primary">Submit</button>
   </>;

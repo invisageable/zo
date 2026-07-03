@@ -3,7 +3,7 @@
 -- template into the page exactly like a `::=` variable component.
 
 fun header() -> </> {
-  return <h1>hello</h1>;
+  return <h1>header component</h1>;
 }
 
 fun main() {

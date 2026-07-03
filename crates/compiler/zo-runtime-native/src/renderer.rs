@@ -2,6 +2,7 @@
 
 use crate::loader::image::{ImageLoader, ImageState};
 
+use zo_runtime_render::aot::LIST_WIDGET_FLAG;
 use zo_runtime_render::layout::InteractionAuthors;
 use zo_runtime_render::layout::{LayoutTree, collapse_text};
 use zo_runtime_render::render::{EventId, EventPayload, Render, WidgetId};
@@ -283,12 +284,22 @@ impl Renderer {
     let id = attr_num(attrs, "data-id").unwrap_or(0);
     let checked_attr = attr_bool(attrs, "checked");
 
-    let resync = self
-      .state
-      .last_checked_attr
-      .get(&id)
-      .map(|prev| *prev != checked_attr)
-      .unwrap_or(true);
+    // A per-row list checkbox reuses its widget id across DIFFERENT
+    // items as the list grows/shrinks — the id encodes the row
+    // POSITION, not the item's identity. Its interaction state must
+    // not persist, or a removed row's "checked" leaks onto the new
+    // row that reuses the slot (add → check → delete → add showed
+    // the fresh todo pre-checked). Treat it as controlled: always
+    // reflect the bound `checked` attr. A standalone checkbox keeps
+    // its toggle until the program rebinds the value.
+    let is_list_row = id & LIST_WIDGET_FLAG != 0;
+
+    let resync = is_list_row
+      || self
+        .state
+        .last_checked_attr
+        .get(&id)
+        .is_none_or(|prev| *prev != checked_attr);
 
     if resync {
       self.state.checkboxes.insert(id, checked_attr);

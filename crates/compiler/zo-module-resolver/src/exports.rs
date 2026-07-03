@@ -749,6 +749,10 @@ pub fn extract_exports(
           owning_pack: *owning_pack,
           span: *span,
           is_test: false,
+          // Carry the bare-fn-pointer-sink mask across the
+          // module boundary so importers reject capturing
+          // closures into FFI-forwarding wrappers (e.g. the pool).
+          bare_fn_param_mask: src_fun.map_or(0, |f| f.bare_fn_param_mask),
         });
       }
 
@@ -986,6 +990,7 @@ pub fn extract_exports(
       owning_pack: src_fun.owning_pack,
       span: Span::ZERO,
       is_test: false,
+      bare_fn_param_mask: src_fun.bare_fn_param_mask,
     });
   }
 

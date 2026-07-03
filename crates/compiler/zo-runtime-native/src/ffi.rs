@@ -12,8 +12,9 @@ use crate::runtime::Runtime;
 
 use zo_runtime_render::aot::{
   RebuildInputs, RegistryInputs, SendPtr, UpdateReport, ZoRuntimeContext,
-  build_registry, decode_attr_bindings, decode_conditional_bindings,
-  decode_list_bindings, decode_template, rebuild_with_regions,
+  build_registry, decode_attr_bindings, decode_computed_bindings,
+  decode_conditional_bindings, decode_list_bindings, decode_template,
+  rebuild_with_regions,
 };
 use zo_runtime_render::render::RuntimeConfig;
 
@@ -56,6 +57,7 @@ pub unsafe extern "C" fn zo_run_native(ctx: *const ZoRuntimeContext) {
   let lists = unsafe { decode_list_bindings(ctx_ref) };
   let attrs = unsafe { decode_attr_bindings(ctx_ref) };
   let conditionals = unsafe { decode_conditional_bindings(ctx_ref) };
+  let computed = unsafe { decode_computed_bindings(ctx_ref) };
 
   // Initial frame: bake every `mut`'s value into its `Text`,
   // apply attribute bindings, and splice each list's initial
@@ -71,18 +73,16 @@ pub unsafe extern "C" fn zo_run_native(ctx: *const ZoRuntimeContext) {
       attrs: &attrs,
       lists: &lists,
       conditionals: &conditionals,
+      computed: &computed,
     })
   };
 
   let shared = Arc::new(Mutex::new(initial));
-  let mut runtime = Runtime::with_config(RuntimeConfig::default());
 
-  runtime.set_shared_commands(Arc::clone(&shared));
-
-  if let Some(dispatch) = ctx_ref.handle_event {
-    runtime.set_events(build_registry(
+  let events = ctx_ref.handle_event.map(|dispatch| {
+    build_registry(
       SendPtr(dispatch),
-      shared,
+      Arc::clone(&shared),
       RegistryInputs {
         base,
         lists,
@@ -91,8 +91,27 @@ pub unsafe extern "C" fn zo_run_native(ctx: *const ZoRuntimeContext) {
         bindings_count: ctx_ref.text_bindings_count,
         report: Arc::new(Mutex::new(UpdateReport::default())),
         conditionals,
+        computed,
       },
-    ));
+    )
+  });
+
+  // Headless scripted-event mode: drive the real dispatcher with no
+  // window so an automated test can observe click → state → re-render.
+  // Gated by `ZO_HEADLESS`; the normal path pays one env probe at
+  // startup. Exits without ever touching eframe.
+  if std::env::var_os("ZO_HEADLESS").is_some() {
+    crate::headless::run(events.as_ref(), &shared);
+
+    std::process::exit(0);
+  }
+
+  let mut runtime = Runtime::with_config(RuntimeConfig::default());
+
+  runtime.set_shared_commands(Arc::clone(&shared));
+
+  if let Some(events) = events {
+    runtime.set_events(events);
   }
 
   let status = runtime.run();

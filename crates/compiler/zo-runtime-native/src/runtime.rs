@@ -45,7 +45,7 @@ impl Runtime {
   ) -> Result<(), Box<dyn std::error::Error>> {
     let commands = self.loader.load(path)?;
 
-    *self.commands.lock().unwrap() = commands.into();
+    *self.commands.lock().unwrap_or_else(|e| e.into_inner()) = commands.into();
 
     Ok(())
   }
@@ -117,7 +117,11 @@ impl eframe::App for App {
     egui::CentralPanel::default()
       .frame(crate::theme::body_frame())
       .show_inside(ui, |ui| {
-        let commands = self.commands.lock().unwrap().clone();
+        let commands = self
+          .commands
+          .lock()
+          .unwrap_or_else(|e| e.into_inner())
+          .clone();
 
         if !commands.is_empty() {
           self.renderer.render(&commands);
@@ -140,6 +144,13 @@ impl eframe::App for App {
             let key = (widget_id.to_string(), event_kind);
 
             if let Some(handler_name) = event_map.get(&key) {
+              // Decode the firing row from the widget id so a per-row
+              // handler (`fn(t, i) => … todos[i] …`) reads `i` via
+              // `zo_event_row`; `-1` for a top-level control.
+              zo_runtime_render::aot::set_event_row(
+                zo_runtime_render::aot::decode_row(widget_id),
+              );
+
               self.events.dispatch(handler_name, &payload);
             }
           }

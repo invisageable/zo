@@ -2,8 +2,9 @@
 
 use zo_runtime_render::aot::{
   RebuildInputs, RegistryInputs, SendPtr, UpdateReport, ZoRuntimeContext,
-  build_registry, decode_attr_bindings, decode_conditional_bindings,
-  decode_list_bindings, decode_template, rebuild_with_regions,
+  build_registry, decode_attr_bindings, decode_computed_bindings,
+  decode_conditional_bindings, decode_list_bindings, decode_template,
+  rebuild_with_regions,
 };
 use zo_runtime_render::render::EventRegistry;
 
@@ -44,6 +45,7 @@ pub unsafe extern "C" fn zo_run_native(ctx: *const ZoRuntimeContext) {
   let lists = unsafe { decode_list_bindings(ctx_ref) };
   let attrs = unsafe { decode_attr_bindings(ctx_ref) };
   let conditionals = unsafe { decode_conditional_bindings(ctx_ref) };
+  let computed = unsafe { decode_computed_bindings(ctx_ref) };
 
   // Initial frame: bake every `mut`'s value into its `Text`,
   // apply attribute bindings, and splice each list's initial
@@ -59,6 +61,7 @@ pub unsafe extern "C" fn zo_run_native(ctx: *const ZoRuntimeContext) {
       attrs: &attrs,
       lists: &lists,
       conditionals: &conditionals,
+      computed: &computed,
     })
   };
 
@@ -79,6 +82,7 @@ pub unsafe extern "C" fn zo_run_native(ctx: *const ZoRuntimeContext) {
         bindings_count: ctx_ref.text_bindings_count,
         report: Arc::clone(&report),
         conditionals,
+        computed,
       },
     ),
     None => EventRegistry::new(),

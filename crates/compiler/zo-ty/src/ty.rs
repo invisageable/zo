@@ -667,6 +667,32 @@ pub fn struct_leaf_words(ty_id: TyId, tys: &[Ty], ty_table: &TyTable) -> u32 {
   }
 }
 
+/// Word offset of the field at `field_index` within `ty_id`'s flat
+/// serialized form — the running sum of `struct_leaf_words` over the
+/// fields before it. Pairs with `struct_leaf_words` (the whole), so a
+/// serialized-row reader addresses any field by index. `0` for a
+/// non-struct `ty_id`; an index past the last field returns the
+/// struct's total word count (the one-past-the-end offset).
+pub fn struct_field_word_offset(
+  ty_id: TyId,
+  field_index: usize,
+  tys: &[Ty],
+  ty_table: &TyTable,
+) -> u32 {
+  match tys.get(ty_id.0 as usize).copied().unwrap_or(Ty::Error) {
+    Ty::Struct(sid) => match ty_table.struct_ty(sid) {
+      Some(st) => ty_table
+        .struct_fields(st)
+        .iter()
+        .take(field_index)
+        .map(|f| struct_leaf_words(f.ty_id, tys, ty_table))
+        .sum(),
+      None => 0,
+    },
+    _ => 0,
+  }
+}
+
 /// The name of `ty_id` resolved from `tys` — `i32`, `u64`,
 /// `f64`, `bool`, `str`, … — rather than hardcoded at the use
 /// site. The width is load-bearing: an `f64` value must read
@@ -698,5 +724,49 @@ pub fn type_name(tys: &[Ty], ty_id: TyId) -> String {
     Ty::Bytes => "bytes".to_string(),
     Ty::Unit => "unit".to_string(),
     other => format!("{other:?}"),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  use zo_interner::Symbol;
+
+  // `struct { a: int, b: str, c: bool }` — three one-word leaves in
+  // the serialized form (a `str` leaf is one heap-handle word, like
+  // every scalar), so offsets walk 0, 1, 2 and the whole is 3.
+  #[test]
+  fn struct_field_word_offset_walks_leaves() {
+    let tys = vec![
+      Ty::Int {
+        signed: true,
+        width: IntWidth::S32,
+      },
+      Ty::Str,
+      Ty::Bool,
+      Ty::Struct(StructTyId(0)),
+    ];
+
+    let mut ty_table = TyTable::default();
+    let sid = ty_table.intern_struct(
+      Symbol(10),
+      &[
+        (Symbol(11), TyId(0), false),
+        (Symbol(12), TyId(1), false),
+        (Symbol(13), TyId(2), false),
+      ],
+    );
+
+    assert_eq!(sid, StructTyId(0));
+
+    let s = TyId(3);
+
+    assert_eq!(struct_leaf_words(s, &tys, &ty_table), 3);
+    assert_eq!(struct_field_word_offset(s, 0, &tys, &ty_table), 0);
+    assert_eq!(struct_field_word_offset(s, 1, &tys, &ty_table), 1);
+    assert_eq!(struct_field_word_offset(s, 2, &tys, &ty_table), 2);
+    // Out-of-range index is the whole struct's word count.
+    assert_eq!(struct_field_word_offset(s, 9, &tys, &ty_table), 3);
   }
 }

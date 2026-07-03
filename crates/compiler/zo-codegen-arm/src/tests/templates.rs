@@ -1,10 +1,10 @@
 use crate::ARM64Gen;
 
 use zo_codegen_backend::Webviewing;
-use zo_interner::Interner;
-use zo_sir::{Insn, Sir};
+use zo_interner::{Interner, Symbol};
+use zo_sir::{Insn, ListBinding, ListItemCmd, Sir, TemplateBindings};
 use zo_ty::TyId;
-use zo_ui_protocol::{Attr, ElementTag, UiCommand};
+use zo_ui_protocol::{Attr, ElementTag, EventKind, UiCommand};
 use zo_value::ValueId;
 
 fn div_container(id: &str) -> UiCommand {
@@ -313,5 +313,72 @@ fn webview_render_calls_zo_run_web() {
   assert!(
     !native_has_web,
     "a native `#render` must not import the wry `_zo_run_web`"
+  );
+}
+
+#[test]
+fn list_recipe_handlers_extend_the_dispatcher_index_space() {
+  let interner = Interner::new();
+  let mut sir = Sir::new();
+
+  let template_id = ValueId(1);
+  let ty_id = TyId(0);
+
+  let commands = vec![
+    UiCommand::Element {
+      tag: ElementTag::Ul,
+      attrs: vec![],
+      self_closing: false,
+    },
+    UiCommand::Event {
+      widget_id: "__base_click".into(),
+      event_kind: EventKind::Click,
+      handler: "__base_click".into(),
+    },
+    UiCommand::EndElement,
+  ];
+
+  let bindings = TemplateBindings {
+    list: vec![(
+      0,
+      ListBinding {
+        items_var: Symbol(7),
+        item_template: vec![
+          ListItemCmd::Element {
+            tag: ElementTag::Li,
+            attrs: vec![],
+          },
+          ListItemCmd::TextFromItemField { field: 0 },
+          ListItemCmd::Event {
+            event_kind: EventKind::Click,
+            handler: "__row_toggle".into(),
+          },
+          ListItemCmd::EndElement,
+        ],
+      },
+    )],
+    ..TemplateBindings::default()
+  };
+
+  sir.emit(Insn::Template {
+    id: template_id,
+    name: None,
+    ty_id,
+    commands,
+    bindings,
+  });
+
+  let mut codegen = ARM64Gen::new(&interner);
+  let _ = codegen.generate(&sir);
+
+  let handlers = codegen
+    .template_handlers
+    .get(&template_id)
+    .expect("template recorded its handler list");
+
+  assert_eq!(
+    handlers,
+    &vec!["__base_click".to_string(), "__row_toggle".to_string()],
+    "base handler first, then the list recipe's per-row handler"
   );
 }

@@ -506,6 +506,7 @@ fn is_impure(insn: &Insn) -> bool {
       | Insn::Store { .. }
       | Insn::FieldStore { .. }
       | Insn::ArrayStore { .. }
+      | Insn::ArrayRemove { .. }
       | Insn::ArrayPush { .. }
       | Insn::ArrayPop { .. }
       | Insn::Directive { .. }
@@ -696,6 +697,9 @@ fn collect_calls_in_range(
       // has no direct `Call`, so DCE must mark it reachable
       // here or its code would be stripped from the binary.
       Insn::FnAddr { callee, .. } => calls.push(*callee),
+      // A closure value boxes its function's address — same
+      // reachability requirement as `FnAddr`.
+      Insn::MakeClosure { callee, .. } => calls.push(*callee),
       _ => {}
     }
   }

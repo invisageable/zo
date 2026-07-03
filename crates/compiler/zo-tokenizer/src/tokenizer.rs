@@ -288,6 +288,27 @@ impl<'a> Tokenizer<'a> {
     }
   }
 
+  /// Decide a frame's fate after an element close. When element
+  /// depth is back at the frame-entry snapshot the frame is done
+  /// — surrender it so trailing code (the `)` of `.map(...)`, a
+  /// closing `}`) resumes `scan_code_token`; otherwise the
+  /// enclosing element's text run continues until the next `<`.
+  /// Shared by the `</tag>` close and the `<tag .../>` self-close
+  /// arms; unlike `close_template_element` it does not touch the
+  /// depth (the caller owns that) and keeps the parent-text else.
+  fn check_template_frame_exit(&mut self) {
+    let frame_done = (self.template_frame_base > 0 || self.expr_template)
+      && self.template_element_depth
+        == self.template_element_depth_at_frame_entry;
+
+    if frame_done {
+      self.template_frame_base = 0;
+      self.exit_expr_template();
+    } else {
+      self.state.set_template_text(true);
+    }
+  }
+
   /// End an expression-rooted template frame: the root just
   /// closed, so an `expr_template` entered from CODE (interp
   /// depth 0) restores CODE mode — its value flows on as an
@@ -662,35 +683,26 @@ impl<'a> Tokenizer<'a> {
         }
       }
       b'>' => {
+        // A `<tag ... />` self-close emits the `/` as `Slash2`
+        // right before this `>`. It opens and closes in one
+        // step — net-zero element depth — so it must run the
+        // frame-exit check (not the opening-tag increment),
+        // else a self-closing element that is the outermost
+        // node of an interp frame never surrenders it and the
+        // trailing `)` / `}` is swallowed as template text.
+        let self_close = self.tokens.kinds.last() == Some(&Token::Slash2);
+
         self.tokens.push(Token::RAngle, start as u32, 1);
 
-        if self.in_close_tag {
+        if self_close {
+          self.check_template_frame_exit();
+        } else if self.in_close_tag {
           self.in_close_tag = false;
-          // Decrement before the text-mode decision so
-          // `close_template_element` can detect a frame
-          // exit (depth back at the entry snapshot).
+          // Decrement before the frame-exit check so it can
+          // detect depth back at the entry snapshot.
           self.template_element_depth =
             self.template_element_depth.saturating_sub(1);
-
-          let frame_done = (self.template_frame_base > 0 || self.expr_template)
-            && self.template_element_depth
-              == self.template_element_depth_at_frame_entry;
-
-          if frame_done {
-            // Closure body's outermost element just closed.
-            // Surrender the frame so the trailing `)` of
-            // `.map(...)` re-enters code-token scanning, and
-            // suppress template-text — we're back to code
-            // context, not parent-element inline content.
-            self.template_frame_base = 0;
-            self.exit_expr_template();
-          } else {
-            // Still inside an enclosing element — the
-            // parent's text mode should resume so the
-            // gap until the next `<` is captured as
-            // `TemplateText`.
-            self.state.set_template_text(true);
-          }
+          self.check_template_frame_exit();
         } else {
           self.state.set_template_text(true);
           self.template_element_depth += 1;

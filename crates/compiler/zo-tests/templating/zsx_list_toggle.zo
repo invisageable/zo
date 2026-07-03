@@ -1,0 +1,19 @@
+-- test-build-pass: reactive `todos[i].field` read + write — a button
+-- toggles the first row's `bool` field through the runtime row store,
+-- and the bound list re-renders the new value.
+
+struct Todo { id: int, task: str, done: bool }
+
+fun main() {
+  mut todos: []Todo = [
+    Todo { id = 1, task = "wash", done = false },
+    Todo { id = 2, task = "cook", done = false },
+  ];
+
+  imu page ::= <>
+    <button @click={fn() => todos[0].done = !todos[0].done}>toggle</button>
+    <ul>{todos.map(fn(t) => <li>{t.task} {t.done}</li>)}</ul>
+  </>;
+
+  #render page;
+}

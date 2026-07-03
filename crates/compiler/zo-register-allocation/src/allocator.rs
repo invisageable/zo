@@ -307,15 +307,13 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
       // finds it without a flat-map fallback.
       snapshot_state(&state, gi, result);
 
+      // A load produces its `dst` in a fresh register regardless
+      // of where the value comes from (param register, local
+      // slot, or closure-environment offset).
       match src {
-        LoadSource::Param(_) => {
-          let reg = state.alloc_or_spill(gi, &liveness, i, result, fp);
-
-          state.assign(*dst, reg, fp);
-          insert_assignment(result, start as u32, *dst, reg, fp);
-          snapshot_result(result, gi, *dst, reg, fp);
-        }
-        LoadSource::Local(_) => {
+        LoadSource::Param(_)
+        | LoadSource::Local(_)
+        | LoadSource::Capture(_) => {
           let reg = state.alloc_or_spill(gi, &liveness, i, result, fp);
 
           state.assign(*dst, reg, fp);
@@ -662,6 +660,20 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
       }
       Insn::TupleLiteral { elements, .. } => {
         struct_slots += elements.len() as u32;
+      }
+      // A `todos[i].field` on a reactive `[]Struct` spills the row
+      // index to a struct slot across the field-access FFI (which
+      // clobbers caller-saved regs). One named `arr[i]` reserves
+      // one slot — codegen bumps it only for the reactive case, so
+      // reserved ≥ used and the frame never overflows.
+      Insn::ArrayIndex { owner: Some(_), .. } => {
+        struct_slots += 1;
+      }
+      // `MakeClosure` mallocs the box before storing its captures, and
+      // `_malloc` clobbers the caller-saved bank the captures live in.
+      // One scratch slot per capture holds each across the call.
+      Insn::MakeClosure { captures, .. } => {
+        struct_slots += captures.len() as u32;
       }
       // IO ext functions need extra stack slots for
       // syscall buffers and Result construction.

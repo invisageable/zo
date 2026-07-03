@@ -46,6 +46,14 @@ pub struct TemplateBindings {
   /// branches compile; the initially-active one is inline in the
   /// template commands at `[cmd_idx, cmd_idx + len)`.
   pub conditional: Vec<ConditionalBinding>,
+  /// Reactive variables an event handler writes (or reads) but
+  /// that NO template binding displays — e.g. an input-backed
+  /// `mut text` only touched in `@input`/`@click` handlers. They
+  /// still need a state cell so the handler's write persists
+  /// across dispatches; without this the cell is never allocated
+  /// and the write/read lands out of bounds. Codegen's slot
+  /// pre-pass reserves a cell for each.
+  pub state_vars: Vec<Symbol>,
 }
 
 /// One tier-2 conditional region — see
@@ -126,6 +134,25 @@ pub enum ListItemCmd {
   /// item's stringified value. The wip's `<li>{t}</li>`
   /// uses one of these for the `{t}` interp.
   TextFromItem,
+  /// Emit a `UiCommand::Text` whose content is the current
+  /// item's `field`-th field, stringified. `<li>{t.task}</li>`
+  /// over a `[]Struct` uses one per field interp; the runtime
+  /// reads the field from the serialized row via the binding's
+  /// field-descriptor table.
+  TextFromItemField {
+    /// Field index into the item struct's serialized row.
+    field: u16,
+  },
+  /// Emit a `UiCommand::Event` on the enclosing element, one per
+  /// row with a row-unique widget id. A `<button @click={on_step}>`
+  /// inside a list-item component lowers to one of these so each
+  /// row's control dispatches the (shared) handler.
+  Event {
+    /// The event kind (`Click`, `Input`, …).
+    event_kind: zo_ui_protocol::EventKind,
+    /// The dispatched handler's synthesized function name.
+    handler: String,
+  },
 }
 
 /// One path literal inside a `#link { ... }` directive
@@ -215,6 +242,12 @@ pub enum LoadSource {
   Param(u32),
   /// Local variable by symbol (stack-allocated).
   Local(Symbol),
+  /// Captured variable by index, read from the closure's
+  /// environment box. Inside a capturing closure body, a
+  /// reference to a captured outer variable loads from
+  /// `[env + 8 + 8*index]`, where `env` is the closure's
+  /// trailing parameter (the untagged box pointer).
+  Capture(u32),
 }
 
 /// How `load` brings imported items into the current file's
@@ -374,6 +407,8 @@ impl Sir {
         for (cmd_idx, list) in &bindings.list {
           out.list.push((base + cmd_idx, list.clone()));
         }
+
+        out.state_vars.extend_from_slice(&bindings.state_vars);
 
         base += commands.len();
       }
@@ -560,6 +595,7 @@ impl Insn {
       | Insn::ChannelCreate { dst, .. }
       | Insn::ChannelRecv { dst, .. }
       | Insn::FnAddr { dst, .. }
+      | Insn::MakeClosure { dst, .. }
       | Insn::TaskSpawn { dst, .. }
       | Insn::TaskAwait { dst, .. }
       | Insn::TaskCancelled { dst, .. }
@@ -660,6 +696,10 @@ impl Insn {
         f(*index);
         f(*value);
       }
+      Insn::ArrayRemove { array, index, .. } => {
+        f(*array);
+        f(*index);
+      }
       Insn::ArrayLen { dst, array, .. } => {
         f(*dst);
         f(*array);
@@ -707,6 +747,12 @@ impl Insn {
       }
       Insn::ChannelClose { channel } => f(*channel),
       Insn::FnAddr { dst, .. } => f(*dst),
+      Insn::MakeClosure { dst, captures, .. } => {
+        f(*dst);
+        for capture in captures {
+          f(*capture);
+        }
+      }
       Insn::TaskSpawn { dst, args, .. } => {
         f(*dst);
         args.iter().for_each(|v| f(*v));
@@ -846,6 +892,10 @@ impl Insn {
         f(index);
         f(value);
       }
+      Insn::ArrayRemove { array, index, .. } => {
+        f(array);
+        f(index);
+      }
       Insn::ArrayLen { dst, array, .. } => {
         f(dst);
         f(array);
@@ -900,6 +950,12 @@ impl Insn {
       // produced address `dst` participates in the value
       // namespace.
       Insn::FnAddr { dst, .. } => f(dst),
+      Insn::MakeClosure { dst, captures, .. } => {
+        f(dst);
+        for capture in captures {
+          f(capture);
+        }
+      }
       Insn::TaskSpawn { dst, args, .. } => {
         f(dst);
         args.iter_mut().for_each(&mut *f);
@@ -988,6 +1044,7 @@ impl Insn {
       | Insn::ArrayLiteral { ty_id, .. }
       | Insn::ArrayIndex { ty_id, .. }
       | Insn::ArrayStore { ty_id, .. }
+      | Insn::ArrayRemove { ty_id, .. }
       | Insn::ArrayLen { ty_id, .. }
       | Insn::ArrayPush { ty_id, .. }
       | Insn::ArrayPop { ty_id, .. }
@@ -1073,6 +1130,7 @@ impl Insn {
       // `FnAddr`'s result is always a code pointer (`s64`),
       // so it carries no substitutable `TyId`.
       | Insn::FnAddr { .. }
+      | Insn::MakeClosure { .. }
       | Insn::Nop => {}
       Insn::CoerceToDyn { concrete_ty, .. } => f(concrete_ty),
       Insn::DynDispatch { ty_id, .. } => f(ty_id),
@@ -1291,12 +1349,23 @@ pub enum Insn {
     array: ValueId,
     index: ValueId,
     ty_id: TyId,
+    /// The array's root binding, when the index names one
+    /// (`todos[i]`). Codegen routes a `todos[i].field` read/write
+    /// on a reactive `[]Struct` slot through the runtime row store
+    /// the same way `ArrayStore::owner` routes reactive `[]str`
+    /// writes; `None` for an anonymous receiver (`f()[i]`).
+    owner: Option<Symbol>,
   },
   /// Array length: arr.len.
   ArrayLen {
     dst: ValueId,
     array: ValueId,
     ty_id: TyId,
+    /// The receiver's local symbol when it is a bare ident, so
+    /// codegen reads a reactive list's length from its runtime
+    /// cell instead of the heap pointer (which a handler doesn't
+    /// hold). `None` for an anonymous receiver (`f().len`).
+    owner: Option<Symbol>,
   },
   /// Array push: arr.push(value). Side effect — mutates len.
   /// `owner` is the receiver's local symbol (when the
@@ -1346,6 +1415,21 @@ pub enum Insn {
     /// (`todos[i] = v`). Codegen routes stores on reactive
     /// `[]str` slots through the runtime (`_zo_state_arr_set`)
     /// the same way `ArrayPush::owner` routes pushes.
+    owner: Option<Symbol>,
+  },
+  /// Remove an element: `arr.remove(index)`. On a reactive
+  /// `[]Struct` slot codegen routes through the runtime
+  /// (`_zo_state_arr_row_remove`) and drops the FIRING row — the
+  /// `index` operand is the per-row capture, but a dispatched
+  /// per-row handler removes the row that actually fired so
+  /// repeated deletes stay correct as earlier removals shift
+  /// later rows down.
+  ArrayRemove {
+    array: ValueId,
+    index: ValueId,
+    ty_id: TyId,
+    /// The array's root binding (`todos`), routing reactive
+    /// removals through the runtime as `ArrayStore::owner` does.
     owner: Option<Symbol>,
   },
   /// Enum type definition.
@@ -1553,6 +1637,25 @@ pub enum Insn {
     /// so cross-module same-bare-name targets stay
     /// disambiguated. Mirrors `TaskSpawn.callee_pack`.
     callee_pack: Option<Symbol>,
+  },
+  /// Build a first-class closure VALUE: an 8-byte pointer to a
+  /// heap/static block `{ code_ptr, cap_0, cap_1, … }`. A
+  /// non-capturing closure boxes statically (no allocation);
+  /// a capturing one `malloc`s. The value flows like any
+  /// 8-byte scalar — storable in a local, struct field, or
+  /// array row — and is invoked through `CallIndirect`, which
+  /// loads `code_ptr` from the box and passes the box pointer
+  /// as the hidden environment argument (`x0`). Captures are read in
+  /// the closure body as loads from `[env + 8 + 8*i]`.
+  MakeClosure {
+    dst: ValueId,
+    callee: Symbol,
+    /// Owning pack — same disambiguation role as
+    /// [`FnAddr::callee_pack`].
+    callee_pack: Option<Symbol>,
+    /// Captured SSA values, in capture order. Empty for a
+    /// non-capturing closure (boxes statically).
+    captures: Vec<ValueId>,
   },
   TaskSpawn {
     dst: ValueId,

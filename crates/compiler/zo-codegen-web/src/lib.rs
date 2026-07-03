@@ -223,6 +223,30 @@ impl WebGen {
     self.html_buffer.clone()
   }
 
+  /// Render a command sub-range to an HTML fragment, assigning each
+  /// element the global `data-zo-cmd` id `id_offset + local_index`.
+  /// The mid-list insert patch renders just the new item's DOM with
+  /// ids that match its place in the full stream, then splices the
+  /// fragment in without an `innerHTML` rebuild.
+  pub fn render_fragment(
+    &mut self,
+    commands: &[UiCommand],
+    id_offset: usize,
+  ) -> String {
+    self.html_buffer.clear();
+    self.container_stack.clear();
+
+    for (local, cmd) in commands.iter().enumerate() {
+      self.render_command(cmd, id_offset + local);
+    }
+
+    while !self.container_stack.is_empty() {
+      self.end_container();
+    }
+
+    self.html_buffer.clone()
+  }
+
   fn render_command(&mut self, cmd: &UiCommand, idx: usize) {
     match cmd {
       UiCommand::Event { .. } => {

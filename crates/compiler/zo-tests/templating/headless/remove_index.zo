@@ -1,0 +1,88 @@
+-- tests-headless-pass: reactive `remove(i)` honors its index via the
+-- map's live row index. Each row's delete button passes `i` — the
+-- map's index param, which lowers to the live firing row — so
+-- `remove(i)` drops the row that was clicked and stays correct as
+-- earlier deletes shift later rows down. Deleting row 1 of [a, b, c]
+-- leaves [a, c]; deleting the new row 0 leaves [c].
+
+load core::zsx::*;
+
+struct Item {
+  label: str,
+}
+
+fun main() {
+  mut items: []Item = [
+    Item { label = "a" },
+    Item { label = "b" },
+    Item { label = "c" },
+  ];
+
+  imu app: </> ::= <ul>
+    {
+      items.map(fn(item, index) => <li>
+        {item.label}
+        <button @click={fn() => items.remove(index)}>x</button>
+      </li>)
+    }
+  </ul>;
+
+  #render app;
+}
+
+-- SCRIPT: click:1: ; click:0:
+-- EXPECTED RENDER:
+-- @@ZO_HEADLESS_STEP 0
+-- ELEM Ul
+-- ELEM Li
+-- TEXT a
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- ELEM Li
+-- TEXT b
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- ELEM Li
+-- TEXT c
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- @@ZO_HEADLESS_END 0
+-- @@ZO_HEADLESS_STEP 1
+-- ELEM Ul
+-- ELEM Li
+-- TEXT a
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- ELEM Li
+-- TEXT c
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- @@ZO_HEADLESS_END 1
+-- @@ZO_HEADLESS_STEP 2
+-- ELEM Ul
+-- ELEM Li
+-- TEXT c
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- @@ZO_HEADLESS_END 2

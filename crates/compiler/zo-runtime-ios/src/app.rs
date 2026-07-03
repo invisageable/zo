@@ -7,7 +7,7 @@
 //! `UIScreen::mainScreen` / `UIWindow::initWithFrame:`). The Info.plist
 //! `UIApplicationSceneManifest` names `ZoSceneDelegate`.
 
-use zo_runtime_render::aot::UpdateReport;
+use zo_runtime_render::aot::{ListViewOp, UpdateReport, ViewDelta};
 use zo_runtime_render::asset::load_image_bytes;
 use zo_runtime_render::layout::{LayoutTree, Rect, collapse_text};
 use zo_runtime_render::render::{EventPayload, EventRegistry, build_event_map};
@@ -171,6 +171,24 @@ impl PlacedView {
       // re-framed by the placement loop in the panel's local space.
       Self::GlassBackdrop(panel) => panel.set_frame(frame),
       Self::Backdrop(view) => view.setFrame(frame),
+    }
+  }
+
+  /// Remove this placement's view from the hierarchy — the per-item
+  /// inverse of `clear_subviews`, used when a list drops an item. A
+  /// glass panel detaches at its `outer` host, taking its surface and
+  /// reparented children with it.
+  fn detach(&self) {
+    match self {
+      Self::Button(button) => button.removeFromSuperview(),
+      Self::Label(label) => label.removeFromSuperview(),
+      Self::Field(field) => field.removeFromSuperview(),
+      Self::Switch(toggle) => toggle.removeFromSuperview(),
+      Self::Segmented(control) => control.removeFromSuperview(),
+      Self::Other(view) => view.removeFromSuperview(),
+      Self::Glass { panel, .. } => panel.outer.removeFromSuperview(),
+      Self::GlassBackdrop(panel) => panel.outer.removeFromSuperview(),
+      Self::Backdrop(view) => view.removeFromSuperview(),
     }
   }
 
@@ -608,15 +626,11 @@ impl SceneDelegate {
       }
 
       // The handler mutated `shared` in place. The registry's
-      // report says exactly what happened: a structural rebuild
-      // (list slot written — indices shifted) falls back to the
-      // full diff; otherwise `apply_dirty` patches O(dirty)
-      // placements with no structural scan and no stream clone.
-      let (structural, appended) = {
-        let report = runtime.report.lock().unwrap();
-
-        (report.structural, report.appended)
-      };
+      // report says exactly what happened: the delta names the one
+      // applicable fast path (or the wholesale rebuild); `InPlace`
+      // means `apply_dirty` patches O(dirty) placements with no
+      // structural scan and no stream clone.
+      let delta = runtime.report.lock().unwrap().delta.clone();
 
       // Radio group exclusivity: a tapped radio takes the filled
       // glyph and clears its same-`name` siblings immediately — a
@@ -634,15 +648,33 @@ impl SceneDelegate {
         return;
       };
 
-      // The push fast path: append only the new items' views —
-      // existing placements keep their views and just re-frame.
-      let appended_range = appended.and_then(|block| {
+      // `ZO_UI_TRACE=1` prints the patch path per event so a manual run
+      // confirms the incremental path fired, not a silent rebuild.
+      let mut ui_path = "patch (apply_dirty in place)";
+
+      // The append and mid-insert fast paths both build only the new
+      // items' views — existing placements keep their views and just
+      // re-frame. The tree op differs (tail vs positioned splice); the
+      // delta is a single variant, so at most one path can fire.
+      let built = {
         let cmds = runtime.shared.lock().unwrap();
 
-        host.tree.append_list_items(block.at, block.count, &cmds)
-      });
+        match &delta {
+          ViewDelta::Appended(block) => host
+            .tree
+            .append_list_items(block.at, block.count, &cmds)
+            .map(|range| (range, "list-append (incremental)")),
+          ViewDelta::Inserted(block) => host
+            .tree
+            .insert_list_item(block.at, block.count, &cmds)
+            .map(|range| (range, "list-insert (incremental)")),
+          _ => None,
+        }
+      };
 
-      let patched = if let Some(new_placements) = appended_range {
+      let patched = if let Some((new_placements, built_path)) = built {
+        ui_path = built_path;
+
         let cmds = runtime.shared.lock().unwrap().clone();
         let bounds = host.container.bounds();
         let rects = host
@@ -677,14 +709,130 @@ impl SceneDelegate {
         // Existing widgets re-frame below via the fast path; no
         // text changed, so the patch list is empty.
         Some(Vec::new())
-      } else if structural {
-        None
-      } else {
+      } else if let ViewDelta::Removed(block) = &delta
+        && let Some(dropped) = host.tree.remove_list_item(block.at, block.count)
+      {
+        ui_path = "list-remove (detach + re-frame)";
+
+        // The pop fast path: detach just the dropped items' views and
+        // drop their slots; the survivors re-frame below.
+        for i in dropped.clone() {
+          host.views[i].detach();
+        }
+
+        host.views.drain(dropped);
+
+        Some(Vec::new())
+      } else if let ViewDelta::Moved(block) = &delta {
+        let cmds = runtime.shared.lock().unwrap();
+
+        if host.tree.move_list_item(*block, &cmds).is_some() {
+          ui_path = "list-move (relocate + re-frame)";
+
+          // The reordered item's view re-frames to its new solved slot
+          // below; no view is created or dropped.
+          Some(Vec::new())
+        } else {
+          // A declined relocate still renders right: a reorder is
+          // same-length, so its text diffs are in `touched`.
+          let report = runtime.report.lock().unwrap();
+
+          Some(host.tree.apply_dirty(&report.touched, &cmds))
+        }
+      } else if let ViewDelta::MultiEdit(list_ops) = &delta {
+        ui_path = "list-multi-edit (replay + re-frame)";
+
+        // A length-changing multi-edit: replay the lowered ops in
+        // order — removes (descending) detach just the dropped items'
+        // views, inserts (ascending) build only the new items' views.
+        // Survivors keep their views and re-frame below; a bail from
+        // any op rebuilds via `None`.
+        let cmds = runtime.shared.lock().unwrap().clone();
+        let mut applied = true;
+
+        for op in list_ops {
+          match *op {
+            ListViewOp::Remove { at, count } => {
+              match host.tree.remove_list_item(at, count) {
+                Some(dropped) => {
+                  for i in dropped.clone() {
+                    host.views[i].detach();
+                  }
+
+                  host.views.drain(dropped);
+                }
+                None => {
+                  applied = false;
+                  break;
+                }
+              }
+            }
+            ListViewOp::Insert { at, count, index } => {
+              match host.tree.insert_list_item_general(at, count, index, &cmds)
+              {
+                Some(new_placements) => {
+                  let bounds = host.container.bounds();
+                  let rects = host.tree.solve((
+                    bounds.size.width as f32,
+                    bounds.size.height as f32,
+                  ));
+                  let styles = host.tree.styles().to_vec();
+                  let authors = host.tree.authors().to_vec();
+                  let parents = host.tree.parents().to_vec();
+                  let images = host.tree.images().to_vec();
+                  let mtm = MainThreadMarker::from(self);
+                  let builder = ViewBuilder::new(&cmds, self, mtm, &images);
+
+                  for i in new_placements {
+                    let (superview, frame) = attach_target(
+                      &host.container,
+                      &host.views,
+                      parents[i],
+                      &rects,
+                      rects[i].1,
+                    );
+                    let placement = Placement {
+                      superview: &superview,
+                      frame,
+                      style: &styles[i],
+                      author: &authors[i],
+                    };
+
+                    host.views.push(builder.place(rects[i].0, &placement));
+                  }
+                }
+                None => {
+                  applied = false;
+                  break;
+                }
+              }
+            }
+          }
+        }
+
+        if applied {
+          Some(Vec::new())
+        } else {
+          ui_path = "rebuild (full)";
+
+          None
+        }
+      } else if matches!(delta, ViewDelta::InPlace) {
         let cmds = runtime.shared.lock().unwrap();
         let report = runtime.report.lock().unwrap();
 
         Some(host.tree.apply_dirty(&report.touched, &cmds))
+      } else {
+        // `Rebuild`, or a structural fast path whose tree op declined
+        // above — fall back to the wholesale rebuild.
+        ui_path = "rebuild (full)";
+
+        None
       };
+
+      if std::env::var_os("ZO_UI_TRACE").is_some() {
+        eprintln!("[zo-ui] {ui_path}");
+      }
 
       let reconciled = match patched {
         Some(changed) => Some(changed),

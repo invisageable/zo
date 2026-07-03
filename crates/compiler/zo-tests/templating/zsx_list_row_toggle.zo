@@ -1,0 +1,19 @@
+-- test-build-pass: per-row handler — each row's button toggles its own
+-- todo through `t.done` (the item the map gave us), no `todos[i]`. The
+-- runtime injects the firing row, so the click mutates the right row
+-- and the list re-renders.
+
+struct Todo { id: int, task: str, done: bool }
+
+fun main() {
+  mut todos: []Todo = [
+    Todo { id = 1, task = "wash", done = false },
+    Todo { id = 2, task = "cook", done = false },
+  ];
+
+  imu page ::= <ul>{todos.map(fn(t) =>
+    <li>{t.task} — done: {t.done} <button @click={fn() => t.done = !t.done}>toggle done</button></li>
+  )}</ul>;
+
+  #render page;
+}

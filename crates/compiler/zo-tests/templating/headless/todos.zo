@@ -1,0 +1,262 @@
+-- tests-headless-pass: full reactive todo flow end to end. Typing sets
+-- `text`; Add pushes a row; each row's checkbox removes itself by its
+-- live map index, so deletes stay correct as rows shift. Mirrors the
+-- flagship `zsx/interactive/004_todos.zo`. Builds [a, b, c], deletes
+-- the middle (b) then the new first (a), leaving [c].
+
+load core::zsx::*;
+
+struct Todo {
+  task: str,
+  delete: bool,
+}
+
+fun todo(task: str, delete: bool, on_click: Fn()) -> </> {
+  return <li class="list-group-item">
+    {task}
+    <input type="checkbox" checked={delete} @change={on_click} />
+  </li>;
+}
+
+fun prompt(on_click: Fn(), on_input: Fn(Event)) -> </> {
+  return <>
+    <button type="button" @click={on_click}>Add</button>
+    <input type="text" @input={on_input} />
+  </>;
+}
+
+fun main() {
+  mut todos: []Todo = [];
+  mut text: str = "";
+
+  imu on_input: Fn(Event) = fn(event) => text = event.value;
+  imu add: Fn() = fn() => todos.push(Todo { task = text, delete = false });
+
+  imu app: </> ::= <>
+    <fieldset>
+      <legend>Todo List:</legend>
+      <ul>
+        {
+          todos.map(fn(todo, index) => <todo
+            task={todo.task}
+            delete={todo.delete}
+            on_click={fn() => todos.remove(index)}>
+          </todo>)
+        }
+      </ul>
+    </fieldset>
+    <prompt on_click={add} on_input={on_input} />
+  </>;
+
+  #render app;
+}
+
+-- SCRIPT: input:0:a ; click:0: ; input:0:b ; click:0: ; input:0:c ; click:0: ; change:1: ; change:0:
+-- EXPECTED RENDER:
+-- @@ZO_HEADLESS_STEP 0
+-- ELEM Custom("fieldset")
+-- ELEM Custom("legend")
+-- TEXT Todo List:
+-- /ELEM
+-- ELEM Ul
+-- /ELEM
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT Add
+-- /ELEM
+-- ELEM Input /
+-- EVENT Input __closure_0
+-- @@ZO_HEADLESS_END 0
+-- @@ZO_HEADLESS_STEP 1
+-- ELEM Custom("fieldset")
+-- ELEM Custom("legend")
+-- TEXT Todo List:
+-- /ELEM
+-- ELEM Ul
+-- /ELEM
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT Add
+-- /ELEM
+-- ELEM Input /
+-- EVENT Input __closure_0
+-- @@ZO_HEADLESS_END 1
+-- @@ZO_HEADLESS_STEP 2
+-- ELEM Custom("fieldset")
+-- ELEM Custom("legend")
+-- TEXT Todo List:
+-- /ELEM
+-- ELEM Ul
+-- ELEM Li
+-- TEXT a
+-- ELEM Input
+-- EVENT Change __closure_2
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT Add
+-- /ELEM
+-- ELEM Input /
+-- EVENT Input __closure_0
+-- @@ZO_HEADLESS_END 2
+-- @@ZO_HEADLESS_STEP 3
+-- ELEM Custom("fieldset")
+-- ELEM Custom("legend")
+-- TEXT Todo List:
+-- /ELEM
+-- ELEM Ul
+-- ELEM Li
+-- TEXT a
+-- ELEM Input
+-- EVENT Change __closure_2
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT Add
+-- /ELEM
+-- ELEM Input /
+-- EVENT Input __closure_0
+-- @@ZO_HEADLESS_END 3
+-- @@ZO_HEADLESS_STEP 4
+-- ELEM Custom("fieldset")
+-- ELEM Custom("legend")
+-- TEXT Todo List:
+-- /ELEM
+-- ELEM Ul
+-- ELEM Li
+-- TEXT a
+-- ELEM Input
+-- EVENT Change __closure_2
+-- /ELEM
+-- /ELEM
+-- ELEM Li
+-- TEXT b
+-- ELEM Input
+-- EVENT Change __closure_2
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT Add
+-- /ELEM
+-- ELEM Input /
+-- EVENT Input __closure_0
+-- @@ZO_HEADLESS_END 4
+-- @@ZO_HEADLESS_STEP 5
+-- ELEM Custom("fieldset")
+-- ELEM Custom("legend")
+-- TEXT Todo List:
+-- /ELEM
+-- ELEM Ul
+-- ELEM Li
+-- TEXT a
+-- ELEM Input
+-- EVENT Change __closure_2
+-- /ELEM
+-- /ELEM
+-- ELEM Li
+-- TEXT b
+-- ELEM Input
+-- EVENT Change __closure_2
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT Add
+-- /ELEM
+-- ELEM Input /
+-- EVENT Input __closure_0
+-- @@ZO_HEADLESS_END 5
+-- @@ZO_HEADLESS_STEP 6
+-- ELEM Custom("fieldset")
+-- ELEM Custom("legend")
+-- TEXT Todo List:
+-- /ELEM
+-- ELEM Ul
+-- ELEM Li
+-- TEXT a
+-- ELEM Input
+-- EVENT Change __closure_2
+-- /ELEM
+-- /ELEM
+-- ELEM Li
+-- TEXT b
+-- ELEM Input
+-- EVENT Change __closure_2
+-- /ELEM
+-- /ELEM
+-- ELEM Li
+-- TEXT c
+-- ELEM Input
+-- EVENT Change __closure_2
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT Add
+-- /ELEM
+-- ELEM Input /
+-- EVENT Input __closure_0
+-- @@ZO_HEADLESS_END 6
+-- @@ZO_HEADLESS_STEP 7
+-- ELEM Custom("fieldset")
+-- ELEM Custom("legend")
+-- TEXT Todo List:
+-- /ELEM
+-- ELEM Ul
+-- ELEM Li
+-- TEXT a
+-- ELEM Input
+-- EVENT Change __closure_2
+-- /ELEM
+-- /ELEM
+-- ELEM Li
+-- TEXT c
+-- ELEM Input
+-- EVENT Change __closure_2
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT Add
+-- /ELEM
+-- ELEM Input /
+-- EVENT Input __closure_0
+-- @@ZO_HEADLESS_END 7
+-- @@ZO_HEADLESS_STEP 8
+-- ELEM Custom("fieldset")
+-- ELEM Custom("legend")
+-- TEXT Todo List:
+-- /ELEM
+-- ELEM Ul
+-- ELEM Li
+-- TEXT c
+-- ELEM Input
+-- EVENT Change __closure_2
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT Add
+-- /ELEM
+-- ELEM Input /
+-- EVENT Input __closure_0
+-- @@ZO_HEADLESS_END 8

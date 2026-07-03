@@ -213,6 +213,20 @@ impl ValueStorage {
     self.store(Value::Closure, idx)
   }
 
+  /// The [`ClosureValue`] behind a closure `value`, or `None`
+  /// when `value` is not a closure. Centralizes the
+  /// `kinds → indices → closures` walk that callers would
+  /// otherwise open-code.
+  pub fn closure_of(&self, value: ValueId) -> Option<&ClosureValue> {
+    let idx = value.0 as usize;
+
+    if idx >= self.kinds.len() || !matches!(self.kinds[idx], Value::Closure) {
+      return None;
+    }
+
+    self.closures.get(self.indices[idx] as usize)
+  }
+
   /// Gets the next [`ValueId`] that will be allocated.
   #[inline(always)]
   pub fn next_value_id(&self) -> u32 {
@@ -318,6 +332,16 @@ pub struct FunDef {
   pub span: Span,
   /// `true` when declared with the `test` modifier.
   pub is_test: bool,
+  /// Bitset of parameter indices that are *bare function
+  /// pointer sinks*: the body forwards that `Fn`-typed
+  /// parameter as an argument to a C-ABI external (e.g.
+  /// `Pool::run`'s `task`, which feeds `zo_pool_spawn`). Bit
+  /// `i` set ⇒ a capturing closure bound to `params[i]` is
+  /// rejected at the call site — it owns a heap environment a
+  /// bare pointer can't carry. Computed during body lowering
+  /// and carried across module boundaries on the exported
+  /// `FunDef` so importers reject too.
+  pub bare_fn_param_mask: u64,
 }
 
 /// Represents a [`Local`] variable entry instance.

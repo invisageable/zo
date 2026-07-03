@@ -1,0 +1,79 @@
+-- tests-headless-pass: reactive `remove(i)` on a []str list. Each
+-- row's delete button passes the map's live index; `remove` now drops
+-- the item from the []str string store (it used to target the struct-
+-- row store and silently no-op). Deleting row 1 of [a, b, c] leaves
+-- [a, c]; deleting the new row 0 leaves [c].
+
+load core::zsx::*;
+
+fun main() {
+  mut items: []str = ["a", "b", "c"];
+
+  imu app: </> ::= <ul>
+    {
+      items.map(fn(item, index) => <li>
+        {item}
+        <button @click={fn() => items.remove(index)}>x</button>
+      </li>)
+    }
+  </ul>;
+
+  #render app;
+}
+
+-- SCRIPT: click:1: ; click:0:
+-- EXPECTED RENDER:
+-- @@ZO_HEADLESS_STEP 0
+-- ELEM Ul
+-- ELEM Li
+-- TEXT a
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- ELEM Li
+-- TEXT b
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- ELEM Li
+-- TEXT c
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- @@ZO_HEADLESS_END 0
+-- @@ZO_HEADLESS_STEP 1
+-- ELEM Ul
+-- ELEM Li
+-- TEXT a
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- ELEM Li
+-- TEXT c
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- @@ZO_HEADLESS_END 1
+-- @@ZO_HEADLESS_STEP 2
+-- ELEM Ul
+-- ELEM Li
+-- TEXT c
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- /ELEM
+-- @@ZO_HEADLESS_END 2

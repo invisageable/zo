@@ -95,11 +95,6 @@ fn test_unary_in_expression() {
 
 #[test]
 fn test_unary_not_binds_looser_than_dot_call() {
-  // `!x.foo()` must parse as `!(x.foo())`, not `(!x).foo()`.
-  // Postfix order: `x foo . ( ) !` — the `Bang` lands at
-  // the end of the expression, AFTER the method chain.
-  // Regression guard for the parser precedence fix where
-  // `Bang` used to drain before a trailing `Dot`.
   assert_nodes_stream(
     r#"
       fun main() {
@@ -112,7 +107,6 @@ fn test_unary_not_binds_looser_than_dot_call() {
       (LParen, None),
       (RParen, None),
       (LBrace, None),
-      // a = !x.foo()  → postfix: `x foo . ( ) !`
       (Ident, Some(NodeValue::TextRange(28, 1))),
       (Eq, None),
       (Ident, Some(NodeValue::TextRange(33, 1))),
@@ -120,6 +114,64 @@ fn test_unary_not_binds_looser_than_dot_call() {
       (Dot, None),
       (LParen, None),
       (RParen, None),
+      (Bang, None),
+      (Semicolon, None),
+      (RBrace, None),
+    ],
+  );
+}
+
+#[test]
+fn test_unary_not_binds_looser_than_index_field() {
+  assert_nodes_stream(
+    r#"
+      fun main() {
+        c = !a[0].done;
+      }
+    "#,
+    &[
+      (Fun, None),
+      (Ident, Some(NodeValue::TextRange(11, 4))),
+      (LParen, None),
+      (RParen, None),
+      (LBrace, None),
+      (Ident, Some(NodeValue::TextRange(28, 1))),
+      (Eq, None),
+      (Ident, Some(NodeValue::TextRange(33, 1))),
+      (LBracket, None),
+      (Int, Some(NodeValue::Literal(0))),
+      (RBracket, None),
+      (Ident, Some(NodeValue::TextRange(38, 4))),
+      (Dot, None),
+      (Bang, None),
+      (Semicolon, None),
+      (RBrace, None),
+    ],
+  );
+}
+
+#[test]
+fn test_unary_not_binds_looser_than_call_field() {
+  assert_nodes_stream(
+    r#"
+      fun main() {
+        c = !f(0).done;
+      }
+    "#,
+    &[
+      (Fun, None),
+      (Ident, Some(NodeValue::TextRange(11, 4))),
+      (LParen, None),
+      (RParen, None),
+      (LBrace, None),
+      (Ident, Some(NodeValue::TextRange(28, 1))),
+      (Eq, None),
+      (Ident, Some(NodeValue::TextRange(33, 1))),
+      (LParen, None),
+      (Int, Some(NodeValue::Literal(0))),
+      (RParen, None),
+      (Ident, Some(NodeValue::TextRange(38, 4))),
+      (Dot, None),
       (Bang, None),
       (Semicolon, None),
       (RBrace, None),

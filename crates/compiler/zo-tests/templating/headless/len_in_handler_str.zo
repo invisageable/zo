@@ -1,0 +1,64 @@
+-- tests-headless-pass: `arr.len` on a reactive []str list inside a
+-- handler reads the live count from the string store. Each Add pushes
+-- an item, then mirrors the new length into `count` — `.len` now
+-- dispatches to the []str store (it used to read the empty struct-row
+-- store and return 0 for every push).
+
+load core::zsx::*;
+
+fun main() {
+  mut items: []str = [];
+  mut count: int = 0;
+
+  imu add: Fn() = fn() => {
+    items.push("x");
+    count = items.len;
+  };
+
+  imu app: </> ::= <>
+    <ul>{items.map(fn(item) => <li>{item}</li>)}</ul>
+    <button @click={add}>Add</button>
+    {count}
+  </>;
+
+  #render app;
+}
+
+-- SCRIPT: click:0: ; click:0:
+-- EXPECTED RENDER:
+-- @@ZO_HEADLESS_STEP 0
+-- ELEM Ul
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT Add
+-- /ELEM
+-- TEXT 0
+-- @@ZO_HEADLESS_END 0
+-- @@ZO_HEADLESS_STEP 1
+-- ELEM Ul
+-- ELEM Li
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT Add
+-- /ELEM
+-- TEXT 1
+-- @@ZO_HEADLESS_END 1
+-- @@ZO_HEADLESS_STEP 2
+-- ELEM Ul
+-- ELEM Li
+-- TEXT x
+-- /ELEM
+-- ELEM Li
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT Add
+-- /ELEM
+-- TEXT 2
+-- @@ZO_HEADLESS_END 2

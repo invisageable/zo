@@ -37,6 +37,7 @@ pub fn insn_def(insn: &Insn) -> Option<ValueId> {
     | Insn::ChannelCreate { dst, .. }
     | Insn::ChannelRecv { dst, .. }
     | Insn::FnAddr { dst, .. }
+    | Insn::MakeClosure { dst, .. }
     | Insn::TaskSpawn { dst, .. }
     | Insn::TaskAwait { dst, .. }
     | Insn::SelectRecv { dst, .. }
@@ -90,6 +91,12 @@ pub fn visit_uses(insn: &Insn, mut f: impl FnMut(ValueId)) {
         f(v);
       }
     }
+    // The captured values are read at box-construction time.
+    Insn::MakeClosure { captures, .. } => {
+      for &v in captures {
+        f(v);
+      }
+    }
     Insn::UnOp { rhs, .. } => f(*rhs),
     Insn::BranchIfNot { cond, .. } => f(*cond),
     Insn::Directive { value, .. } => f(*value),
@@ -117,6 +124,10 @@ pub fn visit_uses(insn: &Insn, mut f: impl FnMut(ValueId)) {
       f(*array);
       f(*index);
       f(*value);
+    }
+    Insn::ArrayRemove { array, index, .. } => {
+      f(*array);
+      f(*index);
     }
     Insn::ArrayLen { array, .. } => f(*array),
     Insn::ArrayPush { array, value, .. } => {

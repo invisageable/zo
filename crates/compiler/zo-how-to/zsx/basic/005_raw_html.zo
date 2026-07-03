@@ -1,1 +1,6 @@
-fun main() {}
+fun main() {
+  imu markup: str = "here's some <strong>html!!!</strong>";
+  imu paragraph: </> ::= <p>{#html markup}</p>;
+
+  #render paragraph;
+}

@@ -1,0 +1,67 @@
+-- tests-headless-pass: `arr.len` on a reactive list inside a handler
+-- reads the live row count from the runtime cell, not the heap pointer
+-- a handler doesn't hold. Each Add pushes a row, then mirrors the new
+-- length into `count`.
+
+load core::zsx::*;
+
+struct Item {
+  label: str,
+}
+
+fun main() {
+  mut items: []Item = [];
+  mut count: int = 0;
+
+  imu add: Fn() = fn() => {
+    items.push(Item { label = "x" });
+    count = items.len;
+  };
+
+  imu app: </> ::= <>
+    <ul>{items.map(fn(item) => <li>{item.label}</li>)}</ul>
+    <button @click={add}>Add</button>
+    {count}
+  </>;
+
+  #render app;
+}
+
+-- SCRIPT: click:0: ; click:0:
+-- EXPECTED RENDER:
+-- @@ZO_HEADLESS_STEP 0
+-- ELEM Ul
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT Add
+-- /ELEM
+-- TEXT 0
+-- @@ZO_HEADLESS_END 0
+-- @@ZO_HEADLESS_STEP 1
+-- ELEM Ul
+-- ELEM Li
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT Add
+-- /ELEM
+-- TEXT 1
+-- @@ZO_HEADLESS_END 1
+-- @@ZO_HEADLESS_STEP 2
+-- ELEM Ul
+-- ELEM Li
+-- TEXT x
+-- /ELEM
+-- ELEM Li
+-- TEXT x
+-- /ELEM
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT Add
+-- /ELEM
+-- TEXT 2
+-- @@ZO_HEADLESS_END 2

@@ -36,6 +36,7 @@ fn array_index_uses_two_values() {
     array: ValueId(0),
     index: ValueId(1),
     ty_id: TyId(8),
+    owner: None,
   };
 
   let mut uses = Vec::new();
@@ -121,6 +122,7 @@ fn array_index_produces_value() {
     array: ValueId(0),
     index: ValueId(1),
     ty_id: TyId(8),
+    owner: None,
   }];
 
   let ids = compute_value_ids(&insns);
