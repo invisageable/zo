@@ -299,6 +299,39 @@ impl Promotion {
     let mut score: HashMap<u32, u32> = HashMap::default();
     let mut kind: HashMap<u32, LocalKind> = HashMap::default();
 
+    // Parameters re-read through `LoadSource::Param(k)` are
+    // candidates too — each such load is a stack reload the
+    // prologue's arg-register copy makes free. A parameter's
+    // incoming value is ONE register by ABI construction —
+    // struct and array parameters are pointers, and the POINTER
+    // never changes even when the pointee mutates — so every
+    // non-float parameter banks GP. Parameters at index ≥ 8
+    // arrive on the caller's stack and get no prologue register
+    // copy, so they never promote.
+    let params: Vec<(u32, LocalKind)> = match body.first() {
+      Some(Insn::FunDef { params, .. }) => params
+        .iter()
+        .take(8)
+        .map(|(sym, ty_id)| {
+          let bank = match classify(ty_id.0) {
+            LocalKind::Float => LocalKind::Float,
+            _ => LocalKind::GpScalar,
+          };
+
+          (sym.as_u32(), bank)
+        })
+        .collect(),
+      _ => Vec::new(),
+    };
+
+    let merge = |prev: Option<&LocalKind>, observed: LocalKind| match prev {
+      None => observed,
+      Some(prev) if *prev == observed && observed != LocalKind::Other => {
+        observed
+      }
+      _ => LocalKind::Other,
+    };
+
     for (i, insn) in body.iter().enumerate() {
       let weight = 1 + LOOP_WEIGHT * loop_depth[i];
 
@@ -308,14 +341,7 @@ impl Promotion {
 
           *score.entry(sym).or_insert(0) += weight;
 
-          let observed = classify(ty_id.0);
-          let merged = match kind.get(&sym) {
-            None => observed,
-            Some(prev) if *prev == observed && observed != LocalKind::Other => {
-              observed
-            }
-            _ => LocalKind::Other,
-          };
+          let merged = merge(kind.get(&sym), classify(ty_id.0));
 
           kind.insert(sym, merged);
         }
@@ -325,7 +351,30 @@ impl Promotion {
         } => {
           *score.entry(sym.as_u32()).or_insert(0) += weight;
         }
+        Insn::Load {
+          src: LoadSource::Param(k),
+          ..
+        } => {
+          if let Some(&(sym, bank)) = params.get(*k as usize) {
+            *score.entry(sym).or_insert(0) += weight;
+
+            let merged = merge(kind.get(&sym), bank);
+
+            kind.insert(sym, merged);
+          }
+        }
         _ => {}
+      }
+    }
+
+    // A parameter read exactly once gains nothing from a
+    // register: the promotion costs a save/restore pair plus the
+    // prologue copy against the one load it removes. Store-backed
+    // symbols keep their entry regardless — their score already
+    // reflects writes.
+    for &(sym, _) in &params {
+      if score.get(&sym).copied().unwrap_or(0) < 2 {
+        kind.remove(&sym);
       }
     }
 
