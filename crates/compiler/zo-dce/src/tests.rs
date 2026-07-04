@@ -1,5 +1,6 @@
 pub(crate) mod common;
 pub(crate) mod errors;
+pub(crate) mod lvn;
 
 use crate::Dce;
 

@@ -1605,6 +1605,11 @@ impl Compiler {
     // test functions (when test_mode is active). The root scans
     // ride the DCE phase — they exist only to feed it.
     self.profiler.start_phase(DCE_NAME);
+
+    // Div/rem pairing runs first so its orphaned duplicate
+    // loads and constants fall to the eliminator below.
+    zo_dce::pair_div_rem(&mut semantic.sir);
+
     let main_sym = session.interner.intern("main");
     let mut dce_roots = vec![main_sym];
 

@@ -85,6 +85,21 @@ pub enum LocalKind {
 /// by a wide margin, which is the intent.
 const LOOP_WEIGHT: u32 = 16;
 
+/// A wide constant worth a register: the emission-side cost of
+/// rebuilding it (`mov` + up to three `movk`, plus an `fmov` for
+/// floats) at every use inside a loop is what constant promotion
+/// removes. The caller derives candidates — literal values and
+/// magic-division multipliers — because only it knows type
+/// signedness and materialization width.
+pub struct ConstCandidate {
+  /// Body-relative index of one use, for loop weighting.
+  pub index: usize,
+  /// The constant's bit pattern (f64 bits for the FP bank).
+  pub value: u64,
+  /// Which bank the constant materializes into.
+  pub kind: LocalKind,
+}
+
 /// Per-function promotion plan: which scalar local symbols
 /// live in which callee-saved register, and the set of
 /// registers actually claimed (for prologue save / epilogue
@@ -94,14 +109,21 @@ pub struct Promotion {
   /// `Symbol -> physical register` for every promoted GP local.
   map: HashMap<u32, Register>,
   /// GP registers claimed by this function, in assignment order
-  /// (x19 first). Drives the prologue/epilogue save set.
+  /// (x19 first). Drives the prologue/epilogue save set —
+  /// constant registers included.
   used: Vec<Register>,
   /// `Symbol -> physical FP register` for every promoted `float`
   /// local.
   fmap: HashMap<u32, FpRegister>,
   /// FP registers claimed by this function, in assignment order
-  /// (d8 first). Drives the prologue/epilogue FP save set.
+  /// (d8 first). Drives the prologue/epilogue FP save set —
+  /// constant registers included.
   fp_used: Vec<FpRegister>,
+  /// `constant bits -> register` for promoted wide GP constants
+  /// (including magic-division multipliers).
+  cmap: HashMap<u64, Register>,
+  /// `f64 bits -> register` for promoted FP constants.
+  fcmap: HashMap<u64, FpRegister>,
 }
 
 impl Promotion {
@@ -143,6 +165,107 @@ impl Promotion {
   #[inline]
   pub fn fp_used_reg_at(&self, i: usize) -> FpRegister {
     self.fp_used[i]
+  }
+
+  /// The promotion register holding constant `bits`, if promoted.
+  #[inline]
+  pub fn creg_of(&self, bits: u64) -> Option<Register> {
+    self.cmap.get(&bits).copied()
+  }
+
+  /// The promotion FP register holding constant `bits` (f64 bit
+  /// pattern), if promoted.
+  #[inline]
+  pub fn cfreg_of(&self, bits: u64) -> Option<FpRegister> {
+    self.fcmap.get(&bits).copied()
+  }
+
+  /// The promoted GP constants as `(bits, register)` pairs — the
+  /// prologue materializes each exactly once.
+  pub fn const_entries(&self) -> Vec<(u64, Register)> {
+    let mut entries: Vec<(u64, Register)> =
+      self.cmap.iter().map(|(bits, reg)| (*bits, *reg)).collect();
+
+    // Deterministic emission order across builds.
+    entries.sort_by_key(|(_, reg)| reg.index());
+    entries
+  }
+
+  /// The promoted FP constants as `(bits, register)` pairs.
+  pub fn fp_const_entries(&self) -> Vec<(u64, FpRegister)> {
+    let mut entries: Vec<(u64, FpRegister)> =
+      self.fcmap.iter().map(|(bits, reg)| (*bits, *reg)).collect();
+
+    entries.sort_by_key(|(_, reg)| reg.index());
+    entries
+  }
+
+  /// Assigns the promotion registers locals left unclaimed to
+  /// wide constants, ranked by loop-weighted use count. Runs
+  /// AFTER [`Self::analyze`] so locals keep priority. Only
+  /// candidates used inside a loop qualify — a straight-line
+  /// constant's one materialization is cheaper than the
+  /// prologue setup plus save/restore the claim costs.
+  pub fn assign_consts(
+    &mut self,
+    body: &[Insn],
+    candidates: &[ConstCandidate],
+    regs_safe: bool,
+  ) {
+    if candidates.is_empty() {
+      return;
+    }
+
+    let loop_depth = compute_loop_depth(body);
+
+    // Score per (bits, bank); a constant qualifies once ANY of
+    // its uses sits inside a loop.
+    let mut score: HashMap<(u64, bool), u32> = HashMap::default();
+    let mut in_loop: HashMap<(u64, bool), bool> = HashMap::default();
+
+    for candidate in candidates {
+      let is_fp = candidate.kind == LocalKind::Float;
+      let key = (candidate.value, is_fp);
+      let depth = loop_depth.get(candidate.index).copied().unwrap_or(0);
+
+      *score.entry(key).or_insert(0) += 1 + LOOP_WEIGHT * depth;
+
+      if depth > 0 {
+        in_loop.insert(key, true);
+      }
+    }
+
+    let mut ranked: Vec<((u64, bool), u32)> = score
+      .into_iter()
+      .filter(|(key, _)| in_loop.get(key).copied().unwrap_or(false))
+      .collect();
+
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.0.cmp(&b.0.0)));
+
+    let gp_free: Vec<Register> = PROMOTION_REGS
+      .iter()
+      .filter(|reg| !self.used.contains(reg))
+      .copied()
+      .collect();
+    let fp_free: Vec<FpRegister> = PROMOTION_FREGS
+      .iter()
+      .filter(|reg| !self.fp_used.contains(reg))
+      .copied()
+      .collect();
+    let mut gp_free = gp_free.into_iter();
+    let mut fp_free = fp_free.into_iter();
+
+    for ((bits, is_fp), _) in ranked {
+      if is_fp {
+        if let Some(reg) = fp_free.next() {
+          self.fcmap.insert(bits, reg);
+          self.fp_used.push(reg);
+        }
+      } else if regs_safe && let Some(reg) = gp_free.next() {
+        self.cmap.insert(bits, reg);
+        self.used.push(reg);
+      }
+    }
   }
 
   /// Build the promotion plan for one function body.
@@ -238,6 +361,8 @@ impl Promotion {
       used,
       fmap,
       fp_used,
+      cmap: HashMap::default(),
+      fcmap: HashMap::default(),
     }
   }
 }

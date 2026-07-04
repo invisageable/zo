@@ -1,7 +1,7 @@
 pub(crate) mod template;
 
 use crate::magic::{signed_magic, unsigned_magic};
-use crate::promotion::{LocalKind, Promotion};
+use crate::promotion::{ConstCandidate, LocalKind, Promotion};
 
 use zo_buffer::Buffer;
 use zo_codegen_backend::{Artifact, MachoLinkObject, Webviewing};
@@ -99,6 +99,10 @@ const CALLER_SAVE_RESERVE: u32 = 144;
 const ARRAY_PUSH_SCRATCH_SIZE: u32 = 16;
 const CALLER_SAVE_COUNT: usize = 15;
 const CALLER_SAVE_START: u8 = 1;
+/// Largest immediate a single `MOVZ` materializes —
+/// `emit_mov_imm_64`'s one-instruction path. Anything above
+/// costs a `movk` chain and qualifies for constant promotion.
+const WIDE_IMM_MAX: u64 = 65535;
 const FRAME_ALIGN_MASK: u32 = 15;
 const MAX_REG_ARGS: usize = 8;
 
@@ -1641,7 +1645,7 @@ impl<'a> ARM64Gen<'a> {
     let view = self.type_view;
     let regs_safe = !self.body_clobbers_promotion_regs(body);
 
-    Promotion::analyze(
+    let mut promotion = Promotion::analyze(
       body,
       |ty_id| match view {
         Some(view) => match resolve_ty(view.tys, TyId(ty_id)) {
@@ -1654,7 +1658,90 @@ impl<'a> ARM64Gen<'a> {
         None => LocalKind::Other,
       },
       regs_safe,
-    )
+    );
+
+    promotion.assign_consts(body, &Self::const_candidates(body), regs_safe);
+    promotion
+  }
+
+  /// Wide constants in `body` worth a promotion register: the
+  /// multi-instruction materializations — every FP literal (a
+  /// `mov`+`movk` chain plus an `fmov`), integer literals past
+  /// the single-`mov` range, and the magic-division multiplier
+  /// a `div`/`rem` by non-power-of-two constant rebuilds at
+  /// each site. Guards mirror the `BinOp::Div`/`Rem` emission
+  /// arm exactly: `c == 0` keeps the hardware divide, powers of
+  /// two lower to shifts — neither uses a multiplier.
+  fn const_candidates(body: &[Insn]) -> Vec<ConstCandidate> {
+    let mut candidates = Vec::new();
+    let mut int_consts: HashMap<u32, u64> = HashMap::default();
+
+    for (index, insn) in body.iter().enumerate() {
+      match insn {
+        Insn::ConstInt { dst, value, .. } => {
+          int_consts.insert(dst.0, *value);
+
+          if *value > WIDE_IMM_MAX {
+            candidates.push(ConstCandidate {
+              index,
+              value: *value,
+              kind: LocalKind::GpScalar,
+            });
+          }
+        }
+        Insn::ConstFloat { value, .. } => {
+          candidates.push(ConstCandidate {
+            index,
+            value: value.to_bits(),
+            kind: LocalKind::Float,
+          });
+        }
+        Insn::BinOp {
+          op: BinOp::Div | BinOp::Rem,
+          rhs,
+          ty_id,
+          ..
+        } => {
+          let Some(&divisor) = int_consts.get(&rhs.0) else {
+            continue;
+          };
+
+          if divisor == 0 {
+            continue;
+          }
+
+          // Mirrors the emission arm's signedness test.
+          let is_unsigned = ty_id.0 >= 11 && ty_id.0 <= 14;
+
+          let multiplier = if is_unsigned {
+            if divisor.is_power_of_two() {
+              continue;
+            }
+
+            unsigned_magic(divisor).multiplier
+          } else {
+            let magnitude = (divisor as i64).unsigned_abs();
+
+            if magnitude.is_power_of_two() {
+              continue;
+            }
+
+            signed_magic(divisor as i64).multiplier as u64
+          };
+
+          if multiplier > WIDE_IMM_MAX {
+            candidates.push(ConstCandidate {
+              index,
+              value: multiplier,
+              kind: LocalKind::GpScalar,
+            });
+          }
+        }
+        _ => {}
+      }
+    }
+
+    candidates
   }
 
   /// Whether `body` contains an instruction whose codegen
@@ -1758,6 +1845,22 @@ impl<'a> ARM64Gen<'a> {
       | Insn::StructConstruct { .. }
       | Insn::TupleLiteral { .. }
       | Insn::EnumConstruct { .. } => true,
+      // Type / pack metadata emits NO machine code — the metas
+      // register in data-side pre-scans. These sit at body
+      // tails (`emit_array_ty_defs` appends to the stream), so
+      // missing them here silently disqualified EVERY
+      // array-using function from promotion: munchhausen's
+      // `main` kept its loop counter in a stack slot for 440M
+      // iterations over one trailing `arr_ty_def`.
+      Insn::ConstDef { .. }
+      | Insn::ArrayTyDef { .. }
+      | Insn::MapTyDef { .. }
+      | Insn::VecTyDef { .. }
+      | Insn::SetTyDef { .. }
+      | Insn::EnumDef { .. }
+      | Insn::StructDef { .. }
+      | Insn::PackDecl { .. }
+      | Insn::PackLink { .. } => true,
       // A plain call is safe; a `show*` of an aggregate routes
       // into the x19..x28 pretty-printer and is not.
       Insn::Call { name, args, .. } => {
@@ -3356,8 +3459,15 @@ impl<'a> ARM64Gen<'a> {
 
     let m = unsigned_magic(divisor);
 
-    self.emit_mov_imm_64(X16, m.multiplier);
-    self.emitter.emit_umulh(X16, dividend, X16);
+    // A promoted multiplier already sits in a callee-saved
+    // register — skip the per-site `mov`+`movk` chain.
+    match self.promotion.creg_of(m.multiplier) {
+      Some(promo) => self.emitter.emit_umulh(X16, dividend, promo),
+      None => {
+        self.emit_mov_imm_64(X16, m.multiplier);
+        self.emitter.emit_umulh(X16, dividend, X16);
+      }
+    }
 
     if m.add {
       // q = (((n - hi) >> 1) + hi) >> (shift - 1).
@@ -3404,8 +3514,15 @@ impl<'a> ARM64Gen<'a> {
 
     let m = signed_magic(divisor);
 
-    self.emit_mov_imm_64(X16, m.multiplier as u64);
-    self.emitter.emit_smulh(X16, dividend, X16);
+    // A promoted multiplier already sits in a callee-saved
+    // register — skip the per-site `mov`+`movk` chain.
+    match self.promotion.creg_of(m.multiplier as u64) {
+      Some(promo) => self.emitter.emit_smulh(X16, dividend, promo),
+      None => {
+        self.emit_mov_imm_64(X16, m.multiplier as u64);
+        self.emitter.emit_smulh(X16, dividend, X16);
+      }
+    }
 
     if divisor > 0 && m.multiplier < 0 {
       self.emitter.emit_add(X16, X16, dividend);
@@ -3603,6 +3720,19 @@ impl<'a> ARM64Gen<'a> {
             self.emit_str_fp_sp(reg, off);
           }
 
+          // Promoted wide constants materialize exactly once,
+          // after their registers are saved; every in-loop use
+          // reads the register instead of rebuilding the
+          // `mov`+`movk` chain.
+          for (bits, reg) in self.promotion.const_entries() {
+            self.emit_mov_imm_64(reg, bits);
+          }
+
+          for (bits, reg) in self.promotion.fp_const_entries() {
+            self.emit_mov_imm_64(X16, bits);
+            self.emitter.emit_fmov_gp_to_fp(reg, X16);
+          }
+
           let param_base = spill_size + mut_size;
 
           for (i, (sym, ty_id)) in params.iter().enumerate() {
@@ -3691,24 +3821,36 @@ impl<'a> ARM64Gen<'a> {
         }
       }
 
-      Insn::ConstInt { value, .. } => {
+      Insn::ConstInt { dst, value, .. } => {
         // Skip module-level constants (val inits) —
         // they have no function context.
-        if self.current_function.is_some()
-          && let Some(reg) = self.reg_for_insn(idx)
-        {
-          self.emit_mov_imm_64(reg, *value);
+        if self.current_function.is_some() {
+          // A promoted wide constant already sits in its
+          // callee-saved register — alias the value to it and
+          // emit nothing.
+          if let Some(promo) = self.promotion.creg_of(*value) {
+            self.promo_value_reg.insert(dst.0, promo);
+          } else if let Some(reg) = self.reg_for_insn(idx) {
+            self.emit_mov_imm_64(reg, *value);
+          }
         }
       }
 
-      Insn::ConstFloat { value, .. } => {
+      Insn::ConstFloat { dst, value, .. } => {
         // FP regs are uniformly 64-bit internally; narrowing
         // happens only at FFI boundaries / explicit casts.
-        let fp_dst = self.fp_reg_for_insn(idx).unwrap_or(D0);
         let bits = value.to_bits();
 
-        self.emit_mov_imm_64(X16, bits);
-        self.emitter.emit_fmov_gp_to_fp(fp_dst, X16);
+        // A promoted FP constant aliases like a promoted-local
+        // load; consumers read the d-register directly.
+        if let Some(promo) = self.promotion.cfreg_of(bits) {
+          self.promo_value_fp_reg.insert(dst.0, promo);
+        } else {
+          let fp_dst = self.fp_reg_for_insn(idx).unwrap_or(D0);
+
+          self.emit_mov_imm_64(X16, bits);
+          self.emitter.emit_fmov_gp_to_fp(fp_dst, X16);
+        }
       }
 
       Insn::ConstBool { value, .. } => {
