@@ -122,17 +122,39 @@ impl<'a> Dce<'a> {
       report_rationale(Error::new(ErrorKind::DeadCodeEliminated, span));
     }
 
-    let mut dead_ranges =
-      dead.iter().map(|f| (f.start, f.end)).collect::<Vec<_>>();
+    // Mark every dead range in one mask, compact with a single
+    // `retain` — a `drain` per range memmoves the tail each time,
+    // O(dead × stream), the same hazard pass 2 documents.
+    if dead.is_empty() {
+      return;
+    }
 
-    dead_ranges.sort_by_key(|r| std::cmp::Reverse(r.0));
+    let mut dead_mask = vec![false; self.sir.instructions.len()];
 
-    for (start, end) in dead_ranges {
-      if end < self.sir.instructions.len() {
-        self.sir.instructions.drain(start..=end);
-        self.sir.spans.drain(start..=end);
+    for f in &dead {
+      if f.end < self.sir.instructions.len() {
+        for slot in &mut dead_mask[f.start..=f.end] {
+          *slot = true;
+        }
       }
     }
+
+    let mut gi = 0;
+
+    self.sir.instructions.retain(|_| {
+      let keep = !dead_mask[gi];
+      gi += 1;
+      keep
+    });
+
+    // Keep `spans` aligned 1:1 with `instructions`.
+    let mut gj = 0;
+
+    self.sir.spans.retain(|_| {
+      let keep = !dead_mask[gj];
+      gj += 1;
+      keep
+    });
   }
 
   // ==============================================================
@@ -715,6 +737,18 @@ fn mark_reachable(
   roots: &[Symbol],
   event_handlers: &HashSet<Symbol>,
 ) -> HashSet<Symbol> {
+  // Name → indices of every `FunRange` carrying it (duplicates
+  // are real: intrinsic stub + user-defined body). Built once so
+  // the worklist resolves each callee in O(1) — the previous
+  // per-pop linear rescan of `functions` made the walk
+  // O(reachable × functions): 1.1 s alone on a 50k-function
+  // stream.
+  let mut by_name: HashMap<Symbol, SmallVec<[u32; 2]>> = HashMap::default();
+
+  for (index, func) in functions.iter().enumerate() {
+    by_name.entry(func.name).or_default().push(index as u32);
+  }
+
   let mut reachable = HashSet::default();
   let mut worklist = Vec::new();
 
@@ -739,9 +773,13 @@ fn mark_reachable(
       continue;
     }
 
-    // Scan ALL entries with this name (there may be
-    // duplicates: intrinsic stub + user-defined body).
-    for func in functions.iter().filter(|f| f.name == name) {
+    let Some(indices) = by_name.get(&name) else {
+      continue;
+    };
+
+    for &index in indices {
+      let func = &functions[index as usize];
+
       for callee in collect_calls_in_range(instructions, func.start, func.end) {
         if !reachable.contains(&callee) {
           worklist.push(callee);
