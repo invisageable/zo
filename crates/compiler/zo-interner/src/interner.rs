@@ -1,7 +1,7 @@
 use crate::Symbol;
 
 use rustc_hash::FxHashMap as HashMap;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// A string interner that deduplicates strings and returns
 /// compact `Symbol` indices.
@@ -24,7 +24,10 @@ use serde::Serialize;
 /// re-interned to fresh symbols, and the analyzer reported
 /// spurious "undefined variable" mid-function. That's the
 /// non-determinism the synth-10K bench surfaced.
-#[derive(Serialize)]
+// The deserialized form carries `strings` only; the reverse
+// `map` is rebuilt by [`Interner::rehydrate`] — its keys are
+// address-dependent and can't ride the wire.
+#[derive(Serialize, Deserialize)]
 pub struct Interner {
   /// Per-symbol heap-stable string storage. Symbols are
   /// indices into this vector.
@@ -111,6 +114,25 @@ impl Interner {
 
   /// Interns a string and returns its [`Symbol`].
   #[inline(always)]
+  /// Rebuilds the reverse `map` after deserialization — the
+  /// serialized form carries `strings` only. Symbol ids are the
+  /// indices of `strings`, so every symbol embedded in a blob
+  /// stays valid as long as the blob's strings load first.
+  pub fn rehydrate(&mut self) {
+    self.map.clear();
+    self.map.reserve(self.strings.len());
+
+    for (index, boxed) in self.strings.iter().enumerate() {
+      // SAFETY: as in `intern` — the boxed buffer is owned by
+      // `self.strings` for the interner's lifetime, so any key
+      // we derive from it stays valid.
+      let static_slice: &'static str =
+        unsafe { std::mem::transmute::<&str, &'static str>(&**boxed) };
+
+      self.map.insert(static_slice, Symbol::new(index as u32));
+    }
+  }
+
   pub fn intern(&mut self, s: &str) -> Symbol {
     if let Some(&symbol) = self.map.get(s) {
       return symbol;

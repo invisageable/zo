@@ -43,7 +43,7 @@ fn matches_selective(name: &str, filter: &str) -> bool {
 /// bodies. Lives here so [`ImportedSymbols`] (the
 /// cross-module symbol bundle) can carry it without
 /// pulling `zo-executor` in upstream.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct AbstractDef {
   pub methods: Vec<AbstractMethod>,
   /// Aggregate of each method's `dyn_safe`. `false`
@@ -56,7 +56,7 @@ pub struct AbstractDef {
 }
 
 /// A single method signature in an abstract definition.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct AbstractMethod {
   pub name: Symbol,
   pub params: Vec<(Symbol, TyId)>,
@@ -80,7 +80,7 @@ pub struct AbstractMethod {
 /// location so a downstream collision (two modules each
 /// implementing `Eq` for the same struct) can point at
 /// both sites in the error.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AbstractImpl {
   /// Fully-mangled method symbols (e.g. `Point::eq`) the
   /// apply block contributed. Captured by snapshotting
@@ -111,7 +111,7 @@ pub struct AbstractImpl {
 }
 
 /// An exported compile-time constant from a module.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ExportedVar {
   /// The name of the constant (re-interned).
   pub name: Symbol,
@@ -128,14 +128,14 @@ pub struct ExportedVar {
 /// Exported enum definition for cross-module import. Carries
 /// raw variant data instead of TyChecker-internal IDs so the
 /// importing executor can re-intern into its own TyChecker.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ExportedEnum {
   pub name: Symbol,
   pub variants: Vec<(Symbol, u32, Vec<TyId>)>,
 }
 
 /// Exported struct definition for cross-module import.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ExportedStruct {
   pub name: Symbol,
   pub ty_id: TyId,
@@ -157,7 +157,7 @@ pub struct ExportedConst {
 /// own tree and register a fresh `generic_tree_ranges` entry
 /// pointing at the spliced offset.
 ///
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ExportedGenericBody {
   /// Mangled apply-level symbol, e.g. `arr_$::first`.
   pub name: Symbol,
@@ -182,7 +182,7 @@ pub struct ExportedGenericBody {
 /// the nodes are *absolute* in the defining module's tree — the
 /// splice adds the importer's pre-splice `nodes.len()` to rebase
 /// them.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ExportedTreeSlice {
   /// Subtree nodes (postorder), cloned from the defining
   /// module's `Tree::nodes`.
@@ -207,7 +207,9 @@ pub struct ExportedTreeSlice {
 /// Whether a component body contains a `<slot />`. An enum
 /// rather than a bare bool so construction sites read
 /// unambiguously (`slot: Slot::Yes`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+  Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
 pub enum Slot {
   Yes,
   No,
@@ -216,7 +218,7 @@ pub enum Slot {
 /// A `pub fun … -> </>` body fragment exported for cross-module
 /// component instantiation: the importer splices the fragment into
 /// its own tree and re-executes it per use site.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ExportedComponentBody {
   /// The component function's symbol — the tag name.
   pub name: Symbol,
@@ -233,7 +235,7 @@ pub struct ExportedComponentBody {
 /// `generic_tree_ranges` + `apply_type_params` after the
 /// pre-pass has already mutated the shared `Tree` /
 /// `LiteralStore`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SplicedGenericBody {
   pub name: Symbol,
   /// Range in the importer's tree where the splice landed,
@@ -246,7 +248,7 @@ pub struct SplicedGenericBody {
 /// Post-splice metadata for one component body — `with_imports`
 /// registers each `(name, range)` in the executor's component
 /// registry so `<name />` instantiates the spliced fragment.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SplicedComponentBody {
   pub name: Symbol,
   /// Range in the importer's tree where the splice landed,
@@ -264,7 +266,7 @@ pub struct SplicedComponentBody {
 /// Lives in `zo-module-resolver` rather than `zo-analyzer`
 /// so the executor can consume it by value without
 /// inverting the layering (executor sits below analyzer).
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ImportedSymbols {
   /// The function definitions from loaded modules.
   pub funs: Vec<FunDef>,
@@ -307,7 +309,7 @@ pub struct ImportedSymbols {
 /// importing module's `Tree` / `LiteralStore`, so these ranges
 /// are the one per-module piece of the import handoff — the
 /// world itself stays shared and untouched.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct SplicedImports {
   /// Generic apply-block body ranges the compiler pre-pass
   /// wove into the tree. The executor registers each in
@@ -537,7 +539,7 @@ fn splice_tree_slice(
 /// `Bytes`. Interpolated strings and regex literals carry
 /// per-store range tables and are rejected at record time
 /// with `ErrorKind::Unsupported`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum ExportedLiteral {
   Int(u64),
   Float(f64),

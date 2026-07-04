@@ -20,10 +20,12 @@ zo-ty = { workspace = true }
 
 # external:crates.
 rustc-hash = { workspace = true }
+serde = { workspace = true }
 
 [dev-dependencies]
 # external:crates.
 criterion = { workspace = true }
+postcard = { workspace = true }
 proptest = { workspace = true }
 
 [[bench]]

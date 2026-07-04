@@ -1,9 +1,18 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// A Symbol is a compact, type-safe representation of an interned string.
 /// It's just a u32 index into the interner's storage.
 #[derive(
-  Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize,
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  PartialOrd,
+  Ord,
+  Hash,
+  Serialize,
+  Deserialize,
 )]
 pub struct Symbol(pub u32);
 

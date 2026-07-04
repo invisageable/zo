@@ -3,7 +3,9 @@ use zo_interner::Symbol;
 use rustc_hash::FxHashMap as HashMap;
 
 /// Represents [`Mutability`] flag for variables/refs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(
+  Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Mutability {
   No,
   Yes,
@@ -14,7 +16,9 @@ pub enum Mutability {
 /// @note — zo is borrow-by-default: bare `self` and `imu self`
 /// both read-borrow (caller keeps ownership). Only `own self`
 /// moves the receiver into the callee. Non-methods are `None`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(
+  Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum SelfKind {
   /// Not a method, or no `self` receiver.
   None,
@@ -30,11 +34,15 @@ pub enum SelfKind {
 /// This is a newtype wrapper around u32 for type safety.
 /// Can represent both concrete types (int, bool) and type variables (α, β).
 #[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct TyId(pub u32);
 
 // Now Ty can derive Hash because it only contains simple types and IDs
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Ty {
   Error,
   Unit,
@@ -138,7 +146,9 @@ pub enum Ty {
   Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum IntWidth {
   S8,
   S16,
@@ -151,7 +161,9 @@ pub enum IntWidth {
   Arch,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum FloatWidth {
   F32,
   F64,
@@ -160,11 +172,15 @@ pub enum FloatWidth {
 
 // Lightweight IDs for interned composite types
 #[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct FunTyId(pub u32);
 
 // The actual structural data for complex types
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct FunTy {
   // Start index in the global param_tys array
   pub param_start: u32,
@@ -175,20 +191,28 @@ pub struct FunTy {
 }
 
 #[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct RefTyId(pub u32);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct RefTy {
   pub mutability: Mutability,
   pub inner_ty: TyId,
 }
 
 #[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct ArrayTyId(pub u32);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct ArrayTy {
   /// Element type ID
   pub elem_ty: TyId,
@@ -197,10 +221,14 @@ pub struct ArrayTy {
 }
 
 #[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct TupleTyId(pub u32);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct TupleTy {
   /// Start index in the global tuple_elem_tys array.
   pub elem_start: u32,
@@ -209,11 +237,15 @@ pub struct TupleTy {
 }
 
 #[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct StructTyId(pub u32);
 
 /// Struct type: name + field range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct StructTy {
   /// Name of the struct.
   pub name: Symbol,
@@ -224,7 +256,9 @@ pub struct StructTy {
 }
 
 /// A single struct field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct StructField {
   /// Field name.
   pub name: Symbol,
@@ -235,11 +269,15 @@ pub struct StructField {
 }
 
 #[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct EnumTyId(pub u32);
 
 /// Enum type: name + variant range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct EnumTy {
   /// Name of the enum.
   pub name: Symbol,
@@ -250,7 +288,9 @@ pub struct EnumTy {
 }
 
 /// A single enum variant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct EnumVariant {
   /// Variant name.
   pub name: Symbol,
@@ -266,16 +306,20 @@ pub struct EnumVariant {
 /// This makes the type system's invariants explicit.
 /// In pure W algorithm, all type variables are uniform.
 #[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct InferVarId(pub u32);
 
 #[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct FragmentTyId(pub u32);
 
 /// Type table using structure of arrays for cache-friendly access.
 /// This stores all compound types encountered during execution.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct TyTable {
   /// Array types stored contiguously.
   pub array_types: Vec<ArrayTy>,

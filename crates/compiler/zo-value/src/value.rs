@@ -4,7 +4,9 @@ use zo_ty::{Mutability, SelfKind, TyId};
 
 /// VALUE AS FLYWEIGHT INDEX (Manifesto: everything is an index).
 #[repr(transparent)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(
+  Copy, Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct ValueId(pub u32);
 
 impl std::ops::Deref for ValueId {
@@ -235,7 +237,9 @@ impl ValueStorage {
 }
 
 /// Represents a [`Pubness`] flag.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+  Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
 pub enum Pubness {
   No,
   Yes,
@@ -245,7 +249,9 @@ pub enum Pubness {
 /// exit (affine RAII), or borrows a value owned elsewhere and is
 /// never dropped here. Mirrors the `Mutability`/`Pubness`
 /// `No`/`Yes` flag style on [`Local`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+  Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
 pub enum AutoDrop {
   No,
   Yes,
@@ -253,7 +259,9 @@ pub enum AutoDrop {
 
 /// Represents a [`FunctionKind`] — user-defined vs
 /// intrinsic (external, empty body) vs closure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+  Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
 pub enum FunctionKind {
   UserDefined,
   Intrinsic,
@@ -266,7 +274,9 @@ pub enum FunctionKind {
 
 /// Represents a [`LocalKind`] — parameter vs local
 /// variable.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+  Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
 pub enum LocalKind {
   Parameter,
   Variable,
@@ -274,7 +284,7 @@ pub enum LocalKind {
 }
 
 /// Represents a [`FunDef`] entry instance.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FunDef {
   /// The name of the function.
   pub name: Symbol,
@@ -345,7 +355,7 @@ pub struct FunDef {
 }
 
 /// Represents a [`Local`] variable entry instance.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Local {
   /// The name of the local.
   pub name: Symbol,

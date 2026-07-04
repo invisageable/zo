@@ -21,5 +21,6 @@ zo-value = { workspace = true }
 
 # external:crates.
 rustc-hash = { workspace = true }
+serde = { workspace = true }
 
 [dev-dependencies]

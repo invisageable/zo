@@ -8354,6 +8354,7 @@ dependencies = [
 name = "zo-interner"
 version = "0.5.0"
 dependencies = [
+ "postcard",
  "rustc-hash 2.1.2",
  "serde",
  "zo-span",
@@ -8413,6 +8414,7 @@ name = "zo-module-resolver"
 version = "0.5.0"
 dependencies = [
  "rustc-hash 2.1.2",
+ "serde",
  "zo-error",
  "zo-interner",
  "zo-reporter",
@@ -8715,8 +8717,10 @@ name = "zo-ty-checker"
 version = "0.5.0"
 dependencies = [
  "criterion",
+ "postcard",
  "proptest",
  "rustc-hash 2.1.2",
+ "serde",
  "zo-error",
  "zo-interner",
  "zo-reporter",
@@ -8754,6 +8758,7 @@ version = "0.5.0"
 dependencies = [
  "criterion",
  "itoa",
+ "serde",
  "zmij",
  "zo-interner",
  "zo-span",

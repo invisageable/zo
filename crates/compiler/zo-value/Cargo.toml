@@ -16,6 +16,7 @@ zo-ty = { workspace = true }
 
 # external:crates.
 itoa = { workspace = true }
+serde = { workspace = true }
 zmij = { workspace = true }
 
 [dev-dependencies]

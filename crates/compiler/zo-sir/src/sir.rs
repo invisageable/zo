@@ -10,7 +10,9 @@ use zo_value::{FunctionKind, Pubness, ValueId};
 /// Reactive bindings carried by `Insn::Template`. Split by
 /// target kind so the runtime can dispatch patches without
 /// introspecting variant shapes at every step.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(
+  Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize,
+)]
 pub struct TemplateBindings {
   /// Text-content bindings: each entry is `(cmd_idx, var)`
   /// where `cmd_idx` points at a `UiCommand::Text(_)` whose
@@ -58,7 +60,7 @@ pub struct TemplateBindings {
 
 /// One tier-2 conditional region — see
 /// [`TemplateBindings::conditional`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ConditionalBinding {
   /// Region start in the template's command stream.
   pub cmd_idx: usize,
@@ -83,7 +85,7 @@ pub struct ConditionalBinding {
 /// and returns the expression's value. The runtime invokes
 /// the closure on each state change and stamps the result
 /// over the bound `UiCommand::Text` slot.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ComputedBinding {
   pub closure_name: Symbol,
   pub captures: Vec<Symbol>,
@@ -104,7 +106,7 @@ pub struct ComputedBinding {
 /// the wip's `<li>{t}</li>`) since the closure body is
 /// constrained to a single-tag wrapper with one `{t}`
 /// interp.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ListBinding {
   /// The `[]T` variable being mapped. State-cell updates
   /// for this symbol trigger a list re-render.
@@ -118,7 +120,7 @@ pub struct ListBinding {
 /// runtime walks this sequence once per element and emits
 /// `UiCommand`s with the item value substituted in
 /// `TextFromItem` slots.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ListItemCmd {
   /// Emit a `UiCommand::Element` with this static
   /// configuration. Used for the wrapping tag (e.g. `<li>`).
@@ -161,7 +163,9 @@ pub enum ListItemCmd {
 /// offending characters. Couples value + span at the
 /// type level so a future parser change can't desync
 /// them.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(
+  Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize,
+)]
 pub struct LinkPath {
   pub value: Symbol,
   pub span: zo_span::Span,
@@ -171,7 +175,9 @@ pub struct LinkPath {
 /// Codegen tries `system` first (homebrew / apt installs),
 /// falls back to `vendor` (bundled prebuilt under
 /// `<exe-dir>/../lib/vendor/`). Either may be absent.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(
+  Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize,
+)]
 pub struct LinkEntry {
   /// Absolute path or `@executable_path/...`. The latter
   /// bypasses on-disk checks since the dylib is staged
@@ -189,7 +195,9 @@ pub struct LinkEntry {
 /// decide whether to emit an `LC_LOAD_DYLIB`. Compiler
 /// staging reads the `Resolved` variant to know which
 /// dylib basenames to copy next to the user binary.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(
+  Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize,
+)]
 pub enum LinkResolution {
   /// Path codegen should emit as `LC_LOAD_DYLIB <sym>`.
   /// An absolute path (system install) or
@@ -211,7 +219,9 @@ pub enum LinkResolution {
 /// platform slot is a `LinkEntry` with `system` /
 /// `vendor` fallback semantics — see [`LinkEntry`]. The
 /// compiler picks one slot at codegen time per host OS.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(
+  Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize,
+)]
 pub struct LinkSpec {
   pub macos: Option<LinkEntry>,
   pub linux: Option<LinkEntry>,
@@ -236,7 +246,7 @@ impl LinkSpec {
 
 /// Source of a Load instruction — either a function parameter
 /// or a local variable on the stack.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum LoadSource {
   /// Function parameter by index (X0-X7 or D0-D7).
   Param(u32),
@@ -253,7 +263,7 @@ pub enum LoadSource {
 /// How `load` brings imported items into the current file's
 /// scope. The path itself (`load core::math::…`) is carried
 /// separately on `Insn::ModuleLoad::path`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ImportKind {
   /// `load core::math` — items reachable only as `math::name`.
   Qualified,
@@ -266,7 +276,7 @@ pub enum ImportKind {
 }
 
 /// Represents a semantic intermediate representation.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Sir {
   /// The linear array of SIR instructions.
   pub instructions: Vec<Insn>,
@@ -1145,7 +1155,7 @@ impl Default for Sir {
 }
 
 /// SIR Instructions - minimal set for current executor
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Insn {
   /// Constant integer literal.
   ConstInt {
@@ -1780,7 +1790,9 @@ pub enum Insn {
 
 /// Discriminator for `Insn::NurseryBegin` — plain
 /// scope vs supervised scope.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(
+  Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize,
+)]
 pub enum NurseryKind {
   /// Plain `nursery { }` — siblings cancel on sibling
   /// panic; error re-raises at scope exit.
@@ -1794,7 +1806,9 @@ pub enum NurseryKind {
 
 /// Discriminator for `Insn::TaskSpawn` — green task on
 /// the current scheduler vs fresh OS thread.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(
+  Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize,
+)]
 pub enum SpawnKind {
   /// Multiplex on the current scheduler. Cheap
   /// (~KB stack), cooperative, yields at channel /
@@ -1807,7 +1821,9 @@ pub enum SpawnKind {
   Thread,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(
+  Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize,
+)]
 pub enum BinOp {
   /// `+`
   Add,
@@ -1881,7 +1897,9 @@ impl BinOp {
 }
 
 /// Represents unary operators.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+  Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
 pub enum UnOp {
   /// Arithmetic negation — `-x`.
   Neg,

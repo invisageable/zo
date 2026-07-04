@@ -1044,3 +1044,31 @@ fn test_scope_undo_alias() {
   // Alias restored
   assert_eq!(checker.lookup_ty_alias(alias), Some(int_ty));
 }
+
+#[test]
+fn serde_round_trip_preserves_ty_ids_and_intern_maps() {
+  use zo_interner::Symbol;
+
+  let mut checker = TyChecker::new();
+  let sid = checker
+    .ty_table
+    .intern_struct(Symbol(1), &[(Symbol(2), zo_ty::TyId(0), false)]);
+
+  let bytes = postcard::to_allocvec(&checker).expect("serialize");
+  let restored: TyChecker = postcard::from_bytes(&bytes).expect("bytes");
+
+  // The struct is still there under the same id…
+  let st = restored.ty_table.struct_ty(sid).expect("restored struct");
+
+  assert_eq!(restored.ty_table.struct_fields(st).len(), 1);
+
+  // …and the intern maps survived the wire: re-interning the
+  // same struct dedups to the SAME id instead of minting a new
+  // one, which is what keeps blob TyIds valid.
+  let mut restored = restored;
+  let again = restored
+    .ty_table
+    .intern_struct(Symbol(1), &[(Symbol(2), zo_ty::TyId(0), false)]);
+
+  assert_eq!(again, sid);
+}

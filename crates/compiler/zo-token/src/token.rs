@@ -5,7 +5,9 @@ use zo_interner::Symbol;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TokenId(pub u32);
 
-#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+  Serialize, Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize,
+)]
 pub enum Token {
   // Special
   Unknown,
@@ -410,7 +412,7 @@ impl Token {
 }
 
 /// Compact, cache-friendly token buffer using Structure of Arrays layout
-#[derive(Serialize)]
+#[derive(Serialize, serde::Deserialize)]
 pub struct TokenBuffer {
   pub kinds: Vec<Token>,
   pub starts: Vec<u32>,
@@ -512,7 +514,7 @@ impl Default for TokenBuffer {
 }
 
 /// Segment of an interpolation string, pre-parsed by tokenizer.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, serde::Deserialize)]
 pub enum InterpSegment {
   /// Static text between {} markers.
   Literal(Symbol),
@@ -523,7 +525,7 @@ pub enum InterpSegment {
 /// Display base for an integer literal — how `showln` prints
 /// it. The stored value is always decimal; the `b#`/`o#`/`x#`
 /// modifiers only change the formatting base.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub enum Base {
   /// Binary (`b#`) — base 2.
   Binary,
@@ -561,7 +563,7 @@ impl Base {
 
 /// Storage for literal values extracted during tokenization
 /// The tokenizer stores parsed literal values
-#[derive(Serialize)]
+#[derive(Serialize, serde::Deserialize)]
 pub struct LiteralStore {
   pub int_literals: Vec<u64>,
   /// Display base per int literal, index-aligned with

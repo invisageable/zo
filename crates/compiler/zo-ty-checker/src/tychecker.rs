@@ -10,7 +10,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 /// Type scheme for let-polymorphism (∀α. τ)
 /// Represents a polymorphic type with quantified type variables
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TyScheme {
   /// Quantified type variables (the ∀α part)
   pub quantified: Vec<InferVarId>,
@@ -20,7 +20,7 @@ pub struct TyScheme {
 
 /// Undo log entry for O(1) scope push / O(k) scope pop.
 /// Tracks what changed so we can restore on pop_scope.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 enum UndoEntry {
   /// Key was freshly inserted (remove on undo).
   Insert(Symbol),
@@ -33,12 +33,13 @@ enum UndoEntry {
 /// speculative substitutions from pre-scan passes while
 /// leaving type-table registrations (struct/enum
 /// placeholders) intact.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct TyCheckerBaseline {
   next_infer_var: InferVarId,
 }
 
 /// Type checker implementing Hindley-Milner W algorithm
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct TyChecker {
   /// Counter for fresh type IDs (for all types in tys)
   next_ty_id: u32,

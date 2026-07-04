@@ -8,7 +8,7 @@ use std::ops::Range;
 
 /// Data-oriented parse tree
 /// Optimized for linear traversal and cache efficiency
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, serde::Deserialize)]
 pub struct Tree {
   /// Primary array - 1:1 with tokens in postorder
   pub nodes: Vec<NodeHeader>,
@@ -409,7 +409,7 @@ impl Default for Tree {
 /// than 65535 nodes — a 500K-line program is ~2.4M nodes.
 /// `child_count` stays u16: one node never has more than
 /// 65535 direct children.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, serde::Deserialize)]
 #[repr(C)]
 pub struct NodeHeader {
   /// For postorder ranges: index of first child in parse
@@ -461,7 +461,7 @@ impl NodeHeader {
 
 /// Node value stored in sidecar array
 /// Only allocated for nodes that need values (identifiers, literals)
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, serde::Deserialize)]
 pub enum NodeValue {
   Symbol(Symbol), // Identifier symbol from interner (for compatibility)
   Literal(u32),   // Index into literal store
