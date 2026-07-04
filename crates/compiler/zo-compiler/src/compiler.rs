@@ -15,8 +15,9 @@ use zo_error::{Error, ErrorKind, Severity};
 use zo_inline::{Inline, Release};
 use zo_interner::Symbol;
 use zo_module_resolver::{
-  ImportedSymbols, ModuleExports, ModuleResolver, SplicedImports,
-  extract_exports, splice_component_bodies, splice_generic_bodies,
+  AbstractDef, AbstractImpl, ImportedSymbols, ModuleExports, ModuleResolver,
+  SplicedImports, extract_exports, splice_component_bodies,
+  splice_generic_bodies,
 };
 use zo_ownership::Ownership;
 use zo_parser::{Parser, ParsingResult};
@@ -428,45 +429,93 @@ fn module_exports_to_imports(exports: &ModuleExports) -> ImportedSymbols {
   }
 }
 
-/// Combines a module's own pub items with the `exported`
-/// scopes of every module it `pub load`s. Plain (non-pub)
-/// `load`s never reach `re_exports`, so they don't
-/// propagate beyond the loading module.
-fn compute_exported_scope(
-  own: ImportedSymbols,
-  re_exports: &[Vec<Symbol>],
-  table: &HashMap<Vec<Symbol>, ImportedSymbols>,
-) -> ImportedSymbols {
-  let mut exported = own;
-
-  for re_path in re_exports {
-    if let Some(scope) = table.get(re_path) {
-      fold_imports_into(&mut exported, scope);
-    }
-  }
-
-  exported
+/// One compiled module's contribution to the world
+/// (`DfsCtx::imports`): `[start, end)` per positional array,
+/// recorded around its fold. The world's arrays are
+/// append-only, so a range stays valid for the whole compile.
+#[derive(Clone, Copy)]
+struct ExportRange {
+  funs: (u32, u32),
+  vars: (u32, u32),
+  enums: (u32, u32),
+  structs: (u32, u32),
+  generic_bodies: (u32, u32),
+  component_bodies: (u32, u32),
 }
 
-/// Builds a per-module analyzer seed by folding the
-/// `exported` scope of every module in `own_loads` (looked
-/// up in `table`), on top of the always-available `baseline`
-/// (preload's exported scope). A module sees only its own
-/// loads' pub surface — never their private transitive deps.
-fn build_module_seed(
-  baseline: &ImportedSymbols,
-  own_loads: &[LoadRef],
-  table: &HashMap<Vec<Symbol>, ImportedSymbols>,
-) -> ImportedSymbols {
-  let mut seed = baseline.clone();
+/// Positional-array lengths of the world at one instant — the
+/// two endpoints of an [`ExportRange`].
+#[derive(Clone, Copy)]
+struct WorldMark {
+  funs: u32,
+  vars: u32,
+  enums: u32,
+  structs: u32,
+  generic_bodies: u32,
+  component_bodies: u32,
+}
 
-  for load_ref in own_loads {
-    if let Some(exported) = table.get(&load_ref.value) {
-      fold_imports_into(&mut seed, exported);
+fn world_mark(world: &ImportedSymbols) -> WorldMark {
+  WorldMark {
+    funs: world.funs.len() as u32,
+    vars: world.vars.len() as u32,
+    enums: world.enums.len() as u32,
+    structs: world.structs.len() as u32,
+    generic_bodies: world.exported_generic_bodies.len() as u32,
+    component_bodies: world.exported_component_bodies.len() as u32,
+  }
+}
+
+impl ExportRange {
+  fn between(start: WorldMark, end: WorldMark) -> Self {
+    Self {
+      funs: (start.funs, end.funs),
+      vars: (start.vars, end.vars),
+      enums: (start.enums, end.enums),
+      structs: (start.structs, end.structs),
+      generic_bodies: (start.generic_bodies, end.generic_bodies),
+      component_bodies: (start.component_bodies, end.component_bodies),
+    }
+  }
+}
+
+/// A module path's exported scope, flyweight form: contribution
+/// ids into `DfsCtx::export_ranges` (first-wins order, deduped)
+/// plus the keyed abstract maps — small and keyed, so ranges
+/// don't fit them. Composing a re-export chain concatenates ids
+/// instead of deep-copying items; the items live once, in the
+/// world. Coherence diagnostics stay with the world fold (every
+/// module folds there exactly once), so composition is pure
+/// bookkeeping.
+#[derive(Clone, Default)]
+struct ExportedScope {
+  contributions: Vec<u32>,
+  abstract_defs: HashMap<Symbol, AbstractDef>,
+  abstract_impls: HashMap<(Symbol, Symbol), AbstractImpl>,
+}
+
+/// Concatenates `other`'s contributions (first-wins, deduped)
+/// and abstract maps into `scope`.
+fn fold_scope_into(scope: &mut ExportedScope, other: &ExportedScope) {
+  for &id in &other.contributions {
+    if !scope.contributions.contains(&id) {
+      scope.contributions.push(id);
     }
   }
 
-  seed
+  for (sym, def) in &other.abstract_defs {
+    scope
+      .abstract_defs
+      .entry(*sym)
+      .or_insert_with(|| def.clone());
+  }
+
+  for (key, impl_) in &other.abstract_impls {
+    scope
+      .abstract_impls
+      .entry(*key)
+      .or_insert_with(|| impl_.clone());
+  }
 }
 
 /// Bundles every piece of mutable per-compile state the
@@ -491,11 +540,14 @@ struct DfsCtx {
   /// analyzer (`AnalyzerConfig::imports`); this is the one
   /// canonical copy of the world.
   imports: ImportedSymbols,
-  /// Per-loaded-module `exported` scope. The user
-  /// analyzer's seed (`user_seed`) reads ONLY from this
-  /// table so transitively-loaded modules don't pollute
-  /// the user file's scope.
-  module_table_per_path: HashMap<Vec<Symbol>, ImportedSymbols>,
+  /// Per-loaded-module `exported` scope, flyweight form. The
+  /// user analyzer's seed (`user_seed`) reads ONLY from this
+  /// table so transitively-loaded modules don't pollute the
+  /// user file's scope.
+  module_table_per_path: HashMap<Vec<Symbol>, ExportedScope>,
+  /// One [`ExportRange`] per world fold, in fold order —
+  /// the store the scopes' contribution ids index into.
+  export_ranges: Vec<ExportRange>,
   /// `load foo::*;` where `foo/` is a directory expands
   /// into one file-load per `.zo` child. The folder path
   /// is remembered so the children's exports can be
@@ -582,6 +634,7 @@ impl DfsCtx {
     Self {
       imports: ImportedSymbols::default(),
       module_table_per_path: HashMap::default(),
+      export_ranges: Vec::new(),
       folder_aggregations: HashMap::default(),
       parse_cache: HashMap::default(),
       module_sir_instructions: Vec::new(),
@@ -598,6 +651,140 @@ impl DfsCtx {
       file_id_by_path: HashMap::default(),
       modules_compiled: 0,
     }
+  }
+
+  /// Folds one module's own exports into the world and records
+  /// the contribution as a range — the flyweight every scope
+  /// references instead of holding copies. Returns the module's
+  /// own scope (its range id plus its abstract maps, moved).
+  fn record_world_fold(&mut self, own: ImportedSymbols) -> ExportedScope {
+    let start = world_mark(&self.imports);
+
+    fold_imports_into(&mut self.imports, &own);
+
+    let end = world_mark(&self.imports);
+    let id = self.export_ranges.len() as u32;
+
+    self.export_ranges.push(ExportRange::between(start, end));
+
+    ExportedScope {
+      contributions: vec![id],
+      abstract_defs: own.abstract_defs,
+      abstract_impls: own.abstract_impls,
+    }
+  }
+
+  /// Combines a module's own scope with the scopes of every
+  /// module it `pub load`s. Plain `load`s never reach
+  /// `re_exports`, so they don't propagate beyond the loading
+  /// module.
+  fn compose_scope(
+    &self,
+    own: ExportedScope,
+    re_exports: &[Vec<Symbol>],
+  ) -> ExportedScope {
+    let mut scope = own;
+
+    for re_path in re_exports {
+      if let Some(target) = self.module_table_per_path.get(re_path) {
+        fold_scope_into(&mut scope, target);
+      }
+    }
+
+    scope
+  }
+
+  /// Materializes a flyweight scope into the contiguous
+  /// `ImportedSymbols` the analyzer consumes — the only place
+  /// ranges become copies, run once per compile (the user
+  /// seed). Dedup mirrors `fold_imports_into` (first wins);
+  /// collisions were already diagnosed at the world fold.
+  fn materialize_scope(&self, scope: &ExportedScope) -> ImportedSymbols {
+    let mut out = ImportedSymbols {
+      abstract_defs: scope.abstract_defs.clone(),
+      abstract_impls: scope.abstract_impls.clone(),
+      ..ImportedSymbols::default()
+    };
+
+    let mut seen_funs: HashSet<(Symbol, Option<Symbol>)> = HashSet::default();
+    let mut seen_vars: HashSet<Symbol> = HashSet::default();
+    let mut seen_enums: HashSet<Symbol> = HashSet::default();
+    let mut seen_structs: HashSet<Symbol> = HashSet::default();
+
+    for &id in &scope.contributions {
+      let range = self.export_ranges[id as usize];
+
+      for fun in
+        &self.imports.funs[range.funs.0 as usize..range.funs.1 as usize]
+      {
+        if seen_funs.insert((fun.name, fun.owning_pack)) {
+          out.funs.push(fun.clone());
+        }
+      }
+
+      for index in range.vars.0 as usize..range.vars.1 as usize {
+        let var = self.imports.vars[index];
+
+        if seen_vars.insert(var.name) {
+          out.vars.push(var);
+          out
+            .var_literals
+            .push(self.imports.var_literals[index].clone());
+        }
+      }
+
+      for en in
+        &self.imports.enums[range.enums.0 as usize..range.enums.1 as usize]
+      {
+        if seen_enums.insert(en.name) {
+          out.enums.push(en.clone());
+        }
+      }
+
+      for st in &self.imports.structs
+        [range.structs.0 as usize..range.structs.1 as usize]
+      {
+        if seen_structs.insert(st.name) {
+          out.structs.push(st.clone());
+        }
+      }
+
+      out.exported_generic_bodies.extend(
+        self.imports.exported_generic_bodies
+          [range.generic_bodies.0 as usize..range.generic_bodies.1 as usize]
+          .iter()
+          .cloned(),
+      );
+      out.exported_component_bodies.extend(
+        self.imports.exported_component_bodies[range.component_bodies.0
+          as usize
+          ..range.component_bodies.1 as usize]
+          .iter()
+          .cloned(),
+      );
+    }
+
+    out
+  }
+
+  /// Builds the user analyzer's seed: preload's exported scope
+  /// (zo's prelude) plus the scopes of the user's own top-level
+  /// `load`s, materialized once. A module sees only its own
+  /// loads' pub surface — never their private transitive deps.
+  fn build_user_seed(
+    &self,
+    baseline: &ExportedScope,
+    own_loads: &[LoadRef],
+  ) -> ImportedSymbols {
+    let mut scope = baseline.clone();
+
+    for load_ref in own_loads {
+      if let Some(exported) = self.module_table_per_path.get(&load_ref.value) {
+        fold_scope_into(&mut scope, exported);
+      }
+    }
+
+    self.materialize_scope(&scope)
   }
 
   /// Registers a source file and returns its file_id.
@@ -965,7 +1152,7 @@ impl Compiler {
     // touched by the preload-pass setup + the post-loop
     // user-seed assembly — they don't ride the recursive
     // module-compile path Phase B / C will lift out.
-    let mut preload_own = ImportedSymbols::default();
+    let mut preload_own_scope: Option<ExportedScope> = None;
     let mut preload_re_exports: Vec<Vec<Symbol>> = Vec::new();
 
     // Auto-import `preload.zo` and its transitive `load`s.
@@ -1103,15 +1290,13 @@ impl Compiler {
         let mut own_imports = module_exports_to_imports(&exports);
         own_imports.abstract_defs = mod_sem.abstract_defs.clone();
 
-        fold_imports_into(&mut ctx.imports, &own_imports);
-        self.profiler.end_sub_phase(RESOLVER_IMPORTS_NAME);
-
-        // Stash for the post-loop fold — re-export targets
+        // Stash for the post-loop compose — re-export targets
         // (core::io, core::vec, …) compile AFTER preload, so
         // `ctx.module_table_per_path` is empty here. We resolve
         // `preload_exported` once the table is populated.
-        preload_own = own_imports;
+        preload_own_scope = Some(ctx.record_world_fold(own_imports));
         preload_re_exports = exports.re_exports.clone();
+        self.profiler.end_sub_phase(RESOLVER_IMPORTS_NAME);
 
         ctx.module_sir_instructions.extend(exports.sir_instructions);
         ctx.module_sir_spans.extend(exports.sir_spans);
@@ -1142,11 +1327,11 @@ impl Compiler {
     // children's exported scopes back under `X` so the user
     // analyzer's seed can re-export them as one unit.
     for (folder_path, child_paths) in &ctx.folder_aggregations {
-      let mut combined = ImportedSymbols::default();
+      let mut combined = ExportedScope::default();
 
       for child_path in child_paths {
         if let Some(child_exports) = ctx.module_table_per_path.get(child_path) {
-          fold_imports_into(&mut combined, child_exports);
+          fold_scope_into(&mut combined, child_exports);
         }
       }
 
@@ -1172,12 +1357,11 @@ impl Compiler {
     // Resolve preload's exported scope NOW that every
     // re-export target has compiled and populated
     // `ctx.module_table_per_path`. preload is compiled first,
-    // before its cascaded targets, so this fold can only be
+    // before its cascaded targets, so this compose can only be
     // done after the main loop completes.
-    let preload_exported = compute_exported_scope(
-      preload_own,
+    let preload_exported = ctx.compose_scope(
+      preload_own_scope.unwrap_or_default(),
       &preload_re_exports,
-      &ctx.module_table_per_path,
     );
 
     // Per-module seed for the user analyzer. ONLY the user's
@@ -1185,14 +1369,10 @@ impl Compiler {
     // `exported` scope (zo's prelude). A module loaded
     // transitively as another module's private dep never
     // lands here — that's the whole privacy guarantee.
-    // `ctx.imports` (the legacy cumulative bag) still seeds every
-    // intermediate loaded-module analyzer above; that path
-    // stays untouched for now.
-    let user_seed = build_module_seed(
-      &preload_exported,
-      &user_top_loads,
-      &ctx.module_table_per_path,
-    );
+    // `ctx.imports` (the cumulative world) still seeds every
+    // intermediate loaded-module analyzer above. This is the
+    // one range→value materialization of the compile.
+    let user_seed = ctx.build_user_seed(&preload_exported, &user_top_loads);
 
     // Entry programs adopt their file stem as pack identity
     // so top-level `#link { ... }` resolves to a `PackLink`.
@@ -1534,13 +1714,9 @@ impl Compiler {
         pack_exports.next_label_id = 0;
 
         let pack_own = module_exports_to_imports(&pack_exports);
-        fold_imports_into(&mut ctx.imports, &pack_own);
+        let own_scope = ctx.record_world_fold(pack_own);
+        let exported = ctx.compose_scope(own_scope, &pack_exports.re_exports);
 
-        let exported = compute_exported_scope(
-          pack_own,
-          &pack_exports.re_exports,
-          &ctx.module_table_per_path,
-        );
         ctx.module_table_per_path.insert(vec![top], exported);
         self.profiler.end_sub_phase(RESOLVER_IMPORTS_NAME);
 
@@ -1558,19 +1734,18 @@ impl Compiler {
         ctx.module_next_label_id,
       );
 
-      let own_imports = module_exports_to_imports(&exports);
-
-      fold_imports_into(&mut ctx.imports, &own_imports);
-
-      let exported = compute_exported_scope(
-        own_imports,
-        &exports.re_exports,
-        &ctx.module_table_per_path,
-      );
-
-      ctx
+      // The pack's contribution was folded + recorded when the
+      // compile stack built it; its scope sits at `[first_seg]`
+      // (the entry short-circuit means `module_path` is a longer
+      // alias of it here). Re-deriving would only dedup-no-op —
+      // clone the flyweight (ids + small maps) instead.
+      if let Some(scope) = ctx
         .module_table_per_path
-        .insert(module_path.clone(), exported);
+        .get(std::slice::from_ref(&first_seg))
+        .cloned()
+      {
+        ctx.module_table_per_path.insert(module_path.clone(), scope);
+      }
 
       ctx.module_sir_instructions.extend(exports.sir_instructions);
       ctx.module_sir_spans.extend(exports.sir_spans);
@@ -1866,13 +2041,8 @@ impl Compiler {
     let mut own_imports = module_exports_to_imports(&exports);
     own_imports.abstract_defs = mod_semantic.abstract_defs.clone();
 
-    fold_imports_into(&mut ctx.imports, &own_imports);
-
-    let exported = compute_exported_scope(
-      own_imports,
-      &exports.re_exports,
-      &ctx.module_table_per_path,
-    );
+    let own_scope = ctx.record_world_fold(own_imports);
+    let exported = ctx.compose_scope(own_scope, &exports.re_exports);
     self.profiler.end_sub_phase(RESOLVER_IMPORTS_NAME);
 
     ctx
