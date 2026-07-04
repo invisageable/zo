@@ -68,15 +68,25 @@ pub fn default_core_search_paths() -> Vec<PathBuf> {
   zo_host_paths::existing_lib_dirs(zo_host_paths::SYSTEM_PACK_ROOTS)
 }
 
-/// A lib.zo `pub pack X;` parsed once at discovery time and
-/// kept on hand for the lazy-compile site. Pre-storing the
-/// tokenization + parsing means each pack is read and parsed
-/// exactly once across the whole compile, regardless of how
-/// many places `load X` from. `loads` is also pre-scanned so
-/// the lazy block walks the tree just once (during
-/// `extract`).
+/// A lib.zo `pub pack X;` discovered at manifest scan time —
+/// path only. The read + tokenize + parse is deferred to the
+/// pack's first `load` (the compile stack's first touch), so
+/// a declared-but-unloaded pack costs nothing past the
+/// declaration scan. Once parsed, the artifacts stay cached
+/// here: each loaded pack is still read and parsed exactly
+/// once across the whole compile, regardless of how many
+/// places `load X` from.
 struct PendingPack {
   path: PathBuf,
+  /// Parse artifacts, filled at first touch — `None` until
+  /// the pack is actually loaded.
+  parsed: Option<ParsedPack>,
+}
+
+/// The first-touch parse of a pending pack: everything the
+/// lazy-compile site consumes. `loads` is pre-scanned so the
+/// dependency-ordering walk reads the tree just once.
+struct ParsedPack {
   source: String,
   tokenization: TokenizationResult,
   parsing: ParsingResult,
@@ -1081,21 +1091,11 @@ impl Compiler {
             continue;
           }
 
-          let pack_source = fs::read_to_string(&pack_file).unwrap_or_default();
-          let pack_tok =
-            Tokenizer::new(&pack_source, &mut session.interner).tokenize();
-          let pack_par = Parser::new(&pack_tok, &pack_source).parse();
-          let pack_loads =
-            Self::scan_loads(&pack_par.tree, &mut session.interner);
-
           ctx.pending_packs.insert(
             sym,
             PendingPack {
               path: pack_file,
-              source: pack_source,
-              tokenization: pack_tok,
-              parsing: pack_par,
-              loads: pack_loads,
+              parsed: None,
             },
           );
         } else if pack_folder.is_dir() {
@@ -1561,17 +1561,17 @@ impl Compiler {
     let first_seg = module_path[0];
 
     // Lazily compile a lib.zo pub-pack the first time it's
-    // `load`-ed. Each pack was tokenized + parsed once at
-    // lib.zo discovery and stashed in `ctx.pending_packs`;
-    // the analysis is the only thing deferred to here so
-    // the pack's analyzer sees preload + the cascaded core
-    // modules that compiled earlier in this same loop.
+    // `load`-ed. Discovery recorded the path only; the first
+    // touch here reads + parses it, and the analysis runs
+    // once its deps have, so the pack's analyzer sees preload
+    // + the cascaded core modules that compiled earlier in
+    // this same loop.
     //
     // A pack may `pub load` other lib.zo packs (`a`
     // re-exports `c`). Those targets must compile BEFORE
-    // this pack's analyzer runs. The pre-scanned `loads`
-    // on `PendingPack` drives the order — no extra tree
-    // walks, no re-reads, no re-parses.
+    // this pack's analyzer runs. The first-touch-scanned
+    // `loads` on `ParsedPack` drives the order — no extra
+    // tree walks, no re-reads, no re-parses.
     if !self.module_table.contains_key(&first_seg)
       && ctx.pending_packs.contains_key(&first_seg)
     {
@@ -1584,13 +1584,43 @@ impl Compiler {
           continue;
         }
 
-        let Some(pack) = ctx.pending_packs.get(&top) else {
-          compile_stack.pop();
-          continue;
-        };
+        // First touch: read + tokenize + parse + scan loads,
+        // once. Own scope so the `&mut` map borrow ends before
+        // the dep scan below re-reads the map immutably.
+        {
+          let Some(pack) = ctx.pending_packs.get_mut(&top) else {
+            compile_stack.pop();
+            continue;
+          };
+
+          if pack.parsed.is_none() {
+            self.profiler.start_sub_phase(RESOLVER_PARSE_NAME);
+
+            let source = fs::read_to_string(&pack.path).unwrap_or_default();
+            let tokenization =
+              Tokenizer::new(&source, &mut session.interner).tokenize();
+            let parsing = Parser::new(&tokenization, &source).parse();
+            let loads = Self::scan_loads(&parsing.tree, &mut session.interner);
+
+            pack.parsed = Some(ParsedPack {
+              source,
+              tokenization,
+              parsing,
+              loads,
+            });
+
+            self.profiler.end_sub_phase(RESOLVER_PARSE_NAME);
+          }
+        }
+
+        let parsed = ctx
+          .pending_packs
+          .get(&top)
+          .and_then(|pack| pack.parsed.as_ref())
+          .expect("parsed at first touch above");
 
         let mut deferred = false;
-        for load_ref in &pack.loads {
+        for load_ref in &parsed.loads {
           let leaf = load_ref.value[0];
           if leaf == top {
             continue;
@@ -1617,7 +1647,8 @@ impl Compiler {
         // `ctx.module_table_per_path`.
         {
           let pack = ctx.pending_packs.get(&top).expect("just verified");
-          let fs_loads: Vec<_> = pack
+          let parsed = pack.parsed.as_ref().expect("parsed at first touch");
+          let fs_loads: Vec<_> = parsed
             .loads
             .iter()
             .filter(|lr| {
@@ -1633,9 +1664,11 @@ impl Compiler {
 
         // Move the cached parse out of the map — the pack
         // compiles exactly once, so it's never read again.
-        let mut pack = ctx.pending_packs.remove(&top).expect("just verified");
+        let pack = ctx.pending_packs.remove(&top).expect("just verified");
+        let mut parsed = pack.parsed.expect("parsed at first touch");
 
-        ctx.register_file(pack.path.clone(), std::mem::take(&mut pack.source));
+        ctx
+          .register_file(pack.path.clone(), std::mem::take(&mut parsed.source));
 
         let implicit_sym =
           implicit_pack_for(&pack.path, self.module_resolver.search_paths())
@@ -1648,13 +1681,13 @@ impl Compiler {
         self.profiler.start_sub_phase(RESOLVER_SPLICE_NAME);
         let spliced = SplicedImports {
           generic_bodies: splice_generic_bodies(
-            &mut pack.parsing.tree,
-            &mut pack.tokenization.literals,
+            &mut parsed.parsing.tree,
+            &mut parsed.tokenization.literals,
             &ctx.imports.exported_generic_bodies,
           ),
           component_bodies: splice_component_bodies(
-            &mut pack.parsing.tree,
-            &mut pack.tokenization.literals,
+            &mut parsed.parsing.tree,
+            &mut parsed.tokenization.literals,
             &ctx.imports.exported_component_bodies,
           ),
         };
@@ -1662,9 +1695,9 @@ impl Compiler {
 
         self.profiler.start_sub_phase(RESOLVER_ANALYZE_NAME);
         let pack_sem = Analyzer::new(
-          &pack.parsing.tree,
+          &parsed.parsing.tree,
           &mut session.interner,
-          &pack.tokenization.literals,
+          &parsed.tokenization.literals,
           &mut session.ty_checker,
         )
         .with_config(AnalyzerConfig {
