@@ -370,34 +370,6 @@ fn bind_params(
   param_map
 }
 
-/// Whether the body contains a loop — a branch or jump back to an
-/// earlier label. A loop carries mutable state through a body local
-/// across iterations, which needs a loop-header phi when the slot is
-/// promoted; that promotion isn't sound here, so a looping body
-/// stays a call. Loops are also low value to inline — the call
-/// overhead amortizes over the iterations.
-fn has_loop(body: &[Insn]) -> bool {
-  let mut label_pos: HashMap<u32, usize> = HashMap::default();
-
-  for (idx, insn) in body.iter().enumerate() {
-    if let Insn::Label { id } = insn {
-      label_pos.insert(*id, idx);
-    }
-  }
-
-  body.iter().enumerate().any(|(idx, insn)| {
-    let target = match insn {
-      Insn::Jump { target } => Some(*target),
-      Insn::BranchIfNot { target, .. } => Some(*target),
-      _ => None,
-    };
-
-    target
-      .and_then(|t| label_pos.get(&t))
-      .is_some_and(|&pos| pos < idx)
-  })
-}
-
 /// Whether the body's local variables are safe to splice: every
 /// store, drop, and named local load reaches either a parameter or a
 /// local the body itself declares with a `VarDef`, and no local
@@ -532,7 +504,15 @@ fn build_candidate(
   let (value_span, label_span) = strides(body);
   let param_syms = params.iter().map(|(name, _)| *name).collect::<Vec<_>>();
 
-  if !body_locals_sound(body, &param_syms) || has_loop(body) {
+  // Loop-carrying bodies inline soundly: a renamed body local
+  // maps to ONE stack slot (or one promoted register) on every
+  // path through the caller, so iteration state needs no
+  // loop-header phi — the same invariant caller locals rely on.
+  // And a hot CALLER loop around a small looping callee (one
+  // call per candidate integer, a handful of iterations inside)
+  // pays the call boundary millions of times, so these bodies
+  // are precisely the ones worth splicing.
+  if !body_locals_sound(body, &param_syms) {
     return None;
   }
 
@@ -604,6 +584,8 @@ fn value_def_type(body: &[Insn], target: ValueId) -> Option<TyId> {
 }
 
 /// Whether `insn` is side-effect-free and safe to duplicate.
+/// `ArrayIndex`/`ArrayLen` are pure reads through the array
+/// pointer — duplicating them re-reads memory, never writes it.
 fn is_inlinable_insn(insn: &Insn) -> bool {
   matches!(
     insn,
@@ -618,6 +600,8 @@ fn is_inlinable_insn(insn: &Insn) -> bool {
       | Insn::TupleIndex { .. }
       | Insn::StructConstruct { .. }
       | Insn::EnumConstruct { .. }
+      | Insn::ArrayIndex { .. }
+      | Insn::ArrayLen { .. }
       | Insn::VarDef { .. }
       | Insn::Store { .. }
       | Insn::Drop { .. }

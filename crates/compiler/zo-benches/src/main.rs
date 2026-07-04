@@ -789,11 +789,16 @@ fn benchmark_zo(
     let _ = fs::remove_file(output);
 
     let start = Instant::now();
+    // `--release` matches the competitors' optimized builds
+    // (clang -O2, rustc -O) — the runtime table compares
+    // optimized tiers, and the release passes are linear, so
+    // the comptime column barely moves.
     let result = Command::new(&zo_path)
       .arg("build")
       .arg(source)
       .arg("-o")
       .arg(output)
+      .arg("--release")
       .output();
     let elapsed = start.elapsed().as_nanos() as u64;
 

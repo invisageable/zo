@@ -174,3 +174,61 @@ fn release_inlines_branchy_call() {
     }
   )));
 }
+
+#[test]
+fn release_inlines_looping_body() {
+  let mut interner = Interner::new();
+  let (mut sir, digits) = common::looping_and_caller(&mut interner);
+
+  Inline::new(&mut sir, &mut interner, &[], Release::Yes).inline();
+
+  // The call is gone; the loop arrived intact — a back-edge
+  // (jump to an earlier label) now sits in the caller.
+  assert_eq!(common::calls(&sir, digits), 0);
+
+  let label_positions: std::collections::HashMap<u32, usize> = sir
+    .instructions
+    .iter()
+    .enumerate()
+    .filter_map(|(idx, insn)| match insn {
+      Insn::Label { id } => Some((*id, idx)),
+      _ => None,
+    })
+    .collect();
+
+  assert!(
+    sir
+      .instructions
+      .iter()
+      .enumerate()
+      .any(|(idx, insn)| matches!(
+        insn,
+        Insn::Jump { target } if label_positions
+          .get(target)
+          .is_some_and(|&pos| pos < idx)
+      ))
+  );
+
+  // The body local got a call-site-unique name.
+  assert!(sir.instructions.iter().any(|insn| matches!(
+    insn,
+    Insn::VarDef { name, .. }
+      if interner.get(*name).starts_with("__inl")
+  )));
+}
+
+#[test]
+fn release_inlines_array_index_body() {
+  let mut interner = Interner::new();
+  let (mut sir, pick) = common::array_index_and_caller(&mut interner);
+
+  Inline::new(&mut sir, &mut interner, &[], Release::Yes).inline();
+
+  // The call is gone; the index reads the caller's own args.
+  assert_eq!(common::calls(&sir, pick), 0);
+  assert!(sir.instructions.iter().any(|insn| matches!(
+    insn,
+    Insn::ArrayIndex { array, index, .. }
+      if *array == ValueId(10) && *index == ValueId(11)
+  )));
+}

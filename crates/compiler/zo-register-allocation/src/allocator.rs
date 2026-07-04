@@ -277,6 +277,26 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
   // Liveness analysis.
   let liveness = liveness::analyze(insns, start, end, value_ids, num_values);
 
+  // Linear last-use per value (local index). Freeing a register
+  // on dataflow liveness alone is unsound in this LINEAR walk:
+  // on an early-exit arm the dataflow rightly says a value is
+  // dead — that PATH never reads it again — but the walk keeps
+  // emitting the sibling arm, where the value is still live, and
+  // the freed register gets re-handed while its owner has
+  // pending uses there. Conversely, last-use alone is unsound
+  // for values live across a backedge (their last LINEAR use
+  // sits mid-loop). A register frees only when BOTH agree the
+  // value is done.
+  let mut last_use: HashMap<u32, usize> = HashMap::default();
+
+  for i in 0..n {
+    zo_liveness::visit_uses(&insns[start + i], |use_vid| {
+      if use_vid.0 != u32::MAX {
+        last_use.insert(use_vid.0, i);
+      }
+    });
+  }
+
   let mut state = AllocState::new();
   let mut has_calls = false;
 
@@ -322,7 +342,7 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
         }
       }
 
-      free_dead(&mut state, &liveness, i);
+      free_dead(&mut state, &liveness, &last_use, i);
 
       continue;
     }
@@ -553,7 +573,7 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
         }
       }
 
-      free_dead(&mut state, &liveness, i);
+      free_dead(&mut state, &liveness, &last_use, i);
 
       continue;
     }
@@ -602,13 +622,17 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
     // Result is inserted below after allocation.
     snapshot_state(&state, gi, result);
 
-    // Pass 2: free uses that are not live past this insn.
+    // Pass 2: free uses that are done on BOTH axes — dead in
+    // the dataflow AND past their last linear use (see the
+    // `last_use` construction for why either alone is unsound).
     zo_liveness::visit_uses(insn, |use_vid| {
       if use_vid.0 == u32::MAX {
         return;
       }
 
-      if !liveness.is_live_out_raw(i, use_vid.0) {
+      if !liveness.is_live_out_raw(i, use_vid.0)
+        && last_use.get(&use_vid.0).is_none_or(|&lu| lu <= i)
+      {
         state.free_value(use_vid);
       }
     });
@@ -621,7 +645,7 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
       snapshot_result(result, gi, vid, reg, fp);
     }
 
-    free_dead(&mut state, &liveness, i);
+    free_dead(&mut state, &liveness, &last_use, i);
   }
 
   // Record per-function info.
@@ -913,6 +937,7 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
 fn free_dead(
   state: &mut AllocState,
   liveness: &LivenessInfo,
+  last_use: &HashMap<u32, usize>,
   local_idx: usize,
 ) {
   let dead = state
@@ -920,7 +945,10 @@ fn free_dead(
     .val_to_reg
     .keys()
     .chain(state.fp.val_to_reg.keys())
-    .filter(|vid| !liveness.is_live_out_raw(local_idx, **vid))
+    .filter(|vid| {
+      !liveness.is_live_out_raw(local_idx, **vid)
+        && last_use.get(vid).is_none_or(|&lu| lu <= local_idx)
+    })
     .copied()
     .collect::<Vec<_>>();
 

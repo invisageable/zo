@@ -1601,13 +1601,26 @@ impl Compiler {
     // it closes the analyzer's account, not the untracked gap.
     self.profiler.end_phase(ANALYZER_NAME);
 
+    // Inlining runs FIRST in the mid-end: splicing a callee into
+    // a hot loop exposes its div/rem pairs to the pairing pass
+    // and leaves the callee uncalled for the eliminator to sweep.
+    self.profiler.start_phase(INLINE_NAME);
+    Inline::new(
+      &mut semantic.sir,
+      &mut session.interner,
+      session.ty_checker.tys(),
+      self.release,
+    )
+    .inline();
+    self.profiler.end_phase(INLINE_NAME);
+
     // Build DCE roots: main + abstract-impl methods +
     // test functions (when test_mode is active). The root scans
     // ride the DCE phase — they exist only to feed it.
     self.profiler.start_phase(DCE_NAME);
 
-    // Div/rem pairing runs first so its orphaned duplicate
-    // loads and constants fall to the eliminator below.
+    // Div/rem pairing runs before elimination so its orphaned
+    // duplicate loads and constants fall to the eliminator.
     zo_dce::pair_div_rem(&mut semantic.sir);
 
     let main_sym = session.interner.intern("main");
@@ -1649,16 +1662,6 @@ impl Compiler {
     // TODO: move all these stages in analyzer.
     Dce::new(&mut semantic.sir, dce_roots, &session.interner).eliminate();
     self.profiler.end_phase(DCE_NAME);
-
-    self.profiler.start_phase(INLINE_NAME);
-    Inline::new(
-      &mut semantic.sir,
-      &mut session.interner,
-      session.ty_checker.tys(),
-      self.release,
-    )
-    .inline();
-    self.profiler.end_phase(INLINE_NAME);
 
     self.profiler.start_phase(OWNERSHIP_NAME);
     Ownership::new(&mut semantic.sir, &session.interner, &session.ty_checker)

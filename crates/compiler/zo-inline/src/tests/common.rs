@@ -428,3 +428,152 @@ pub fn calls(sir: &Sir, name: Symbol) -> usize {
     .filter(|insn| matches!(insn, Insn::Call { name: n, .. } if *n == name))
     .count()
 }
+
+/// A `digits(n) { mut t = n; while t > 0 { t = t / 10 } t }`
+/// candidate — a body-local loop — and a `main` that calls it.
+pub fn looping_and_caller(interner: &mut Interner) -> (Sir, Symbol) {
+  let digits = interner.intern("digits");
+  let temp = interner.intern("temp");
+  let main = interner.intern("main");
+
+  let insns = vec![
+    fundef(digits, 1),
+    Insn::Load {
+      dst: ValueId(1),
+      src: LoadSource::Param(0),
+      ty_id: TyId(1),
+    },
+    Insn::VarDef {
+      name: temp,
+      ty_id: TyId(1),
+      init: Some(ValueId(1)),
+      mutability: Mutability::Yes,
+      pubness: Pubness::No,
+    },
+    Insn::Store {
+      name: temp,
+      value: ValueId(1),
+      ty_id: TyId(1),
+    },
+    Insn::Label { id: 0 },
+    Insn::Load {
+      dst: ValueId(2),
+      src: LoadSource::Local(temp),
+      ty_id: TyId(1),
+    },
+    Insn::ConstInt {
+      dst: ValueId(3),
+      value: 0,
+      ty_id: TyId(1),
+    },
+    Insn::BinOp {
+      dst: ValueId(4),
+      op: BinOp::Gt,
+      lhs: ValueId(2),
+      rhs: ValueId(3),
+      ty_id: TyId(1),
+    },
+    Insn::BranchIfNot {
+      cond: ValueId(4),
+      target: 1,
+    },
+    Insn::Load {
+      dst: ValueId(5),
+      src: LoadSource::Local(temp),
+      ty_id: TyId(1),
+    },
+    Insn::ConstInt {
+      dst: ValueId(6),
+      value: 10,
+      ty_id: TyId(1),
+    },
+    Insn::BinOp {
+      dst: ValueId(7),
+      op: BinOp::Div,
+      lhs: ValueId(5),
+      rhs: ValueId(6),
+      ty_id: TyId(1),
+    },
+    Insn::Store {
+      name: temp,
+      value: ValueId(7),
+      ty_id: TyId(1),
+    },
+    Insn::Jump { target: 0 },
+    Insn::Label { id: 1 },
+    Insn::Load {
+      dst: ValueId(8),
+      src: LoadSource::Local(temp),
+      ty_id: TyId(1),
+    },
+    Insn::Return {
+      value: Some(ValueId(8)),
+      ty_id: TyId(1),
+    },
+    fundef(main, 0),
+    Insn::ConstInt {
+      dst: ValueId(10),
+      value: 12345,
+      ty_id: TyId(1),
+    },
+    Insn::Call {
+      dst: ValueId(11),
+      name: digits,
+      callee_pack: None,
+      args: vec![ValueId(10)],
+      ty_id: TyId(1),
+    },
+    Insn::Return {
+      value: None,
+      ty_id: TyId(1),
+    },
+  ];
+
+  (make_sir(insns), digits)
+}
+
+/// A `pick(arr, i) { arr[i] }` candidate and a `main` that calls
+/// it — exercises the pure `ArrayIndex` body.
+pub fn array_index_and_caller(interner: &mut Interner) -> (Sir, Symbol) {
+  let pick = interner.intern("pick");
+  let main = interner.intern("main");
+
+  let insns = vec![
+    fundef(pick, 2),
+    Insn::Load {
+      dst: ValueId(1),
+      src: LoadSource::Param(0),
+      ty_id: TyId(1),
+    },
+    Insn::Load {
+      dst: ValueId(2),
+      src: LoadSource::Param(1),
+      ty_id: TyId(1),
+    },
+    Insn::ArrayIndex {
+      dst: ValueId(3),
+      array: ValueId(1),
+      index: ValueId(2),
+      ty_id: TyId(1),
+      owner: None,
+    },
+    Insn::Return {
+      value: Some(ValueId(3)),
+      ty_id: TyId(1),
+    },
+    fundef(main, 0),
+    Insn::Call {
+      dst: ValueId(12),
+      name: pick,
+      callee_pack: None,
+      args: vec![ValueId(10), ValueId(11)],
+      ty_id: TyId(1),
+    },
+    Insn::Return {
+      value: None,
+      ty_id: TyId(1),
+    },
+  ];
+
+  (make_sir(insns), pick)
+}
