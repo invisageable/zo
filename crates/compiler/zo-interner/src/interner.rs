@@ -112,8 +112,17 @@ impl Interner {
     self.map.insert(static_slice, symbol);
   }
 
-  /// Interns a string and returns its [`Symbol`].
-  #[inline(always)]
+  /// The number of interned strings — the symbol space's upper
+  /// bound, `Symbol(0)..Symbol(len)`.
+  pub fn len(&self) -> u32 {
+    self.strings.len() as u32
+  }
+
+  /// `true` when nothing has been interned.
+  pub fn is_empty(&self) -> bool {
+    self.strings.is_empty()
+  }
+
   /// Rebuilds the reverse `map` after deserialization — the
   /// serialized form carries `strings` only. Symbol ids are the
   /// indices of `strings`, so every symbol embedded in a blob
@@ -133,6 +142,8 @@ impl Interner {
     }
   }
 
+  /// Interns a string and returns its [`Symbol`].
+  #[inline(always)]
   pub fn intern(&mut self, s: &str) -> Symbol {
     if let Some(&symbol) = self.map.get(s) {
       return symbol;

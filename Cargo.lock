@@ -8356,6 +8356,7 @@ dependencies = [
 name = "zo-interner"
 version = "0.5.0"
 dependencies = [
+ "criterion",
  "postcard",
  "rustc-hash 2.1.2",
  "serde",

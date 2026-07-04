@@ -17,4 +17,9 @@ rustc-hash = { workspace = true }
 serde = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 postcard = { workspace = true }
+
+[[bench]]
+name = "intern"
+harness = false
