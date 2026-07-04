@@ -127,6 +127,16 @@ impl Profiler {
     tokenizer + parser + resolver + analyzer
   }
 
+  /// Gets total mid-end time (SIR→SIR passes: dce + inline +
+  /// ownership).
+  pub fn midend_time(&self) -> Duration {
+    let dce = self.phase_time("dce").unwrap_or(Duration::ZERO);
+    let inline = self.phase_time("inline").unwrap_or(Duration::ZERO);
+    let ownership = self.phase_time("ownership").unwrap_or(Duration::ZERO);
+
+    dce + inline + ownership
+  }
+
   /// Gets total backend time (codegen phases)
   pub fn backend_time(&self) -> Duration {
     let codegen = self.phase_time("codegen").unwrap_or(Duration::ZERO);
@@ -364,6 +374,37 @@ impl Profiler {
         buffer.u32(self.inferences_count as u32);
         buffer.str(" nodes.");
         buffer.newline();
+      }
+    }
+
+    let midend_time = self.midend_time();
+
+    if midend_time > Duration::ZERO {
+      let percentage = self.percentage(midend_time, total_secs);
+
+      buffer.str("├── ✓ [zo@mid-end] time — ");
+      buffer.str(&self.format_time(midend_time));
+      buffer.str(" (");
+      buffer.str(&self.format_percent(percentage));
+      buffer.str("%).");
+      buffer.newline();
+
+      let passes = [
+        ("dce", "│   ├── ⏺ [zo@dce] time — "),
+        ("inline", "│   ├── ⏺ [zo@inline] time — "),
+        ("ownership", "│   └── ⏺ [zo@ownership] time — "),
+      ];
+
+      for (name, branch) in passes {
+        if let Some(pass_time) = self.phase_time(name) {
+          buffer.str(branch);
+          buffer.str(&self.format_time(pass_time));
+          buffer.str(" (");
+          buffer
+            .str(&self.format_percent(self.percentage(pass_time, total_secs)));
+          buffer.str("%).");
+          buffer.newline();
+        }
       }
     }
 

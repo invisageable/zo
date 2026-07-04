@@ -1,5 +1,6 @@
 use crate::constants::{
-  ANALYZER_NAME, CODEGEN_NAME, LINKER_NAME, PARSER_NAME, RESOLVER_ANALYZE_NAME,
+  ANALYZER_NAME, CODEGEN_NAME, DCE_NAME, INLINE_NAME, LINKER_NAME,
+  OWNERSHIP_NAME, PARSER_NAME, RESOLVER_ANALYZE_NAME, RESOLVER_BLOB_NAME,
   RESOLVER_IMPORTS_NAME, RESOLVER_NAME, RESOLVER_PARSE_NAME,
   RESOLVER_RESOLVE_NAME, RESOLVER_SPLICE_NAME, TOKENIZER_NAME,
 };
@@ -1086,7 +1087,14 @@ impl Compiler {
     // BEFORE the user file tokenizes — blob symbols and ty ids
     // stay valid as-is, user code interns on top. `None` (missing,
     // stale, version-skewed, or gated) fail-opens to the live
-    // cascade below.
+    // cascade below. The resolver phase is opened around the load
+    // even though the main resolver stretch comes later — phase
+    // times accumulate, and without this span the blob read would
+    // sit before the wall clock's anchor, invisible to the
+    // summary.
+    self.profiler.start_phase(RESOLVER_NAME);
+    self.profiler.start_sub_phase(RESOLVER_BLOB_NAME);
+
     let preload_blob = crate::preload_blob::load();
 
     let preload_blob = preload_blob.map(|mut blob| {
@@ -1095,6 +1103,9 @@ impl Compiler {
         std::mem::replace(&mut blob.ty_checker, TyChecker::new());
       blob
     });
+
+    self.profiler.end_sub_phase(RESOLVER_BLOB_NAME);
+    self.profiler.end_phase(RESOLVER_NAME);
 
     self.profiler.start_phase(TOKENIZER_NAME);
     let tokenizer = Tokenizer::new(source, &mut session.interner);
@@ -1548,7 +1559,6 @@ impl Compiler {
         file_id: 0,
       })
       .analyze();
-    self.profiler.end_phase(ANALYZER_NAME);
 
     // The user file's full scope, for tooling: the analyzer
     // returns own funs only, so hand the seed (which the
@@ -1587,8 +1597,14 @@ impl Compiler {
       semantic.sir.next_label_id += ctx.module_next_label_id;
     }
 
+    // The module-SIR merge above scales with total SIR size —
+    // it closes the analyzer's account, not the untracked gap.
+    self.profiler.end_phase(ANALYZER_NAME);
+
     // Build DCE roots: main + abstract-impl methods +
-    // test functions (when test_mode is active).
+    // test functions (when test_mode is active). The root scans
+    // ride the DCE phase — they exist only to feed it.
+    self.profiler.start_phase(DCE_NAME);
     let main_sym = session.interner.intern("main");
     let mut dce_roots = vec![main_sym];
 
@@ -1627,6 +1643,9 @@ impl Compiler {
 
     // TODO: move all these stages in analyzer.
     Dce::new(&mut semantic.sir, dce_roots, &session.interner).eliminate();
+    self.profiler.end_phase(DCE_NAME);
+
+    self.profiler.start_phase(INLINE_NAME);
     Inline::new(
       &mut semantic.sir,
       &mut session.interner,
@@ -1634,8 +1653,12 @@ impl Compiler {
       self.release,
     )
     .inline();
+    self.profiler.end_phase(INLINE_NAME);
+
+    self.profiler.start_phase(OWNERSHIP_NAME);
     Ownership::new(&mut semantic.sir, &session.interner, &session.ty_checker)
       .check();
+    self.profiler.end_phase(OWNERSHIP_NAME);
 
     // Single drain after every analyze-time pass (analyzer,
     // module loads, DCE). One TLS access, not one per pass.
