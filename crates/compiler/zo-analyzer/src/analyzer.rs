@@ -3,7 +3,7 @@ use zo_executor::Executor;
 use zo_interner::{Interner, Symbol};
 use zo_module_resolver::{
   AbstractDef, AbstractImpl, ExportedComponentBody, ExportedGenericBody,
-  ImportedSymbols,
+  ImportedSymbols, SplicedImports,
 };
 use zo_reporter::{error_count, report_error};
 use zo_sir::Sir;
@@ -66,10 +66,15 @@ pub struct SemanticResult {
 /// `with_source_dir`, `with_implicit_pack`, and
 /// `with_in_scope_packs`.
 #[derive(Default)]
-pub struct AnalyzerConfig {
-  /// Function/var/enum/abstract definitions inherited
-  /// from previously-compiled modules.
-  pub imports: ImportedSymbols,
+pub struct AnalyzerConfig<'a> {
+  /// Function/var/enum/abstract definitions inherited from
+  /// previously-compiled modules — borrowed from the driver's
+  /// cumulative world so no per-module copy exists.
+  pub imports: Option<&'a ImportedSymbols>,
+  /// Post-splice body ranges for THIS module — the per-module
+  /// piece of the import handoff (the splice mutates the
+  /// module's own tree).
+  pub spliced: SplicedImports,
   /// Directory of the source file. Path-typed template
   /// attributes (`<img src="…">`) are resolved against it
   /// so the compiled output holds CWD-independent paths.
@@ -121,7 +126,7 @@ pub struct Analyzer<'a> {
   /// The type checker instance (borrowed from caller).
   ty_checker: &'a mut TyChecker,
   /// All configurable inputs bundled into one struct.
-  config: AnalyzerConfig,
+  config: AnalyzerConfig<'a>,
 }
 
 impl<'a> Analyzer<'a> {
@@ -149,7 +154,7 @@ impl<'a> Analyzer<'a> {
   /// all per-call configuration — adding a new option
   /// touches only [`AnalyzerConfig`] and the matching
   /// `Executor::with_*` setter, never this `Analyzer` body.
-  pub fn with_config(mut self, config: AnalyzerConfig) -> Self {
+  pub fn with_config(mut self, config: AnalyzerConfig<'a>) -> Self {
     self.config = config;
     self
   }
@@ -202,6 +207,7 @@ impl<'a> Analyzer<'a> {
 
     let AnalyzerConfig {
       imports,
+      spliced,
       source_dir,
       source_path,
       implicit_pack,
@@ -211,9 +217,11 @@ impl<'a> Analyzer<'a> {
       file_id,
     } = self.config;
 
-    if !imports.is_empty() {
-      executor = executor.with_imports(imports);
-    }
+    // Unconditional: an empty world + empty splice set is a
+    // no-op inside, and a splice-only scope still needs its
+    // boundary registered or the main walk steps past EOF into
+    // the appended `$T` nodes.
+    executor = executor.with_imports(imports, spliced);
 
     if let Some(dir) = source_dir {
       executor = executor.with_source_dir(dir);
@@ -241,7 +249,10 @@ impl<'a> Analyzer<'a> {
       abstract_defs: execute_result.abstract_defs,
       abstract_impls: execute_result.abstract_impls,
       funs: execute_result.funs,
-      imported_funs: execute_result.imported_funs,
+      // The world segment stays with its owner (the driver);
+      // for the user file the driver moves its seed in here so
+      // the LSP sees the full scope.
+      imported_funs: Vec::new(),
       generic_bodies: execute_result.generic_bodies,
       component_bodies: execute_result.component_bodies,
       use_def_map: execute_result.use_def_map,

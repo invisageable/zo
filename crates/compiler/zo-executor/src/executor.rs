@@ -57,13 +57,9 @@ pub struct ExecuteOutput {
   pub annotations: Vec<Annotation>,
   /// The function table THIS module defined (carries
   /// `return_type_args` for ext functions). Export
-  /// extraction and folding read only these.
+  /// extraction and folding read only these; the imported
+  /// world stays with its owner (the driver).
   pub funs: Vec<FunDef>,
-  /// The imported world segment, passed back untouched so
-  /// tooling that resolves names across the whole scope
-  /// (LSP hover / goto-def on stdlib symbols) still sees
-  /// every record.
-  pub imported_funs: Vec<FunDef>,
   /// `abstract` interface definitions.
   pub abstract_defs: HashMap<Symbol, AbstractDef>,
   /// `(Abstract, Type) -> AbstractImpl` registrations.
@@ -325,12 +321,12 @@ pub struct Executor<'a> {
   /// `imported_funs` first, these after — see [`Self::fun_at`].
   funs: Vec<FunDef>,
   /// Imported function records — the shared world segment,
-  /// immutable for this module. Their ty ids arrive concrete
-  /// (the defining module resolved them before export) and
-  /// every mutating path targets own records; keeping this
-  /// segment untouched is what lets the driver stop cloning
-  /// the import world per module.
-  imported_funs: Vec<FunDef>,
+  /// borrowed from the driver's cumulative imports. Immutable
+  /// for this module: ty ids arrive concrete (the defining
+  /// module resolved them before export) and every mutating
+  /// path targets own records — the borrow is what removed
+  /// the per-module world clone.
+  imported_funs: &'a [FunDef],
   /// `Symbol → FunIdx` lookup. Direct array load — no
   /// hashing. Maintained in lockstep with `push_fun`.
   /// Replaces the `funs.iter().find(|f| f.name == sym)`
@@ -1063,7 +1059,7 @@ impl<'a> Executor<'a> {
       annotations: Vec::with_capacity(capacity),
       sir_values: Vec::with_capacity(capacity / 4),
       funs: Vec::with_capacity(capacity / 100), // Estimate function count
-      imported_funs: Vec::new(),
+      imported_funs: &[],
       fun_by_name: DenseMap::new(),
       pack_fun_by_name: HashMap::default(),
       pending_callee_pack: None,
@@ -2296,104 +2292,99 @@ impl<'a> Executor<'a> {
   /// per-module dance is gone.
   pub fn with_imports(
     mut self,
-    imports: zo_module_resolver::ImportedSymbols,
+    imports: Option<&'a zo_module_resolver::ImportedSymbols>,
+    spliced: zo_module_resolver::SplicedImports,
   ) -> Self {
-    let zo_module_resolver::ImportedSymbols {
-      funs,
-      vars,
-      var_literals,
-      enums,
-      structs,
-      abstract_defs,
-      abstract_impls,
-      exported_generic_bodies: _,
-      exported_component_bodies: _,
+    let zo_module_resolver::SplicedImports {
       generic_bodies: spliced_bodies,
       component_bodies: spliced_components,
-    } = imports;
+    } = spliced;
 
-    self.fun_by_name.clear();
-    self.pack_fun_by_name.clear();
+    if let Some(world) = imports {
+      self.fun_by_name.clear();
+      self.pack_fun_by_name.clear();
 
-    for (i, def) in funs.iter().enumerate() {
-      let idx = FunIdx(i as u32);
+      for (i, def) in world.funs.iter().enumerate() {
+        let idx = FunIdx(i as u32);
 
-      self.fun_by_name.insert(def.name, idx);
+        self.fun_by_name.insert(def.name, idx);
 
-      if let Some(pack) = def.owning_pack {
-        self.pack_fun_by_name.insert((pack, def.name), idx);
+        if let Some(pack) = def.owning_pack {
+          self.pack_fun_by_name.insert((pack, def.name), idx);
+        }
       }
-    }
 
-    self.imported_funs = funs;
+      self.imported_funs = &world.funs;
 
-    for (i, v) in vars.into_iter().enumerate() {
-      let lit = var_literals.get(i).cloned().flatten();
+      for (i, v) in world.vars.iter().enumerate() {
+        let lit = world.var_literals.get(i).cloned().flatten();
+        let v = v.clone();
 
-      let v = if let Some(ref exported_lit) = lit {
-        use zo_module_resolver::ExportedLiteral;
+        let v = if let Some(ref exported_lit) = lit {
+          use zo_module_resolver::ExportedLiteral;
 
-        let value_id = match exported_lit {
-          ExportedLiteral::Int(n) => self.values.store_int(*n),
-          ExportedLiteral::Float(f) => self.values.store_float(*f),
-          ExportedLiteral::StringSym(s) => self.values.store_string(*s),
-          ExportedLiteral::Char(c) => self.values.store_int(*c as u64),
-          ExportedLiteral::Bytes(b) => self.values.store_int(*b as u64),
+          let value_id = match exported_lit {
+            ExportedLiteral::Int(n) => self.values.store_int(*n),
+            ExportedLiteral::Float(f) => self.values.store_float(*f),
+            ExportedLiteral::StringSym(s) => self.values.store_string(*s),
+            ExportedLiteral::Char(c) => self.values.store_int(*c as u64),
+            ExportedLiteral::Bytes(b) => self.values.store_int(*b as u64),
+          };
+
+          Local { value_id, ..v }
+        } else {
+          v
         };
 
-        Local { value_id, ..v }
-      } else {
-        v
-      };
+        if let Some(pack) = v.owning_pack {
+          let gc_idx = self.global_constants.len();
+          self.global_constants.push(v);
+          self.pack_constants.insert((pack, v.name), gc_idx);
+        }
 
-      if let Some(pack) = v.owning_pack {
-        let gc_idx = self.global_constants.len();
-        self.global_constants.push(v);
-        self.pack_constants.insert((pack, v.name), gc_idx);
+        self.push_local(v);
+      }
+      for (sym, def) in &world.abstract_defs {
+        // Mirror `execute_abstract`: register with the type
+        // checker so cross-module `item: Eq` resolves
+        // correctly even when `Eq` was declared in a
+        // different module than the consumer.
+        self.ty_checker.register_abstract(*sym);
+        self.abstract_defs.insert(*sym, def.clone());
       }
 
-      self.push_local(v);
-    }
-    for (sym, def) in abstract_defs {
-      // Mirror `execute_abstract`: register with the type
-      // checker so cross-module `item: Eq` resolves
-      // correctly even when `Eq` was declared in a
-      // different module than the consumer.
-      self.ty_checker.register_abstract(sym);
-      self.abstract_defs.insert(sym, def);
-    }
+      // Coherence enforcement lives in the driver
+      // (`compiler.rs::fold_imports_into`) where every import
+      // path can see the union and raise
+      // `DuplicateAbstractImpl` against both defining sites.
+      // By the time the entries land here, the driver has
+      // already merged + checked; a plain extend is safe.
+      for (key, impl_) in &world.abstract_impls {
+        self.abstract_impls.insert(*key, impl_.clone());
+      }
 
-    // Coherence enforcement lives in the driver
-    // (`compiler.rs::fold_imports_into`) where every import
-    // path can see the union and raise
-    // `DuplicateAbstractImpl` against both defining sites.
-    // By the time the entries land here, the driver has
-    // already merged + checked; a plain extend is safe.
-    for (key, impl_) in abstract_impls {
-      self.abstract_impls.insert(key, impl_);
-    }
+      // Eagerly intern every imported enum (Option / Result /
+      // Event / Color / …) so the TyId is in `enum_defs`
+      // before any reference can fire. The old lazy path —
+      // stash in `pending_imported_enums`, intern at first
+      // `execute_enum_access` — silently broke codegen when
+      // an `pub ffi foo() -> Option<int>` declaration
+      // referenced the enum without ever taking the
+      // dot-access path that triggered the intern. The
+      // shared `session.ty_checker` makes eager interning
+      // safe across modules: every analyzer sees the same
+      // TyId table, so a second module importing the same
+      // enum hits the `has_enum` short-circuit and reuses
+      // the first registration.
+      for enum_export in &world.enums {
+        self.intern_imported_enum(enum_export);
+      }
 
-    // Eagerly intern every imported enum (Option / Result /
-    // Event / Color / …) so the TyId is in `enum_defs`
-    // before any reference can fire. The old lazy path —
-    // stash in `pending_imported_enums`, intern at first
-    // `execute_enum_access` — silently broke codegen when
-    // an `pub ffi foo() -> Option<int>` declaration
-    // referenced the enum without ever taking the
-    // dot-access path that triggered the intern. The
-    // shared `session.ty_checker` makes eager interning
-    // safe across modules: every analyzer sees the same
-    // TyId table, so a second module importing the same
-    // enum hits the `has_enum` short-circuit and reuses
-    // the first registration.
-    for enum_export in &enums {
-      self.intern_imported_enum(enum_export);
-    }
-
-    // Eagerly intern imported structs so the prescan can
-    // resolve imported types in function signatures.
-    for st in &structs {
-      self.ty_checker.ty_table.intern_struct(st.name, &st.fields);
+      // Eagerly intern imported structs so the prescan can
+      // resolve imported types in function signatures.
+      for st in &world.structs {
+        self.ty_checker.ty_table.intern_struct(st.name, &st.fields);
+      }
     }
 
     // Cross-module generic body splices ran in the compiler
@@ -2938,7 +2929,6 @@ impl<'a> Executor<'a> {
       sir: self.sir,
       annotations: self.annotations,
       funs: self.funs,
-      imported_funs: self.imported_funs,
       abstract_defs: self.abstract_defs,
       abstract_impls: self.abstract_impls,
       generic_bodies: self.recorded_generic_bodies,

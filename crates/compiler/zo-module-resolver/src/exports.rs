@@ -300,32 +300,36 @@ pub struct ImportedSymbols {
   /// re-executing its fragment, so the importer needs the
   /// subtree spliced into its own tree.
   pub exported_component_bodies: Vec<ExportedComponentBody>,
-  /// Post-splice metadata for generic apply-block bodies
-  /// the compiler pre-pass already wove into the shared
-  /// `Tree` / `LiteralStore`. The executor registers each
-  /// entry in `generic_tree_ranges` + `apply_type_params`
-  /// at `with_imports` time; the body nodes themselves are
-  /// already live in `Tree`.
+}
+
+/// Per-module post-splice metadata handed to `with_imports`
+/// alongside the borrowed world. The splice mutates the
+/// importing module's `Tree` / `LiteralStore`, so these ranges
+/// are the one per-module piece of the import handoff — the
+/// world itself stays shared and untouched.
+#[derive(Default)]
+pub struct SplicedImports {
+  /// Generic apply-block body ranges the compiler pre-pass
+  /// wove into the tree. The executor registers each in
+  /// `generic_tree_ranges` + `apply_type_params`.
   pub generic_bodies: Vec<SplicedGenericBody>,
-  /// Post-splice component ranges, parallel to
-  /// [`Self::generic_bodies`] — `with_imports` registers each
-  /// `(name, range)` in the executor's component registry
-  /// instead of the generic re-exec tables.
+  /// Component ranges, parallel to [`Self::generic_bodies`] —
+  /// registered in the executor's component registry instead
+  /// of the generic re-exec tables.
   pub component_bodies: Vec<SplicedComponentBody>,
+}
+
+impl SplicedImports {
+  /// `true` when nothing was spliced — with no ranges there is
+  /// no splice boundary to cap the main walk at.
+  pub fn is_empty(&self) -> bool {
+    self.generic_bodies.is_empty() && self.component_bodies.is_empty()
+  }
 }
 
 impl ImportedSymbols {
   /// `true` when this scope carries nothing the executor
-  /// needs to register. Drives the `with_imports` skip in
-  /// the analyzer's entry path.
-  ///
-  /// @note — checks `generic_bodies` too. A scope carrying
-  /// only spliced generic bodies (no funs / vars / enums /
-  /// abstracts) would otherwise skip `with_imports`,
-  /// leaving `splice_boundary` + `generic_tree_ranges`
-  /// unpopulated; the main walk would then step past EOF
-  /// into the appended `$T` nodes and raise spurious
-  /// `UndefinedTypeParam` on unrelated user code.
+  /// needs to register.
   pub fn is_empty(&self) -> bool {
     self.funs.is_empty()
       && self.vars.is_empty()
@@ -334,16 +338,14 @@ impl ImportedSymbols {
       && self.abstract_defs.is_empty()
       && self.abstract_impls.is_empty()
       && self.exported_generic_bodies.is_empty()
-      && self.generic_bodies.is_empty()
       && self.exported_component_bodies.is_empty()
-      && self.component_bodies.is_empty()
   }
 }
 
 pub fn splice_generic_bodies(
   tree: &mut Tree,
   literals: &mut LiteralStore,
-  bodies: Vec<ExportedGenericBody>,
+  bodies: &[ExportedGenericBody],
 ) -> Vec<SplicedGenericBody> {
   let mut out: Vec<SplicedGenericBody> = Vec::with_capacity(bodies.len());
 
@@ -353,7 +355,7 @@ pub fn splice_generic_bodies(
         name: body.name,
         range,
         apply_context: body.apply_context,
-        type_params: body.type_params,
+        type_params: body.type_params.clone(),
       });
     }
   }
@@ -367,7 +369,7 @@ pub fn splice_generic_bodies(
 pub fn splice_component_bodies(
   tree: &mut Tree,
   literals: &mut LiteralStore,
-  bodies: Vec<ExportedComponentBody>,
+  bodies: &[ExportedComponentBody],
 ) -> Vec<SplicedComponentBody> {
   let mut out: Vec<SplicedComponentBody> = Vec::with_capacity(bodies.len());
 

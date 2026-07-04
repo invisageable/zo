@@ -129,8 +129,7 @@ fn splice_round_trip_keeps_parent_child_edges_in_range() {
   let host_pre_splice_len = host.nodes.len();
   let pre_int_literals = host_literals.int_literals.len();
 
-  let spliced =
-    splice_generic_bodies(&mut host, &mut host_literals, vec![body]);
+  let spliced = splice_generic_bodies(&mut host, &mut host_literals, &[body]);
 
   assert_eq!(spliced.len(), 1, "expected one splice meta entry");
 
@@ -232,7 +231,7 @@ fn splice_two_bodies_into_one_host_keeps_lookups_distinct() {
   let spliced = splice_generic_bodies(
     &mut host,
     &mut host_literals,
-    vec![body_a.clone(), body_b],
+    &[body_a.clone(), body_b],
   );
 
   assert_eq!(spliced.len(), 2, "expected both splices to land");

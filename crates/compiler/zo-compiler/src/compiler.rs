@@ -15,8 +15,8 @@ use zo_error::{Error, ErrorKind, Severity};
 use zo_inline::{Inline, Release};
 use zo_interner::Symbol;
 use zo_module_resolver::{
-  ImportedSymbols, ModuleExports, ModuleResolver, extract_exports,
-  splice_component_bodies, splice_generic_bodies,
+  ImportedSymbols, ModuleExports, ModuleResolver, SplicedImports,
+  extract_exports, splice_component_bodies, splice_generic_bodies,
 };
 use zo_ownership::Ownership;
 use zo_parser::{Parser, ParsingResult};
@@ -425,8 +425,6 @@ fn module_exports_to_imports(exports: &ModuleExports) -> ImportedSymbols {
     abstract_impls: exports.abstract_impls.clone(),
     exported_generic_bodies: exports.generic_bodies.clone(),
     exported_component_bodies: exports.component_bodies.clone(),
-    generic_bodies: Vec::new(),
-    component_bodies: Vec::new(),
   }
 }
 
@@ -489,9 +487,9 @@ struct DfsCtx {
   /// what earlier modules exported (preload's `Option` /
   /// `Result` enums, core::int's primitive methods, etc.)
   /// and contributes its own exports back via
-  /// `fold_imports_into`. Cloned per per-module analyzer
-  /// construction; ownership flows into the final user
-  /// analyzer at the end.
+  /// `fold_imports_into`. Borrowed per-module by the
+  /// analyzer (`AnalyzerConfig::imports`); this is the one
+  /// canonical copy of the world.
   imports: ImportedSymbols,
   /// Per-loaded-module `exported` scope. The user
   /// analyzer's seed (`user_seed`) reads ONLY from this
@@ -1025,34 +1023,26 @@ impl Compiler {
           ctx.pack_paths.insert(sym, resolved_path.clone());
         }
 
-        // Seed each preload pack's analyzer with symbols
-        // from earlier preload packs so later packs can
-        // use them (e.g. `str.zo` referencing `Option`
-        // from `preload.zo` or calling char methods
-        // defined in `char.zo`). Clones are small and
-        // one-time at startup; without them, each preload
-        // runs in isolation and cross-pack references
-        // silently emit broken SIR.
-        self.profiler.start_sub_phase(RESOLVER_IMPORTS_NAME);
-        let mut mod_imports = ctx.imports.clone();
-        self.profiler.end_sub_phase(RESOLVER_IMPORTS_NAME);
-
         // Splice cumulative generic bodies into THIS
-        // module's tree/literals before the analyzer runs,
-        // then move the post-splice metadata into
-        // `mod_imports.generic_bodies` so `with_imports`
-        // can register the lookup tables.
+        // module's tree/literals before the analyzer runs;
+        // the metadata rides `AnalyzerConfig::spliced` so
+        // `with_imports` can register the lookup tables.
+        // The world itself is borrowed — each preload pack
+        // sees the symbols of the earlier ones without a
+        // per-module copy.
         self.profiler.start_sub_phase(RESOLVER_SPLICE_NAME);
-        mod_imports.generic_bodies = splice_generic_bodies(
-          &mut mod_par.tree,
-          &mut mod_tok.literals,
-          std::mem::take(&mut mod_imports.exported_generic_bodies),
-        );
-        mod_imports.component_bodies = splice_component_bodies(
-          &mut mod_par.tree,
-          &mut mod_tok.literals,
-          std::mem::take(&mut mod_imports.exported_component_bodies),
-        );
+        let spliced = SplicedImports {
+          generic_bodies: splice_generic_bodies(
+            &mut mod_par.tree,
+            &mut mod_tok.literals,
+            &ctx.imports.exported_generic_bodies,
+          ),
+          component_bodies: splice_component_bodies(
+            &mut mod_par.tree,
+            &mut mod_tok.literals,
+            &ctx.imports.exported_component_bodies,
+          ),
+        };
         self.profiler.end_sub_phase(RESOLVER_SPLICE_NAME);
 
         self.profiler.start_sub_phase(RESOLVER_ANALYZE_NAME);
@@ -1063,7 +1053,8 @@ impl Compiler {
           &mut session.ty_checker,
         )
         .with_config(AnalyzerConfig {
-          imports: mod_imports,
+          imports: Some(&ctx.imports),
+          spliced,
           implicit_pack: implicit_sym,
           source_path: Some(resolved_path.clone()),
           file_id: ctx.file_id_by_path[&resolved_path],
@@ -1210,18 +1201,18 @@ impl Compiler {
       .and_then(|s| s.to_str())
       .map(|stem| session.interner.intern(stem));
 
-    let mut user_seed = user_seed;
-
-    user_seed.generic_bodies = splice_generic_bodies(
-      &mut parsing.tree,
-      &mut tokenization.literals,
-      std::mem::take(&mut user_seed.exported_generic_bodies),
-    );
-    user_seed.component_bodies = splice_component_bodies(
-      &mut parsing.tree,
-      &mut tokenization.literals,
-      std::mem::take(&mut user_seed.exported_component_bodies),
-    );
+    let spliced = SplicedImports {
+      generic_bodies: splice_generic_bodies(
+        &mut parsing.tree,
+        &mut tokenization.literals,
+        &user_seed.exported_generic_bodies,
+      ),
+      component_bodies: splice_component_bodies(
+        &mut parsing.tree,
+        &mut tokenization.literals,
+        &user_seed.exported_component_bodies,
+      ),
+    };
 
     let analyzer = Analyzer::new(
       &parsing.tree,
@@ -1237,7 +1228,8 @@ impl Compiler {
     // assets regardless of CWD at run time.
     let mut semantic = analyzer
       .with_config(AnalyzerConfig {
-        imports: user_seed,
+        imports: Some(&user_seed),
+        spliced,
         source_dir: file_path.parent().map(Path::to_path_buf),
         source_path: Some(file_path.to_path_buf()),
         implicit_pack: implicit_sym,
@@ -1248,6 +1240,12 @@ impl Compiler {
       })
       .analyze();
     self.profiler.end_phase(ANALYZER_NAME);
+
+    // The user file's full scope, for tooling: the analyzer
+    // returns own funs only, so hand the seed (which the
+    // driver still owns) to the LSP-facing field — a move,
+    // not a copy.
+    semantic.imported_funs = user_seed.funs;
 
     // Merge module SIR into main SIR. Modules must appear
     // before main so their FunDefs are registered before
@@ -1467,21 +1465,19 @@ impl Compiler {
           ctx.pack_paths.insert(sym, pack.path.clone());
         }
 
-        self.profiler.start_sub_phase(RESOLVER_IMPORTS_NAME);
-        let mut pack_imports = ctx.imports.clone();
-        self.profiler.end_sub_phase(RESOLVER_IMPORTS_NAME);
-
         self.profiler.start_sub_phase(RESOLVER_SPLICE_NAME);
-        pack_imports.generic_bodies = splice_generic_bodies(
-          &mut pack.parsing.tree,
-          &mut pack.tokenization.literals,
-          std::mem::take(&mut pack_imports.exported_generic_bodies),
-        );
-        pack_imports.component_bodies = splice_component_bodies(
-          &mut pack.parsing.tree,
-          &mut pack.tokenization.literals,
-          std::mem::take(&mut pack_imports.exported_component_bodies),
-        );
+        let spliced = SplicedImports {
+          generic_bodies: splice_generic_bodies(
+            &mut pack.parsing.tree,
+            &mut pack.tokenization.literals,
+            &ctx.imports.exported_generic_bodies,
+          ),
+          component_bodies: splice_component_bodies(
+            &mut pack.parsing.tree,
+            &mut pack.tokenization.literals,
+            &ctx.imports.exported_component_bodies,
+          ),
+        };
         self.profiler.end_sub_phase(RESOLVER_SPLICE_NAME);
 
         self.profiler.start_sub_phase(RESOLVER_ANALYZE_NAME);
@@ -1492,7 +1488,8 @@ impl Compiler {
           &mut session.ty_checker,
         )
         .with_config(AnalyzerConfig {
-          imports: pack_imports,
+          imports: Some(&ctx.imports),
+          spliced,
           implicit_pack: implicit_sym,
           file_id: ctx.file_id_by_path[&pack.path],
           source_path: Some(pack.path.clone()),
@@ -1774,33 +1771,42 @@ impl Compiler {
       ctx.pack_paths.insert(sym, resolved_path.to_path_buf());
     }
 
-    let (mod_tokenization, mod_parsing, _, _) = ctx
-      .parse_cache
+    // Seed with everything already imported (preload's
+    // `Option` / `Result` / `Event` enums + any earlier
+    // module's exports) — borrowed, not cloned. `io.zo`'s
+    // `Result<str, int>` and `map.zo`'s `Option<$V>`
+    // references resolve against these; without seeding, the
+    // loaded module's analyzer reports `Undefined variable`
+    // and the user file inherits broken SIR.
+    //
+    // Field-level borrows: the parse-cache entry is mutated
+    // (splice) while `imports` is read — disjoint `DfsCtx`
+    // fields, so the split keeps the borrow checker happy
+    // without a copy.
+    let DfsCtx {
+      parse_cache,
+      imports,
+      file_id_by_path,
+      ..
+    } = &mut *ctx;
+
+    let (mod_tokenization, mod_parsing, _, _) = parse_cache
       .get_mut(resolved_path)
       .expect("driver populated parse_cache before calling");
 
-    // Seed with everything already imported (preload's
-    // `Option` / `Result` / `Event` enums + any earlier
-    // module's exports). `io.zo`'s `Result<str, int>` and
-    // `map.zo`'s `Option<$V>` references resolve against
-    // these — without seeding, the loaded module's
-    // analyzer reports `Undefined variable` and the user
-    // file inherits broken SIR.
-    self.profiler.start_sub_phase(RESOLVER_IMPORTS_NAME);
-    let mut mod_imports = ctx.imports.clone();
-    self.profiler.end_sub_phase(RESOLVER_IMPORTS_NAME);
-
     self.profiler.start_sub_phase(RESOLVER_SPLICE_NAME);
-    mod_imports.generic_bodies = splice_generic_bodies(
-      &mut mod_parsing.tree,
-      &mut mod_tokenization.literals,
-      std::mem::take(&mut mod_imports.exported_generic_bodies),
-    );
-    mod_imports.component_bodies = splice_component_bodies(
-      &mut mod_parsing.tree,
-      &mut mod_tokenization.literals,
-      std::mem::take(&mut mod_imports.exported_component_bodies),
-    );
+    let spliced = SplicedImports {
+      generic_bodies: splice_generic_bodies(
+        &mut mod_parsing.tree,
+        &mut mod_tokenization.literals,
+        &imports.exported_generic_bodies,
+      ),
+      component_bodies: splice_component_bodies(
+        &mut mod_parsing.tree,
+        &mut mod_tokenization.literals,
+        &imports.exported_component_bodies,
+      ),
+    };
     self.profiler.end_sub_phase(RESOLVER_SPLICE_NAME);
 
     self.profiler.start_sub_phase(RESOLVER_ANALYZE_NAME);
@@ -1811,9 +1817,10 @@ impl Compiler {
       &mut session.ty_checker,
     )
     .with_config(AnalyzerConfig {
-      imports: mod_imports,
+      imports: Some(imports),
+      spliced,
       implicit_pack: implicit_sym,
-      file_id: ctx.file_id_by_path.get(resolved_path).copied().unwrap_or(0),
+      file_id: file_id_by_path.get(resolved_path).copied().unwrap_or(0),
       source_path: Some(resolved_path.to_path_buf()),
       ..AnalyzerConfig::default()
     })

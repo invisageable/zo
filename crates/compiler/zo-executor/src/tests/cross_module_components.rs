@@ -11,7 +11,9 @@
 use crate::Executor;
 
 use zo_interner::Interner;
-use zo_module_resolver::{ImportedSymbols, splice_component_bodies};
+use zo_module_resolver::{
+  ImportedSymbols, SplicedImports, splice_component_bodies,
+};
 use zo_parser::Parser;
 use zo_sir::Insn;
 use zo_tokenizer::Tokenizer;
@@ -81,12 +83,11 @@ fun main() {
   let spliced = splice_component_bodies(
     &mut main_par.tree,
     &mut main_literals,
-    component_bodies,
+    &component_bodies,
   );
 
   let imports = ImportedSymbols {
     funs,
-    component_bodies: spliced,
     ..ImportedSymbols::default()
   };
 
@@ -97,7 +98,13 @@ fun main() {
     &main_literals,
     &mut ty_checker,
   )
-  .with_imports(imports);
+  .with_imports(
+    Some(&imports),
+    SplicedImports {
+      component_bodies: spliced,
+      ..SplicedImports::default()
+    },
+  );
 
   let sir = executor.execute().sir;
 
@@ -188,12 +195,11 @@ fun main() {
   let spliced = splice_component_bodies(
     &mut main_par.tree,
     &mut main_literals,
-    widgets_out.component_bodies,
+    &widgets_out.component_bodies,
   );
 
   let imports = ImportedSymbols {
     funs: widgets_out.funs,
-    component_bodies: spliced,
     ..ImportedSymbols::default()
   };
 
@@ -204,7 +210,13 @@ fun main() {
     &main_literals,
     &mut ty_checker,
   )
-  .with_imports(imports);
+  .with_imports(
+    Some(&imports),
+    SplicedImports {
+      component_bodies: spliced,
+      ..SplicedImports::default()
+    },
+  );
 
   // The execution must COMPLETE (no hang) and carry the cycle
   // diagnostic.

@@ -9,6 +9,7 @@ pub use exports::{
   ExportedConst, ExportedEnum, ExportedGenericBody, ExportedLiteral,
   ExportedStruct, ExportedTreeSlice, ExportedVar, ImportedSymbols,
   ModuleExports, ModuleHarvest, Slot, SplicedComponentBody, SplicedGenericBody,
-  extract_exports, splice_component_bodies, splice_generic_bodies,
+  SplicedImports, extract_exports, splice_component_bodies,
+  splice_generic_bodies,
 };
 pub use resolver::{ModuleResolver, ResolvedModule, translate_symbol};
