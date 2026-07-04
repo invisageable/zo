@@ -770,7 +770,7 @@ impl ARM64Emitter {
     self.emit_u32(insn);
   }
 
-  fn emit_bcond(&mut self, cond: u8, offset: i32) {
+  pub fn emit_bcond(&mut self, cond: u8, offset: i32) {
     let imm19 = ((offset >> 2) as u32) & IMM19_MASK;
     let insn = BCOND | (imm19 << 5) | (cond as u32);
 

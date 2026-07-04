@@ -209,6 +209,21 @@ struct PendingFma {
 /// hardware divide. Groups the four inputs the lowering needs
 /// (past the bare-argument limit).
 #[derive(Clone, Copy)]
+/// A comparison's boolean destination, handed to
+/// `finish_compare` after the flags-setting instruction emits.
+struct BoolDest {
+  /// The comparison's dst ValueId (raw).
+  dst: u32,
+  /// The dst's allocated register, written only when the
+  /// boolean materializes.
+  reg: Register,
+  /// Condition code the comparison selects on.
+  cond: u8,
+  /// The comparison's instruction index (the fusion peek looks
+  /// at `idx + 1`).
+  idx: usize,
+}
+
 struct ConstDivide {
   /// Register that receives the quotient.
   quo: Register,
@@ -483,6 +498,11 @@ const B_FIXUP_MASK: u32 = 0xFC000000;
 const B_FIXUP_OPCODE: u32 = 0x14000000;
 const CBZ_FIXUP_MASK: u32 = 0x7E000000;
 const CBZ_FIXUP_OPCODE: u32 = 0x34000000;
+/// B.cond: 0101_0100 imm19 0 cond. Bit 4 and bit 24's opcode
+/// block distinguish it from CBZ/B in the fixup resolver.
+const BCOND_FIXUP_MASK: u32 = 0xFF000010;
+const BCOND_FIXUP_OPCODE: u32 = 0x54000000;
+const INSN_COND_MASK: u32 = 0xF;
 const INSN_RD_MASK: u32 = 0x1F;
 const FIXUP_IMM26_MASK: u32 = 0x3FFFFFF;
 const FIXUP_IMM19_MASK: u32 = 0x7FFFF;
@@ -747,6 +767,16 @@ pub struct ARM64Gen<'a> {
   /// d-register a promoted `mut` float parameter lives in.
   /// Cleared per FunDef.
   param_promo_fp_reg: HashMap<u32, FpRegister>,
+  /// Armed by a comparison whose SOLE consumer is the next
+  /// `BranchIfNot`: `(cond ValueId, condition code)`. The flags
+  /// are still set when the branch emits (nothing between them
+  /// touches NZCV — spill LDR/STRs don't), so the branch takes
+  /// the INVERTED code directly and the 0/1 materialization
+  /// never emits.
+  fused_branch_cond: Option<(u32, u8)>,
+  /// Per-function use count per ValueId — the single-use test
+  /// behind compare/branch fusion. Rebuilt by `enter_function`.
+  value_use_counts: HashMap<u32, u32>,
   /// Inline-storage `[N]T` variables: name → SP-relative
   /// offset of the array block's first byte. The block
   /// holds `[len:8][cap:8][e0:8]...[eN:8]`. `Insn::Store`
@@ -1174,6 +1204,8 @@ impl<'a> ARM64Gen<'a> {
       param_promo_reg: HashMap::default(),
       promo_value_fp_reg: HashMap::default(),
       param_promo_fp_reg: HashMap::default(),
+      fused_branch_cond: None,
+      value_use_counts: HashMap::default(),
       array_var_blocks: HashMap::default(),
       param_slots: HashMap::default(),
       param_sym_slots: HashMap::default(),
@@ -1575,6 +1607,8 @@ impl<'a> ARM64Gen<'a> {
     self.param_promo_reg.clear();
     self.promo_value_fp_reg.clear();
     self.param_promo_fp_reg.clear();
+    self.fused_branch_cond = None;
+    self.value_use_counts.clear();
     self.array_var_blocks.clear();
     self.next_mut_slot = 0;
     self.next_struct_slot = 0;
@@ -1615,6 +1649,12 @@ impl<'a> ARM64Gen<'a> {
 
     for (offset, ins) in all_insns[idx..fn_end].iter().enumerate() {
       let widx = InsnIdx((idx + offset) as u32);
+
+      zo_liveness::visit_uses(ins, |use_vid| {
+        if use_vid.0 != u32::MAX {
+          *self.value_use_counts.entry(use_vid.0).or_insert(0) += 1;
+        }
+      });
 
       match ins {
         Insn::ConstInt { dst, .. }
@@ -1818,7 +1858,11 @@ impl<'a> ARM64Gen<'a> {
       // promotion bank x19..x28. It can never be a `show*`
       // builtin, so it has no aggregate-print hazard.
       | Insn::CallIndirect { .. }
-      | Insn::Drop { .. } => true,
+      | Insn::Drop { .. }
+      // The inliner rewrites bound parameter loads to `Nop`;
+      // it emits nothing. Missing it here cost every function
+      // containing an inlined call its ENTIRE promotion plan.
+      | Insn::Nop => true,
       // Array literal / element access / length / store / grow
       // lower through scratch (x16/x17) and the allocatable pool
       // (x1..x15) only — never the x19..x28 promotion bank.
@@ -2994,6 +3038,12 @@ impl<'a> ARM64Gen<'a> {
           let rt = existing & INSN_RD_MASK;
 
           sf_and_op | (((relative as u32) & FIXUP_IMM19_MASK) << 5) | rt
+        } else if existing & BCOND_FIXUP_MASK == BCOND_FIXUP_OPCODE {
+          let cond = existing & INSN_COND_MASK;
+
+          BCOND_FIXUP_OPCODE
+            | (((relative as u32) & FIXUP_IMM19_MASK) << 5)
+            | cond
         } else {
           existing
         };
@@ -4133,9 +4183,15 @@ impl<'a> ARM64Gen<'a> {
               };
 
               self.emitter.emit_fcmp(fl, fr);
-              self.emitter.emit_mov_imm(d, 1);
-              self.emitter.emit_mov_imm(X16, 0);
-              self.emitter.emit_csel(d, d, X16, cond);
+              self.finish_compare(
+                BoolDest {
+                  dst: dst.0,
+                  reg: d,
+                  cond,
+                  idx,
+                },
+                all_insns,
+              );
             }
             _ => {}
           }
@@ -4344,24 +4400,36 @@ impl<'a> ARM64Gen<'a> {
                 self.emitter.emit_asrv(d, l, r);
               }
             }
-            BinOp::Lt => {
-              let c = if is_unsigned { COND_CC } else { COND_LT };
-              self.emit_cmp_csel(d, l, r, c);
+            BinOp::Lt
+            | BinOp::Lte
+            | BinOp::Gt
+            | BinOp::Gte
+            | BinOp::Eq
+            | BinOp::Neq => {
+              let c = match op {
+                BinOp::Lt if is_unsigned => COND_CC,
+                BinOp::Lt => COND_LT,
+                BinOp::Lte if is_unsigned => COND_LS,
+                BinOp::Lte => COND_LE,
+                BinOp::Gt if is_unsigned => COND_HI,
+                BinOp::Gt => COND_GT,
+                BinOp::Gte if is_unsigned => COND_CS,
+                BinOp::Gte => COND_GE,
+                BinOp::Eq => COND_EQ,
+                _ => COND_NE,
+              };
+
+              self.emitter.emit_cmp(l, r);
+              self.finish_compare(
+                BoolDest {
+                  dst: dst.0,
+                  reg: d,
+                  cond: c,
+                  idx,
+                },
+                all_insns,
+              );
             }
-            BinOp::Lte => {
-              let c = if is_unsigned { COND_LS } else { COND_LE };
-              self.emit_cmp_csel(d, l, r, c);
-            }
-            BinOp::Gt => {
-              let c = if is_unsigned { COND_HI } else { COND_GT };
-              self.emit_cmp_csel(d, l, r, c);
-            }
-            BinOp::Gte => {
-              let c = if is_unsigned { COND_CS } else { COND_GE };
-              self.emit_cmp_csel(d, l, r, c);
-            }
-            BinOp::Eq => self.emit_cmp_csel(d, l, r, COND_EQ),
-            BinOp::Neq => self.emit_cmp_csel(d, l, r, COND_NE),
             BinOp::Concat => {
               self.emit_str_concat(d, l, r);
             }
@@ -5465,13 +5533,27 @@ impl<'a> ARM64Gen<'a> {
       }
 
       Insn::BranchIfNot { cond, target } => {
-        let reg = self.alloc_reg(*cond).unwrap_or(X0);
+        // A fused comparison armed this branch: the flags are
+        // still set, so branch on the INVERTED condition code
+        // (bit 0 flips every ARM condition to its complement)
+        // instead of testing a materialized boolean.
+        if let Some((fused_vid, code)) = self.fused_branch_cond.take()
+          && fused_vid == cond.0
+        {
+          self
+            .branch_fixups
+            .push((self.emitter.current_offset(), *target));
 
-        self
-          .branch_fixups
-          .push((self.emitter.current_offset(), *target));
+          self.emitter.emit_bcond(code ^ 1, 0);
+        } else {
+          let reg = self.alloc_reg(*cond).unwrap_or(X0);
 
-        self.emitter.emit_cbz(reg, 0);
+          self
+            .branch_fixups
+            .push((self.emitter.current_offset(), *target));
+
+          self.emitter.emit_cbz(reg, 0);
+        }
       }
 
       Insn::ArrayLiteral {
@@ -10315,6 +10397,35 @@ impl<'a> ARM64Gen<'a> {
   /// Emit CMP + MOV 1 + MOV 0 + CSEL pattern for
   /// comparisons. Uses X16 as zero scratch to avoid
   /// clobbering dst.
+  /// Completes a comparison whose flags are already set: when
+  /// its SOLE consumer is the immediately following
+  /// `BranchIfNot`, arm a fused conditional branch and emit
+  /// nothing; otherwise materialize the 0/1 boolean into the
+  /// destination register.
+  fn finish_compare(&mut self, bool_dest: BoolDest, all_insns: &[Insn]) {
+    if let Some(Insn::BranchIfNot { cond, .. }) =
+      all_insns.get(bool_dest.idx + 1)
+      && cond.0 == bool_dest.dst
+      && self
+        .value_use_counts
+        .get(&bool_dest.dst)
+        .copied()
+        .unwrap_or(0)
+        == 1
+    {
+      debug_assert!(self.fused_branch_cond.is_none());
+      self.fused_branch_cond = Some((bool_dest.dst, bool_dest.cond));
+
+      return;
+    }
+
+    self.emitter.emit_mov_imm(bool_dest.reg, 1);
+    self.emitter.emit_mov_imm(X16, 0);
+    self
+      .emitter
+      .emit_csel(bool_dest.reg, bool_dest.reg, X16, bool_dest.cond);
+  }
+
   fn emit_cmp_csel(
     &mut self,
     dst: Register,

@@ -8104,6 +8104,7 @@ dependencies = [
  "zo-executor",
  "zo-interner",
  "zo-linker",
+ "zo-liveness",
  "zo-module-resolver",
  "zo-parser",
  "zo-register-allocation",
