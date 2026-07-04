@@ -45,7 +45,9 @@ zo-writer = { workspace = true }
 
 # external:crates.
 hashbrown = { workspace = true }
+postcard = { workspace = true }
 rustc-hash = { workspace = true }
+serde = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }

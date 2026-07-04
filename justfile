@@ -106,6 +106,13 @@ build_runtime_profile profile="debug":
 [group('zo')]
 build_runtime: (build_runtime_profile "debug") (build_runtime_profile "release")
 
+# zo: Regenerate the precompiled preload blob
+[group('zo')]
+zo_preload_blob:
+  cargo build --bin zo
+  ZO_WRITE_PRELOAD_BLOB=1 cargo run --bin zo -- build crates/compiler/zo-benches/benches/hello/hello.zo --out-dir target/tmp-preload-blob
+  rm -rf target/tmp-preload-blob
+
 # Clean build artifacts
 clean:
   cargo clean

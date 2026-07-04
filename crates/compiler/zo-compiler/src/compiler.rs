@@ -13,7 +13,7 @@ use zo_codegen_backend::{Target, Webviewing};
 use zo_dce::Dce;
 use zo_error::{Error, ErrorKind, Severity};
 use zo_inline::{Inline, Release};
-use zo_interner::Symbol;
+use zo_interner::{Interner, Symbol};
 use zo_module_resolver::{
   AbstractDef, AbstractImpl, ImportedSymbols, ModuleExports, ModuleResolver,
   SplicedImports, extract_exports, splice_component_bodies,
@@ -34,6 +34,7 @@ use zo_token::{LiteralStoreBaseline, Token};
 use zo_tokenizer::{TokenizationResult, Tokenizer};
 use zo_tree::{NodeValue, Tree, TreeBaseline};
 use zo_ty::{Mutability, SelfKind};
+use zo_ty_checker::TyChecker;
 use zo_value::ValueId;
 use zo_value::{AutoDrop, FunctionKind, Local, LocalKind, Pubness};
 
@@ -443,8 +444,8 @@ fn module_exports_to_imports(exports: &ModuleExports) -> ImportedSymbols {
 /// (`DfsCtx::imports`): `[start, end)` per positional array,
 /// recorded around its fold. The world's arrays are
 /// append-only, so a range stays valid for the whole compile.
-#[derive(Clone, Copy)]
-struct ExportRange {
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ExportRange {
   funs: (u32, u32),
   vars: (u32, u32),
   enums: (u32, u32),
@@ -497,8 +498,8 @@ impl ExportRange {
 /// world. Coherence diagnostics stay with the world fold (every
 /// module folds there exactly once), so composition is pure
 /// bookkeeping.
-#[derive(Clone, Default)]
-struct ExportedScope {
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ExportedScope {
   contributions: Vec<u32>,
   abstract_defs: HashMap<Symbol, AbstractDef>,
   abstract_impls: HashMap<(Symbol, Symbol), AbstractImpl>,
@@ -797,6 +798,54 @@ impl DfsCtx {
     self.materialize_scope(&scope)
   }
 
+  /// Serializes the cascade this context just ran as the
+  /// precompiled-preload artifact. Everything rides by
+  /// reference (the interner must never be cloned); the
+  /// keyed tables are key-sorted so the artifact is
+  /// byte-deterministic for a given core + compiler.
+  fn write_preload_blob(
+    &self,
+    session: &Session,
+    preload_exported: &ExportedScope,
+    module_paths: &[LoadRef],
+  ) {
+    let Some(digest) = crate::preload_blob::core_digest() else {
+      eprintln!("preload blob: core sources not found");
+      return;
+    };
+
+    let mut module_table: Vec<(&Vec<Symbol>, &ExportedScope)> =
+      self.module_table_per_path.iter().collect();
+
+    module_table.sort_by(|a, b| a.0.cmp(b.0));
+
+    let mut pack_paths: Vec<(Symbol, &PathBuf)> = self
+      .pack_paths
+      .iter()
+      .map(|(sym, path)| (*sym, path))
+      .collect();
+
+    pack_paths.sort_by_key(|(sym, _)| *sym);
+
+    crate::preload_blob::write(&crate::preload_blob::PreloadBlobRef {
+      version: crate::preload_blob::BLOB_VERSION,
+      digest,
+      interner: &session.interner,
+      ty_checker: &session.ty_checker,
+      imports: &self.imports,
+      export_ranges: &self.export_ranges,
+      module_table,
+      preload_exported,
+      cascade_loads: module_paths.iter().map(|load| &load.value).collect(),
+      module_sir_instructions: &self.module_sir_instructions,
+      module_sir_spans: &self.module_sir_spans,
+      module_next_value_id: self.module_next_value_id,
+      module_next_label_id: self.module_next_label_id,
+      pack_paths,
+      files: &self.file_table[1..],
+    });
+  }
+
   /// Registers a source file and returns its file_id.
   /// Idempotent — returns the existing id if the path
   /// was already registered.
@@ -1031,8 +1080,23 @@ impl Compiler {
     Session,
     Vec<(PathBuf, String)>,
   ) {
-    self.profiler.start_phase(TOKENIZER_NAME);
     let mut session = Session::new();
+
+    // Precompiled preload: seed the fresh session from the blob
+    // BEFORE the user file tokenizes — blob symbols and ty ids
+    // stay valid as-is, user code interns on top. `None` (missing,
+    // stale, version-skewed, or gated) fail-opens to the live
+    // cascade below.
+    let preload_blob = crate::preload_blob::load();
+
+    let preload_blob = preload_blob.map(|mut blob| {
+      session.interner = std::mem::replace(&mut blob.interner, Interner::new());
+      session.ty_checker =
+        std::mem::replace(&mut blob.ty_checker, TyChecker::new());
+      blob
+    });
+
+    self.profiler.start_phase(TOKENIZER_NAME);
     let tokenizer = Tokenizer::new(source, &mut session.interner);
     let mut tokenization = tokenizer.tokenize();
     self.profiler.end_phase(TOKENIZER_NAME);
@@ -1155,6 +1219,48 @@ impl Compiler {
     let mut preload_own_scope: Option<ExportedScope> = None;
     let mut preload_re_exports: Vec<Vec<Symbol>> = Vec::new();
 
+    // Precompiled preload: seed the cascade's outputs wholesale.
+    // The DFS below then compiles ONLY the user's own loads —
+    // any cascaded path it meets hits the scope table and
+    // short-circuits.
+    let preload_seeded: Option<ExportedScope> = match preload_blob {
+      Some(blob) => {
+        ctx.imports = blob.imports;
+        ctx.export_ranges = blob.export_ranges;
+        ctx.module_table_per_path = blob.module_table.into_iter().collect();
+        ctx.module_sir_instructions = blob.module_sir_instructions;
+        ctx.module_sir_spans = blob.module_sir_spans;
+        ctx.module_next_value_id = blob.module_next_value_id;
+        ctx.module_next_label_id = blob.module_next_label_id;
+
+        for (sym, path) in blob.pack_paths {
+          ctx.pack_paths.insert(sym, path);
+        }
+
+        // Re-registered in capture order so file ids 1..N match
+        // the spans baked into the blob's SIR (the entry file is
+        // id 0 on both sides).
+        for (path, module_source) in blob.files {
+          ctx.register_file(path, module_source);
+        }
+
+        // The cascade's loads join the path list so
+        // `in_scope_packs` sees the core packs exactly as a live
+        // cascade would.
+        let mut cascade: Vec<LoadRef> = blob
+          .cascade_loads
+          .into_iter()
+          .map(|value| LoadRef::new(value, Span::ZERO))
+          .collect();
+
+        cascade.append(&mut module_paths);
+        module_paths = cascade;
+
+        Some(blob.preload_exported)
+      }
+      None => None,
+    };
+
     // Auto-import `preload.zo` and its transitive `load`s.
     // preload.zo IS the source of truth for the "always
     // imported" surface — its top-level `load core::…::*;`
@@ -1163,9 +1269,16 @@ impl Compiler {
     // "basic" doesn't touch the compiler — just append a
     // `load` line to `preload.zo`. Domain packs (raylib,
     // misato, sqlite, math, …) stay opt-in.
-    let preload = ["preload"];
+    // A blob-seeded compile skips the live preload entirely —
+    // the empty slice keeps the loop (and its 100-line body) at
+    // this indent instead of wrapping it in a branch.
+    let preload: &[&str] = if preload_seeded.is_some() {
+      &[]
+    } else {
+      &["preload"]
+    };
 
-    for module_name in preload {
+    for &module_name in preload {
       let sym = session.interner.intern(module_name);
       let preload_path = vec![sym];
 
@@ -1358,11 +1471,27 @@ impl Compiler {
     // re-export target has compiled and populated
     // `ctx.module_table_per_path`. preload is compiled first,
     // before its cascaded targets, so this compose can only be
-    // done after the main loop completes.
-    let preload_exported = ctx.compose_scope(
-      preload_own_scope.unwrap_or_default(),
-      &preload_re_exports,
-    );
+    // done after the main loop completes. A blob-seeded compile
+    // ships the scope pre-composed.
+    let preload_exported = match preload_seeded {
+      Some(scope) => scope,
+      None => ctx.compose_scope(
+        preload_own_scope.unwrap_or_default(),
+        &preload_re_exports,
+      ),
+    };
+
+    // Capture: a load-free compile with the write gate set
+    // serializes the cascade it just ran as the distribution
+    // artifact. Guarded to a pure state — user loads would leak
+    // into the blob.
+    if std::env::var_os(crate::preload_blob::WRITE_BLOB_ENV).is_some() {
+      if user_top_loads.is_empty() {
+        ctx.write_preload_blob(&session, &preload_exported, &module_paths);
+      } else {
+        eprintln!("preload blob: capture requires a load-free program");
+      }
+    }
 
     // Per-module seed for the user analyzer. ONLY the user's
     // own top-level `load`s contribute, on top of preload's

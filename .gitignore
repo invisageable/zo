@@ -23,3 +23,4 @@ crates/compiler/zo-tests/programming/misato/*
 .env
 .todo.md
 TODO.md
+crates/compiler-lib/core/preload.blob

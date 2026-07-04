@@ -8166,7 +8166,9 @@ version = "0.5.0"
 dependencies = [
  "criterion",
  "hashbrown 0.16.1",
+ "postcard",
  "rustc-hash 2.1.2",
+ "serde",
  "tempfile",
  "zo-abi",
  "zo-analyzer",
