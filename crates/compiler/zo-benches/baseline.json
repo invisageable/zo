@@ -1,35 +1,47 @@
 {
   "ackermann": {
-    "zo_hot_avg_ns": 6381812
+    "zo_hot_avg_ns": 7655875
   },
   "arithmetic": {
-    "zo_hot_avg_ns": 6294385
+    "zo_hot_avg_ns": 9873250
   },
   "concurrency_pike_sieve": {
-    "zo_hot_avg_ns": 6726739
+    "zo_hot_avg_ns": 8582959
+  },
+  "fannkuch-redux": {
+    "zo_hot_avg_ns": 7913125
   },
   "fibonacci": {
-    "zo_hot_avg_ns": 4674625
+    "zo_hot_avg_ns": 7878625
   },
   "hello": {
-    "zo_hot_avg_ns": 6688114
+    "zo_hot_avg_ns": 7877209
+  },
+  "loads": {
+    "zo_hot_avg_ns": 9646958
   },
   "mandelbrot": {
-    "zo_hot_avg_ns": 6263708
+    "zo_hot_avg_ns": 7014334
   },
   "munchhausen": {
-    "zo_hot_avg_ns": 5004177
+    "zo_hot_avg_ns": 8050166
+  },
+  "n-body": {
+    "zo_hot_avg_ns": 7115583
   },
   "rule_110": {
-    "zo_hot_avg_ns": 6484156
+    "zo_hot_avg_ns": 7437583
+  },
+  "spectralnorm": {
+    "zo_hot_avg_ns": 6932042
   },
   "stress_fun_10k": {
-    "zo_hot_avg_ns": 25830542
+    "zo_hot_avg_ns": 24949084
   },
   "stress_fun_500k": {
-    "zo_hot_avg_ns": 1851632145
+    "zo_hot_avg_ns": 980549667
   },
   "threadring": {
-    "zo_hot_avg_ns": 10929333
+    "zo_hot_avg_ns": 6450958
   }
 }

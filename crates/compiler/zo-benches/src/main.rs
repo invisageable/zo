@@ -558,8 +558,11 @@ fn benchmark_c(
     let _ = fs::remove_file(output);
 
     let start = Instant::now();
+    // Optimized tier — the runtime table compares against
+    // each language's release build, mirroring zo's --release.
     let result = Command::new("clang")
       .arg("--target=arm64-apple-darwin")
+      .arg("-O2")
       .arg(source)
       .arg("-o")
       .arg(output)
@@ -677,6 +680,7 @@ fn benchmark_odin(
       .arg("build")
       .arg(source)
       .arg("-file")
+      .arg("-o:speed")
       .arg(format!("-out:{}", output.display()))
       .output();
     let elapsed = start.elapsed().as_nanos() as u64;
@@ -728,6 +732,7 @@ fn benchmark_rust(
     let start = Instant::now();
     let result = Command::new("rustc")
       .arg("--target=aarch64-apple-darwin")
+      .arg("-O")
       .arg(source)
       .arg("-o")
       .arg(output)

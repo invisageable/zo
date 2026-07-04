@@ -330,20 +330,20 @@ WE ARE MEASURiNG HOW LONG DiD iT TOOK TO **BUiLD** AN EXECUTABLE FiLE.
 
 WE ARE MEASURiNG HOW LONG DiD iT TOOK TO **EXECUTE** AN EXECUTABLE FiLE.
 
-> *Optimized builds — zo `--release`, clang `-O2`, rustc `-O`, odin `-o:speed`, go default; gleam on the BEAM VM. Min of warm interleaved runs. Scales: n-body n=500000, fannkuch n=11, spectralnorm N=5500; others use each program's built-in default.*
+> *Optimized builds, enforced by the harness — zo `--release`, clang `-O2`, rustc `-O`, odin `-o:speed`, go default; gleam on the BEAM VM. Min of warm interleaved runs. Scales: n-body n=500000, fannkuch n=11, spectralnorm N=5500; others use each program's built-in default. Gleam's wrapper ignores the scale argv, so its scaled rows are omitted.*
 
 | Benchmark         | clang     | go        | rustc     | odin      | zo        | gleam     |
 | :---------------- | :-------- | :-------- | :-------- | :-------- | :-------- | :-------- |
-| `ackermann`       | 2.2ms     | 4.6ms     | 4.5ms     | **2.1ms** | 4.6ms     | —         |
-| `arithmetic`      | **1.9ms** | 4.5ms     | 2.0ms     | 1.9ms     | 4.5ms     | —         |
-| `fannkuch-redux`  | 1.38s     | **1.21s** | 1.26s     | 1.22s     | 2.62s     | —         |
-| `fibonacci`       | **1.9ms** | 4.4ms     | 2.1ms     | 1.9ms     | 4.4ms     | —         |
-| `hello`           | **2.3ms** | 4.7ms     | 4.6ms     | 4.6ms     | 4.7ms     | —         |
-| `mandelbrot`      | 35.9ms    | **35.8ms**| 36.6ms    | 37.6ms    | 73.2ms    | 363.2ms   |
-| `munchhausen`     | 1.49s     | 2.09s     | **1.44s** | 1.51s     | 6.05s     | 24.39s    |
-| `n-body`          | **19.6ms**| 35.7ms    | 19.7ms    | 37.2ms    | 69.1ms    | 97.3ms    |
-| `rule_110`        | **4.6ms** | 4.8ms     | 4.7ms     | 4.7ms     | 4.7ms     | —         |
-| `spectralnorm`    | 1.28s     | 1.28s     | **0.83s** | 0.84s     | 1.62s     | —         |
-| `stress_fun_10k`  | **2.3ms** | 4.6ms     | 4.8ms     | 4.9ms     | 4.5ms     | —         |
-| `stress_fun_500k` | **2.2ms** | 19.2ms    | —         | 2.2ms     | 9.6ms     | —         |
-| `threadring`      | 18.8ms    | **4.6ms** | 9.6ms     | 19.5ms    | 9.6ms     | —         |
+| `ackermann`       | 2.2ms     | 2.8ms     | 2.4ms     | **1.9ms** | 2.1ms     | —         |
+| `arithmetic`      | **1.5ms** | 2.1ms     | 3.3ms     | 2.5ms     | 2.9ms     | —         |
+| `fannkuch-redux`  | 1.34s     | **1.17s** | 1.25s     | 1.21s     | 1.79s     | —         |
+| `fibonacci`       | 2.4ms     | 2.5ms     | **1.9ms** | 2.3ms     | 2.9ms     | —         |
+| `hello`           | 3.2ms     | 3.5ms     | **2.6ms** | 2.7ms     | 3.5ms     | —         |
+| `mandelbrot`      | **26.6ms**| 29.9ms    | 28.9ms    | 28.5ms    | 44.4ms    | 368.6ms   |
+| `munchhausen`     | 1.48s     | 2.10s     | **1.42s** | 1.50s     | 4.05s     | 23.99s    |
+| `n-body`          | 17.3ms    | 30.8ms    | **12.9ms**| 33.7ms    | 49.9ms    | —         |
+| `rule_110`        | 2.8ms     | 2.6ms     | **2.3ms** | 3.5ms     | 4.4ms     | —         |
+| `spectralnorm`    | 1.24s     | 1.28s     | 0.79s     | **0.79s** | 1.61s     | —         |
+| `stress_fun_10k`  | 3.1ms     | 4.6ms     | **3.0ms** | 3.7ms     | 3.3ms     | —         |
+| `stress_fun_500k` | 1.9ms     | 11.3ms    | —         | **1.7ms** | 5.6ms     | —         |
+| `threadring`      | 11.4ms    | **4.0ms** | 10.4ms    | 12.7ms    | 5.2ms     | 97.0ms    |
