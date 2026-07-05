@@ -16,8 +16,8 @@ use crate::aot::MovedItems;
 use crate::reactive::DirtyCommands;
 
 use zo_ui_protocol::style::{
-  Align, ComputedStyle, Display, FlexDirection, FlexWrap, Justify, Material,
-  Size, StylePatch, cascade, css,
+  Align, ComputedStyle, Display, Edges, FlexDirection, FlexWrap, Justify,
+  Material, Size, StylePatch, cascade, css,
 };
 use zo_ui_protocol::{Attr, ElementTag, UiCommand};
 
@@ -51,9 +51,6 @@ const TOGGLE_HEIGHT: f32 = 32.0;
 /// options; height matches the other controls' line box.
 const SELECT_WIDTH: f32 = 200.0;
 const SELECT_HEIGHT: f32 = 32.0;
-
-/// Centre-cluster gap between the synthetic root's children.
-const ROOT_GAP: f32 = 8.0;
 
 /// Solved box for one command, in the root's coordinate space.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -153,25 +150,28 @@ impl LayoutTree {
     let mut builder = Builder::new(author);
     let children = builder.children(commands, None, ComputedStyle::ROOT);
 
-    // Synthetic root: a flex container whose direction follows the
-    // inline-vs-block nature of its children (ports the desktop
-    // `children_are_inline_flow` heuristic at depth 0). The cluster is
-    // centred so a fragment counter sits in the middle of the window.
-    let direction = if children_are_inline_flow(commands, 0) {
-      TaffyFlexDirection::Row
-    } else {
-      TaffyFlexDirection::Column
-    };
+    // Synthetic root: just another container, styled by `body`'s
+    // cascaded rule — the browser contract. Direction follows the
+    // block/inline emulation unless `body` declares flex; justify and
+    // align default to Start/Stretch from `ComputedStyle::ROOT`, so
+    // nothing centers unless an author writes it. Body's margin
+    // folds into root padding — a browser insets body content the
+    // same way, and a margin on the outermost node has no parent to
+    // act in.
+    let mut root_css = body_style;
 
-    let root_style = TaffyStyle {
-      display: TaffyDisplay::Flex,
-      flex_direction: direction,
-      justify_content: Some(JustifyContent::Center),
-      align_items: Some(AlignItems::Center),
-      gap: length(ROOT_GAP),
-      size: percent(1.0_f32),
-      ..Default::default()
+    root_css.padding = Edges {
+      top: root_css.padding.top + root_css.margin.top,
+      right: root_css.padding.right + root_css.margin.right,
+      bottom: root_css.padding.bottom + root_css.margin.bottom,
+      left: root_css.padding.left + root_css.margin.left,
     };
+    root_css.margin = Edges::ZERO;
+
+    let direction = container_direction(&root_css, commands, 0);
+    let mut root_style = to_taffy(&root_css, direction);
+
+    root_style.size = percent(1.0_f32);
 
     let root = builder
       .tree
@@ -1262,7 +1262,21 @@ fn to_taffy(
     flex_grow: style.flex_grow,
     flex_shrink: style.flex_shrink,
     justify_content: Some(to_justify(style.justify_content)),
-    align_items: Some(to_align(style.align_items)),
+    // An explicit `display: flex` honours declared alignment
+    // (CSS default Stretch). A block/inline-EMULATED container
+    // mirrors the browser instead: an inline row sizes children
+    // to their content — a button next to text never stretches
+    // to the container's cross axis — while a block column
+    // stretches children to the container width, exactly like
+    // block boxes fill their parent.
+    align_items: Some(if matches!(style.display, Display::Flex) {
+      to_align(style.align_items)
+    } else {
+      match direction {
+        TaffyFlexDirection::Row => AlignItems::Start,
+        _ => AlignItems::Stretch,
+      }
+    }),
     gap: length(style.gap),
     size: to_size(style.width, style.height),
     max_size: to_size(style.max_width, style.max_height),
@@ -1659,17 +1673,42 @@ mod tests {
   }
 
   #[test]
-  fn counter_cluster_is_centred() {
+  fn counter_cluster_flows_from_top_left() {
     let cmds = counter();
     let mut tree = LayoutTree::build(&cmds);
     let rects = tree.solve((320.0, 480.0));
 
-    let left = rects[0].1.x;
-    let right = rects[2].1.x + rects[2].1.width;
-    let mid = (left + right) / 2.0;
+    // The defaults contract: nothing centers unless an author
+    // writes it. The root is a body-styled container — Start
+    // main-axis, body's UA margin (8px) folded into root padding —
+    // so the cluster hugs the top-left like a browser would
+    // render it.
+    let first = rects[0].1;
 
-    // Cluster centred horizontally in the 320-wide viewport.
-    assert!((mid - 160.0).abs() < 1.0, "cluster centred: mid={mid}");
+    assert!(
+      (first.x - 8.0).abs() < 1.0,
+      "row starts at body inset: x={}",
+      first.x
+    );
+    assert!(
+      (first.y - 8.0).abs() < 1.0,
+      "row starts at body inset: y={}",
+      first.y
+    );
+
+    // Still one row: the buttons and the count share a baseline.
+    assert!(
+      (rects[0].1.y - rects[2].1.y).abs() < 1.0,
+      "inline children flow on one row",
+    );
+
+    // Inline-row emulation sizes children to content — a button
+    // must not stretch to the viewport's cross axis.
+    assert!(
+      rects[0].1.height < 100.0,
+      "button keeps content height: {}",
+      rects[0].1.height
+    );
   }
 
   #[test]

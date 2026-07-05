@@ -235,16 +235,6 @@ impl Promotion {
     entries
   }
 
-  /// Build the promotion plan for one function body with only
-  /// symbol candidates — the full ranking is [`Self::plan`].
-  pub fn analyze(
-    body: &[Insn],
-    classify: impl Fn(u32) -> LocalKind,
-    regs_safe: bool,
-  ) -> Self {
-    Self::plan(body, classify, regs_safe, &[], &[])
-  }
-
   /// Build the promotion plan for one function body.
   ///
   /// `classify` maps a `Store`'s `ty_id.0` to its register bank
@@ -601,7 +591,7 @@ mod tests {
   #[test]
   fn promotes_scalar_local() {
     let body = vec![store(10, SCALAR_TY), load_local(10)];
-    let plan = Promotion::analyze(&body, classify, true);
+    let plan = Promotion::plan(&body, classify, true, &[], &[]);
 
     assert_eq!(plan.reg_of(Symbol::new(10)), Some(PROMOTION_REGS[0]));
     assert_eq!(plan.used_count(), 1);
@@ -612,7 +602,7 @@ mod tests {
     // A struct/array local stored once must never promote —
     // its bytes live in memory, not a register.
     let body = vec![store(10, AGGREGATE_TY), load_local(10)];
-    let plan = Promotion::analyze(&body, classify, true);
+    let plan = Promotion::plan(&body, classify, true, &[], &[]);
 
     assert_eq!(plan.reg_of(Symbol::new(10)), None);
     assert!(plan.used_count() == 0);
@@ -624,7 +614,7 @@ mod tests {
     // if other stores look scalar — never promote a value
     // whose backing shape is sometimes memory.
     let body = vec![store(10, SCALAR_TY), store(10, AGGREGATE_TY)];
-    let plan = Promotion::analyze(&body, classify, true);
+    let plan = Promotion::plan(&body, classify, true, &[], &[]);
 
     assert_eq!(plan.reg_of(Symbol::new(10)), None);
   }
@@ -635,7 +625,7 @@ mod tests {
     // array op), promotion must be disabled entirely — a
     // clobbering helper would corrupt any promoted local.
     let body = vec![store(10, SCALAR_TY), load_local(10)];
-    let plan = Promotion::analyze(&body, classify, false);
+    let plan = Promotion::plan(&body, classify, false, &[], &[]);
 
     assert_eq!(plan.reg_of(Symbol::new(10)), None);
     assert_eq!(plan.used_count(), 0);
@@ -660,7 +650,7 @@ mod tests {
     body.push(load_local(20));
     body.push(Insn::Jump { target: 0 });
 
-    let plan = Promotion::analyze(&body, classify, true);
+    let plan = Promotion::plan(&body, classify, true, &[], &[]);
 
     // hot's loop access: weight 1 + 16 = 17, plus its store
     // (weight 1) = 18. cold: 1 store + 11 loads = 12. hot
@@ -679,7 +669,7 @@ mod tests {
     let body: Vec<Insn> =
       (0..count).map(|s| store(100 + s, SCALAR_TY)).collect();
 
-    let plan = Promotion::analyze(&body, classify, true);
+    let plan = Promotion::plan(&body, classify, true, &[], &[]);
 
     assert_eq!(plan.used_count(), PROMOTION_REGS.len());
 
@@ -721,7 +711,7 @@ mod tests {
   #[test]
   fn promotes_float_local() {
     let body = vec![store(10, FLOAT_TY), load_local(10)];
-    let plan = Promotion::analyze(&body, classify, true);
+    let plan = Promotion::plan(&body, classify, true, &[], &[]);
 
     assert_eq!(plan.freg_of(Symbol::new(10)), Some(PROMOTION_FREGS[0]));
     assert_eq!(plan.fp_used_count(), 1);
@@ -738,7 +728,7 @@ mod tests {
     let body: Vec<Insn> =
       (0..count).map(|s| store(100 + s, FLOAT_TY)).collect();
 
-    let plan = Promotion::analyze(&body, classify, true);
+    let plan = Promotion::plan(&body, classify, true, &[], &[]);
 
     assert_eq!(plan.fp_used_count(), PROMOTION_FREGS.len());
 
@@ -754,7 +744,7 @@ mod tests {
     // An int local and a float local in the same body claim
     // disjoint banks (x19 and d8), no collision.
     let body = vec![store(10, SCALAR_TY), store(20, FLOAT_TY)];
-    let plan = Promotion::analyze(&body, classify, true);
+    let plan = Promotion::plan(&body, classify, true, &[], &[]);
 
     assert_eq!(plan.reg_of(Symbol::new(10)), Some(PROMOTION_REGS[0]));
     assert_eq!(plan.freg_of(Symbol::new(20)), Some(PROMOTION_FREGS[0]));
@@ -766,7 +756,7 @@ mod tests {
     // as scratch). d8..d15 are never scratch, so a float local
     // still promotes.
     let body = vec![store(10, SCALAR_TY), store(20, FLOAT_TY)];
-    let plan = Promotion::analyze(&body, classify, false);
+    let plan = Promotion::plan(&body, classify, false, &[], &[]);
 
     assert_eq!(plan.reg_of(Symbol::new(10)), None);
     assert_eq!(plan.freg_of(Symbol::new(20)), Some(PROMOTION_FREGS[0]));

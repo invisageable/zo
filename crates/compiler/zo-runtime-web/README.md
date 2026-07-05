@@ -120,7 +120,7 @@ Output:
   <style>/* glassmorphism CSS */</style>
 </head>
 <body>
-  <div class="container-vertical" data-id="root">
+  <div data-id="root">
     <h1>Hello!</h1>
   </div>
   <script>/* bridge.js */</script>

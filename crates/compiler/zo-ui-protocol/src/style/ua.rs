@@ -12,6 +12,8 @@ use super::computed::{
   Display, Edges, FontFamily, Rgba, StylePatch, TextDecoration,
 };
 
+use std::fmt::Write;
+
 /// Convenience builder so the table below stays readable.
 const fn patch() -> StylePatch {
   StylePatch::EMPTY
@@ -127,6 +129,83 @@ pub const UA_SHEET: &[(&str, StylePatch)] = &[
     ..patch()
   }),
 ];
+
+/// Serialize the UA sheet to CSS for the web runtime. The browser
+/// then applies the SAME defaults the native Taffy solve reads from
+/// this table — one source of default look, rendered two ways. Only
+/// the fields the table populates are serialized; everything else
+/// keeps its CSS initial value (the page ships a zeroing reset).
+pub fn to_css() -> String {
+  let mut css = String::with_capacity(2048);
+
+  for (tag, patch) in UA_SHEET {
+    let mut props = String::new();
+
+    if let Some(display) = patch.display
+      && display == Display::Flex
+    {
+      props.push_str("display:flex;");
+    }
+
+    if let Some(margin) = patch.margin {
+      write_edges(&mut props, "margin", margin);
+    }
+
+    if let Some(padding) = patch.padding {
+      write_edges(&mut props, "padding", padding);
+    }
+
+    if let Some(size) = patch.font_size {
+      let _ = write!(props, "font-size:{size}px;");
+    }
+
+    if let Some(weight) = patch.font_weight {
+      let _ = write!(props, "font-weight:{weight};");
+    }
+
+    if let Some(family) = patch.font_family {
+      let stack = match family {
+        FontFamily::Sans => "system-ui,sans-serif",
+        FontFamily::Serif => "serif",
+        FontFamily::Mono => "ui-monospace,monospace",
+      };
+
+      let _ = write!(props, "font-family:{stack};");
+    }
+
+    if let Some(decoration) = patch.text_decoration {
+      let value = match decoration {
+        TextDecoration::None => "none",
+        TextDecoration::Underline => "underline",
+      };
+
+      let _ = write!(props, "text-decoration:{value};");
+    }
+
+    if let Some(color) = patch.color {
+      let Rgba { r, g, b, a } = color;
+      let _ = write!(props, "color:rgba({r},{g},{b},{});", a as f32 / 255.0);
+    }
+
+    if !props.is_empty() {
+      let _ = write!(css, "{tag}{{{props}}}");
+    }
+  }
+
+  css
+}
+
+/// One four-sided length property in CSS shorthand order.
+fn write_edges(out: &mut String, name: &str, edges: Edges) {
+  let Edges {
+    top,
+    right,
+    bottom,
+    left,
+  } = edges;
+
+  let _ = write!(out, "{name}:{top}px {right}px {bottom}px {left}px;");
+}
 
 /// Look up the UA patch for a tag name. Returns `None` for tags
 /// the sheet does not cover; the cascade then falls through to the

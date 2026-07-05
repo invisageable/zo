@@ -172,6 +172,9 @@ impl WebGen {
     out.push_str("<title>zo</title>");
     out.push_str("<style>");
     out.push_str(include_str!("../assets/default.css"));
+    // The UA sheet, serialized from the same table the native
+    // Taffy solve reads — web and native share one default look.
+    out.push_str(&zo_ui_protocol::style::ua::to_css());
     out.push_str("</style>");
     out.push_str("</head><body>");
     out.push_str(body);
