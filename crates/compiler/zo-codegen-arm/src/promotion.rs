@@ -100,6 +100,21 @@ pub struct ConstCandidate {
   pub kind: LocalKind,
 }
 
+/// An invariant struct-field pointer worth a register: a
+/// parameter-rooted array field that nothing in the body can
+/// move (no `FieldStore` to it, no push/realloc, no escape into
+/// a local or a call). Re-deriving it costs a load plus address
+/// arithmetic at every element access; the prologue loads it
+/// once instead.
+pub struct FieldPtrCandidate {
+  /// Body-relative index of one use, for loop weighting.
+  pub index: usize,
+  /// Root parameter index (< 8).
+  pub param: u32,
+  /// Field slot within the struct (8-byte units).
+  pub field: u32,
+}
+
 /// Per-function promotion plan: which scalar local symbols
 /// live in which callee-saved register, and the set of
 /// registers actually claimed (for prologue save / epilogue
@@ -124,6 +139,9 @@ pub struct Promotion {
   cmap: HashMap<u64, Register>,
   /// `f64 bits -> register` for promoted FP constants.
   fcmap: HashMap<u64, FpRegister>,
+  /// `(param index, field slot) -> register` for promoted
+  /// invariant field pointers.
+  fpmap: HashMap<(u32, u32), Register>,
 }
 
 impl Promotion {
@@ -200,72 +218,31 @@ impl Promotion {
     entries
   }
 
-  /// Assigns the promotion registers locals left unclaimed to
-  /// wide constants, ranked by loop-weighted use count. Runs
-  /// AFTER [`Self::analyze`] so locals keep priority. Only
-  /// candidates used inside a loop qualify — a straight-line
-  /// constant's one materialization is cheaper than the
-  /// prologue setup plus save/restore the claim costs.
-  pub fn assign_consts(
-    &mut self,
+  /// The promotion register holding the invariant field pointer
+  /// `(param, field)`, if promoted.
+  #[inline]
+  pub fn field_ptr_of(&self, param: u32, field: u32) -> Option<Register> {
+    self.fpmap.get(&(param, field)).copied()
+  }
+
+  /// The promoted field pointers as `((param, field), register)`
+  /// pairs — the prologue loads each exactly once.
+  pub fn field_ptr_entries(&self) -> Vec<((u32, u32), Register)> {
+    let mut entries: Vec<((u32, u32), Register)> =
+      self.fpmap.iter().map(|(key, reg)| (*key, *reg)).collect();
+
+    entries.sort_by_key(|(_, reg)| reg.index());
+    entries
+  }
+
+  /// Build the promotion plan for one function body with only
+  /// symbol candidates — the full ranking is [`Self::plan`].
+  pub fn analyze(
     body: &[Insn],
-    candidates: &[ConstCandidate],
+    classify: impl Fn(u32) -> LocalKind,
     regs_safe: bool,
-  ) {
-    if candidates.is_empty() {
-      return;
-    }
-
-    let loop_depth = compute_loop_depth(body);
-
-    // Score per (bits, bank); a constant qualifies once ANY of
-    // its uses sits inside a loop.
-    let mut score: HashMap<(u64, bool), u32> = HashMap::default();
-    let mut in_loop: HashMap<(u64, bool), bool> = HashMap::default();
-
-    for candidate in candidates {
-      let is_fp = candidate.kind == LocalKind::Float;
-      let key = (candidate.value, is_fp);
-      let depth = loop_depth.get(candidate.index).copied().unwrap_or(0);
-
-      *score.entry(key).or_insert(0) += 1 + LOOP_WEIGHT * depth;
-
-      if depth > 0 {
-        in_loop.insert(key, true);
-      }
-    }
-
-    let mut ranked: Vec<((u64, bool), u32)> = score
-      .into_iter()
-      .filter(|(key, _)| in_loop.get(key).copied().unwrap_or(false))
-      .collect();
-
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.0.cmp(&b.0.0)));
-
-    let gp_free: Vec<Register> = PROMOTION_REGS
-      .iter()
-      .filter(|reg| !self.used.contains(reg))
-      .copied()
-      .collect();
-    let fp_free: Vec<FpRegister> = PROMOTION_FREGS
-      .iter()
-      .filter(|reg| !self.fp_used.contains(reg))
-      .copied()
-      .collect();
-    let mut gp_free = gp_free.into_iter();
-    let mut fp_free = fp_free.into_iter();
-
-    for ((bits, is_fp), _) in ranked {
-      if is_fp {
-        if let Some(reg) = fp_free.next() {
-          self.fcmap.insert(bits, reg);
-          self.fp_used.push(reg);
-        }
-      } else if regs_safe && let Some(reg) = gp_free.next() {
-        self.cmap.insert(bits, reg);
-        self.used.push(reg);
-      }
-    }
+  ) -> Self {
+    Self::plan(body, classify, regs_safe, &[], &[])
   }
 
   /// Build the promotion plan for one function body.
@@ -285,10 +262,12 @@ impl Promotion {
   /// promotion claims those same registers. The FP bank d8..d15
   /// is never scratch, so the float plan is built regardless.
   /// See `ARM64Gen::body_clobbers_promotion_regs`.
-  pub fn analyze(
+  pub fn plan(
     body: &[Insn],
     classify: impl Fn(u32) -> LocalKind,
     regs_safe: bool,
+    consts: &[ConstCandidate],
+    field_ptrs: &[FieldPtrCandidate],
   ) -> Self {
     let loop_depth = compute_loop_depth(body);
 
@@ -378,61 +357,162 @@ impl Promotion {
       }
     }
 
-    let mut map = HashMap::default();
-    let mut used = Vec::new();
+    // --- two-tier ranking ---
+    //
+    // Tier 1: symbols, by loop-weighted score. Loop-carried
+    // state (counters, bounds, accumulators) sits on the
+    // condition/dependency chain — demoting a stored symbol
+    // puts a store+load on the critical path every iteration.
+    // Measured on n-body: letting hot column pointers outrank
+    // loop bounds regressed the kernel 11% — pointer loads
+    // pipeline under the FP math, bound reloads don't.
+    //
+    // Tier 2: wide constants and invariant field pointers
+    // compete for the LEFTOVER registers on equal loop-weighted
+    // terms. Both additionally require an in-loop use — their
+    // prologue setup plus save/restore must amortize. Ties
+    // break on (class, key) so assignment is deterministic
+    // across builds.
+    let mut gp_symbols: Vec<(u32, u64, u32)> = Vec::new();
+    let mut fp_symbols: Vec<(u32, u64, u32)> = Vec::new();
 
-    // GP plan: gated by `regs_safe`, since x19..x28 double as
-    // the aggregate-print / array-op scratch bank.
-    if regs_safe {
-      for (sym, &reg) in ranked(&kind, &score, LocalKind::GpScalar)
-        .iter()
-        .zip(&PROMOTION_REGS)
-      {
-        map.insert(*sym, reg);
-        used.push(reg);
+    for (sym, k) in &kind {
+      let sym_score = score.get(sym).copied().unwrap_or(0);
+      let entry = (sym_score, *sym as u64, *sym);
+
+      match k {
+        LocalKind::GpScalar => gp_symbols.push(entry),
+        LocalKind::Float => fp_symbols.push(entry),
+        LocalKind::Other => {}
       }
     }
 
-    let mut fmap = HashMap::default();
-    let mut fp_used = Vec::new();
+    let mut gp_claims: Vec<(u32, u8, u64, Claim)> = Vec::new();
+    let mut fp_claims: Vec<(u32, u8, u64, Claim)> = Vec::new();
 
-    // FP plan: always built — d8..d15 are never scratch.
-    for (sym, &reg) in ranked(&kind, &score, LocalKind::Float)
-      .iter()
-      .zip(&PROMOTION_FREGS)
-    {
-      fmap.insert(*sym, reg);
-      fp_used.push(reg);
+    let mut const_score: HashMap<(u64, bool), u32> = HashMap::default();
+    let mut const_in_loop: HashMap<(u64, bool), bool> = HashMap::default();
+
+    for candidate in consts {
+      let is_fp = candidate.kind == LocalKind::Float;
+      let key = (candidate.value, is_fp);
+      let depth = loop_depth.get(candidate.index).copied().unwrap_or(0);
+
+      *const_score.entry(key).or_insert(0) += 1 + LOOP_WEIGHT * depth;
+
+      if depth > 0 {
+        const_in_loop.insert(key, true);
+      }
     }
 
-    Self {
-      map,
-      used,
-      fmap,
-      fp_used,
-      cmap: HashMap::default(),
-      fcmap: HashMap::default(),
+    for ((bits, is_fp), const_total) in const_score {
+      if !const_in_loop.get(&(bits, is_fp)).copied().unwrap_or(false) {
+        continue;
+      }
+
+      let claim = (const_total, 1u8, bits, Claim::Const(bits));
+
+      if is_fp {
+        fp_claims.push(claim);
+      } else {
+        gp_claims.push(claim);
+      }
     }
+
+    let mut ptr_score: HashMap<(u32, u32), u32> = HashMap::default();
+    let mut ptr_in_loop: HashMap<(u32, u32), bool> = HashMap::default();
+
+    for candidate in field_ptrs {
+      let key = (candidate.param, candidate.field);
+      let depth = loop_depth.get(candidate.index).copied().unwrap_or(0);
+
+      *ptr_score.entry(key).or_insert(0) += 1 + LOOP_WEIGHT * depth;
+
+      if depth > 0 {
+        ptr_in_loop.insert(key, true);
+      }
+    }
+
+    for ((param, field), ptr_total) in ptr_score {
+      if !ptr_in_loop.get(&(param, field)).copied().unwrap_or(false) {
+        continue;
+      }
+
+      gp_claims.push((
+        ptr_total,
+        2u8,
+        (u64::from(param) << 32) | u64::from(field),
+        Claim::FieldPtr(param, field),
+      ));
+    }
+
+    let symbol_order = |a: &(u32, u64, u32), b: &(u32, u64, u32)| {
+      b.0.cmp(&a.0).then(a.1.cmp(&b.1))
+    };
+    let claim_order = |a: &(u32, u8, u64, Claim), b: &(u32, u8, u64, Claim)| {
+      b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
+    };
+
+    gp_symbols.sort_by(symbol_order);
+    fp_symbols.sort_by(symbol_order);
+    gp_claims.sort_by(claim_order);
+    fp_claims.sort_by(claim_order);
+
+    let mut plan = Self::default();
+
+    // GP bank: gated by `regs_safe`, since x19..x28 double as
+    // the aggregate-print / array-op scratch bank.
+    if regs_safe {
+      let mut regs = PROMOTION_REGS.iter();
+
+      for ((_, _, sym), &reg) in gp_symbols.iter().zip(regs.by_ref()) {
+        plan.map.insert(*sym, reg);
+        plan.used.push(reg);
+      }
+
+      for ((_, _, _, claim), &reg) in gp_claims.iter().zip(regs) {
+        match claim {
+          Claim::Const(bits) => {
+            plan.cmap.insert(*bits, reg);
+          }
+          Claim::FieldPtr(param, field) => {
+            plan.fpmap.insert((*param, *field), reg);
+          }
+        }
+
+        plan.used.push(reg);
+      }
+    }
+
+    // FP bank: always built — d8..d15 are never scratch.
+    let mut fregs = PROMOTION_FREGS.iter();
+
+    for ((_, _, sym), &reg) in fp_symbols.iter().zip(fregs.by_ref()) {
+      plan.fmap.insert(*sym, reg);
+      plan.fp_used.push(reg);
+    }
+
+    for ((_, _, _, claim), &reg) in fp_claims.iter().zip(fregs) {
+      match claim {
+        Claim::Const(bits) => {
+          plan.fcmap.insert(*bits, reg);
+        }
+        Claim::FieldPtr(..) => unreachable!("field pointers are GP"),
+      }
+
+      plan.fp_used.push(reg);
+    }
+
+    plan
   }
 }
 
-/// Store-target symbols of `want` kind, highest loop-weighted
-/// score first; ties break on symbol id for a deterministic
-/// assignment across builds. A pure-load symbol has no kind
-/// entry and is never a candidate.
-fn ranked(
-  kind: &HashMap<u32, LocalKind>,
-  score: &HashMap<u32, u32>,
-  want: LocalKind,
-) -> Vec<u32> {
-  let mut candidates = kind
-    .iter()
-    .filter(|(_, k)| **k == want)
-    .map(|(sym, _)| (*sym, score.get(sym).copied().unwrap_or(0)))
-    .collect::<Vec<_>>();
-
-  candidates.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-  candidates.into_iter().map(|(sym, _)| sym).collect()
+/// One tier-2 entrant competing for leftover registers.
+enum Claim {
+  /// A wide constant's bit pattern.
+  Const(u64),
+  /// An invariant `(param, field)` array pointer.
+  FieldPtr(u32, u32),
 }
 
 /// Loop-nesting depth at each instruction index.

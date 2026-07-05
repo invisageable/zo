@@ -1,7 +1,9 @@
 pub(crate) mod template;
 
 use crate::magic::{signed_magic, unsigned_magic};
-use crate::promotion::{ConstCandidate, LocalKind, Promotion};
+use crate::promotion::{
+  ConstCandidate, FieldPtrCandidate, LocalKind, Promotion,
+};
 
 use zo_buffer::Buffer;
 use zo_codegen_backend::{Artifact, MachoLinkObject, Webviewing};
@@ -777,6 +779,10 @@ pub struct ARM64Gen<'a> {
   /// Per-function use count per ValueId — the single-use test
   /// behind compare/branch fusion. Rebuilt by `enter_function`.
   value_use_counts: HashMap<u32, u32>,
+  /// ValueIds produced by `Load { Param(k) }` → k. Lets the
+  /// `TupleIndex` arm recognize a parameter-rooted field read
+  /// and alias it to its promoted field-pointer register.
+  param_root_vids: HashMap<u32, u32>,
   /// Inline-storage `[N]T` variables: name → SP-relative
   /// offset of the array block's first byte. The block
   /// holds `[len:8][cap:8][e0:8]...[eN:8]`. `Insn::Store`
@@ -1206,6 +1212,7 @@ impl<'a> ARM64Gen<'a> {
       param_promo_fp_reg: HashMap::default(),
       fused_branch_cond: None,
       value_use_counts: HashMap::default(),
+      param_root_vids: HashMap::default(),
       array_var_blocks: HashMap::default(),
       param_slots: HashMap::default(),
       param_sym_slots: HashMap::default(),
@@ -1609,6 +1616,7 @@ impl<'a> ARM64Gen<'a> {
     self.param_promo_fp_reg.clear();
     self.fused_branch_cond = None;
     self.value_use_counts.clear();
+    self.param_root_vids.clear();
     self.array_var_blocks.clear();
     self.next_mut_slot = 0;
     self.next_struct_slot = 0;
@@ -1685,7 +1693,7 @@ impl<'a> ARM64Gen<'a> {
     let view = self.type_view;
     let regs_safe = !self.body_clobbers_promotion_regs(body);
 
-    let mut promotion = Promotion::analyze(
+    Promotion::plan(
       body,
       |ty_id| match view {
         Some(view) => match resolve_ty(view.tys, TyId(ty_id)) {
@@ -1698,10 +1706,131 @@ impl<'a> ARM64Gen<'a> {
         None => LocalKind::Other,
       },
       regs_safe,
-    );
+      &Self::const_candidates(body),
+      &self.field_ptr_candidates(body),
+    )
+  }
 
-    promotion.assign_consts(body, &Self::const_candidates(body), regs_safe);
-    promotion
+  /// Invariant field-pointer candidates: array-typed fields read
+  /// off parameter-rooted structs, provided nothing in the body
+  /// can move the buffer or leak the pointer. The analysis is a
+  /// whitelist — a field pointer's only blessed consumers are
+  /// the array slots of `ArrayIndex` / `ArrayStore` / `ArrayLen`
+  /// (element traffic never moves the buffer), and a root's only
+  /// blessed consumer is `TupleIndex`. ANY other use — a store
+  /// into a local, a call argument, a push that reallocates —
+  /// kills the candidate, so aliases the scan can't follow are
+  /// impossible by construction.
+  fn field_ptr_candidates(&self, body: &[Insn]) -> Vec<FieldPtrCandidate> {
+    let Some(view) = self.type_view else {
+      return Vec::new();
+    };
+
+    let param_syms: Vec<u32> = match body.first() {
+      Some(Insn::FunDef { params, .. }) => {
+        params.iter().map(|(sym, _)| sym.as_u32()).collect()
+      }
+      _ => return Vec::new(),
+    };
+
+    // vid → root param index / vid → (param, field).
+    let mut roots: HashMap<u32, u32> = HashMap::default();
+    let mut field_vids: HashMap<u32, (u32, u32)> = HashMap::default();
+    let mut candidates: Vec<FieldPtrCandidate> = Vec::new();
+    // Killed (param, field) pairs; param u32::MAX in a pair is
+    // unused — whole-param kills use `killed_params`.
+    let mut killed_fields: HashSet<(u32, u32)> = HashSet::default();
+    let mut killed_params: HashSet<u32> = HashSet::default();
+
+    for (index, insn) in body.iter().enumerate() {
+      match insn {
+        Insn::Load {
+          dst,
+          src: LoadSource::Param(k),
+          ..
+        } if (*k as usize) < MAX_REG_ARGS => {
+          roots.insert(dst.0, *k);
+        }
+        Insn::TupleIndex {
+          dst,
+          tuple,
+          index: field,
+          ty_id,
+        } => {
+          if let Some(&param) = roots.get(&tuple.0) {
+            if matches!(resolve_ty(view.tys, *ty_id), Ty::Array(_)) {
+              let field = *field as u32;
+
+              field_vids.insert(dst.0, (param, field));
+              candidates.push(FieldPtrCandidate {
+                index,
+                param,
+                field,
+              });
+            }
+          }
+          // A root use inside TupleIndex is blessed by the
+          // whitelist sweep below; field-vids used as a tuple
+          // base are not, and the sweep kills them.
+        }
+        // A write to a parameter's field slot changes the very
+        // pointer a candidate caches.
+        Insn::FieldStore {
+          base, index: field, ..
+        } => {
+          if let Some(&param) = roots.get(&base.0) {
+            killed_fields.insert((param, *field as u32));
+          }
+        }
+        // Rebinding the parameter symbol invalidates every
+        // field read through it.
+        Insn::Store { name, .. } => {
+          if let Some(pos) =
+            param_syms.iter().position(|sym| *sym == name.as_u32())
+          {
+            killed_params.insert(pos as u32);
+          }
+        }
+        _ => {}
+      }
+
+      // Whitelist sweep: any use of a root outside `TupleIndex`
+      // kills the whole parameter; any use of a field pointer
+      // outside the array slot of index/store/len kills that
+      // field. `ArrayPush`'s array operand is NOT blessed — a
+      // push can reallocate and move the buffer.
+      let blessed_root_use = matches!(insn, Insn::TupleIndex { .. });
+      let blessed_array_vid = match insn {
+        Insn::ArrayIndex { array, .. }
+        | Insn::ArrayStore { array, .. }
+        | Insn::ArrayLen { array, .. } => Some(array.0),
+        _ => None,
+      };
+
+      zo_liveness::visit_uses(insn, |use_vid| {
+        if use_vid.0 == u32::MAX {
+          return;
+        }
+
+        if let Some(&param) = roots.get(&use_vid.0)
+          && !blessed_root_use
+        {
+          killed_params.insert(param);
+        }
+
+        if let Some(&key) = field_vids.get(&use_vid.0)
+          && blessed_array_vid != Some(use_vid.0)
+        {
+          killed_fields.insert(key);
+        }
+      });
+    }
+
+    candidates.retain(|c| {
+      !killed_params.contains(&c.param)
+        && !killed_fields.contains(&(c.param, c.field))
+    });
+    candidates
   }
 
   /// Wide constants in `body` worth a promotion register: the
@@ -3857,6 +3986,20 @@ impl<'a> ARM64Gen<'a> {
             self.param_sym_slots.insert(sym.as_u32(), (off, is_fp));
           }
 
+          // Promoted invariant field pointers load exactly once,
+          // straight off the incoming argument registers — the
+          // param loop above spills but never clobbers x0..x7,
+          // and the analysis guarantees nothing in the body can
+          // move these buffers. Every parameter-rooted
+          // `TupleIndex` on a promoted field aliases to the
+          // register; the per-access field load disappears.
+          for ((param, field), reg) in self.promotion.field_ptr_entries() {
+            let base = Register::new(param as u8);
+            let off = (field * STACK_SLOT_SIZE) as i16;
+
+            self.emitter.emit_ldr(reg, base, off);
+          }
+
           // Once main's prologue has stored its params,
           // call `zo_state_init` so reactive `mut` writes
           // (the program's first user-visible action) see
@@ -4040,6 +4183,8 @@ impl<'a> ARM64Gen<'a> {
           }
         }
         LoadSource::Param(idx) => {
+          self.param_root_vids.insert(dst.0, *idx);
+
           // Promoted `mut` parameter: its live value is in the
           // callee-saved register the `Store` writes, not the
           // home slot. Bind this read to that register so the
@@ -6266,6 +6411,17 @@ impl<'a> ARM64Gen<'a> {
             *index,
             dst_reg,
           );
+
+          return;
+        }
+
+        // A parameter-rooted read of a promoted invariant field:
+        // the pointer already sits in its callee-saved register —
+        // alias the value to it, emit nothing.
+        if let Some(&param) = self.param_root_vids.get(&tuple.0)
+          && let Some(reg) = self.promotion.field_ptr_of(param, *index)
+        {
+          self.promo_value_reg.insert(dst.0, reg);
 
           return;
         }
