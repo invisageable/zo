@@ -130,6 +130,16 @@ pub const UA_SHEET: &[(&str, StylePatch)] = &[
   }),
 ];
 
+/// Whether a tag is inline-level (CSS `display: inline |
+/// inline-block` for the subset zo models). Drives BOTH the native
+/// row-vs-column flow emulation and the web serialization of flex
+/// containers — an inline-level flex container must emit
+/// `inline-flex`, since plain `flex` is block-level and would stack
+/// each element on its own line.
+pub fn is_inline_level(tag: &str) -> bool {
+  matches!(tag, "span" | "button" | "input" | "textarea" | "img")
+}
+
 /// Serialize the UA sheet to CSS for the web runtime. The browser
 /// then applies the SAME defaults the native Taffy solve reads from
 /// this table — one source of default look, rendered two ways. Only
@@ -144,7 +154,11 @@ pub fn to_css() -> String {
     if let Some(display) = patch.display
       && display == Display::Flex
     {
-      props.push_str("display:flex;");
+      if is_inline_level(tag) {
+        props.push_str("display:inline-flex;");
+      } else {
+        props.push_str("display:flex;");
+      }
     }
 
     if let Some(margin) = patch.margin {

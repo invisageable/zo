@@ -14,8 +14,8 @@
 //! styling applies on every runtime (native + web), not the web alone.
 
 use super::computed::{
-  Align, Display, Edges, FlexDirection, FlexWrap, GlassStyle, Justify,
-  Material, Rgba, Shadow, Size, StylePatch,
+  Align, AlignSelf, Display, Edges, FlexDirection, FlexWrap, GlassStyle,
+  Justify, Material, Rgba, Shadow, Size, StylePatch,
 };
 
 /// A parsed stylesheet: per-selector rules plus the image catalog
@@ -242,7 +242,16 @@ fn apply_declaration(patch: &mut StylePatch, name: &str, value: &str) {
     "flex-direction" => patch.flex_direction = parse_flex_direction(value),
     "justify-content" => patch.justify_content = parse_justify(value),
     "align-items" => patch.align_items = parse_align(value),
-    "gap" => patch.gap = parse_length(value),
+    "align-self" => patch.align_self = parse_align_self(value),
+    // The `gap` shorthand sets both axes at once, like CSS.
+    "gap" => {
+      let length = parse_length(value);
+
+      patch.row_gap = length;
+      patch.column_gap = length;
+    }
+    "row-gap" => patch.row_gap = parse_length(value),
+    "column-gap" => patch.column_gap = parse_length(value),
     "font-size" => patch.font_size = parse_length(value),
     "font-weight" => patch.font_weight = parse_weight(value),
     "width" => patch.width = parse_size(value),
@@ -471,6 +480,19 @@ fn parse_justify(value: &str) -> Option<Justify> {
     "center" => Justify::Center,
     "end" | "flex-end" => Justify::End,
     "space-between" => Justify::SpaceBetween,
+    "space-around" => Justify::SpaceAround,
+    "space-evenly" => Justify::SpaceEvenly,
+    _ => return None,
+  })
+}
+
+fn parse_align_self(value: &str) -> Option<AlignSelf> {
+  Some(match value {
+    "auto" => AlignSelf::Auto,
+    "stretch" => AlignSelf::Stretch,
+    "start" | "flex-start" => AlignSelf::Start,
+    "center" => AlignSelf::Center,
+    "end" | "flex-end" => AlignSelf::End,
     _ => return None,
   })
 }
@@ -682,7 +704,8 @@ mod tests {
     assert_eq!(patch.flex_direction, Some(FlexDirection::Column));
     assert_eq!(patch.justify_content, Some(Justify::SpaceBetween));
     assert_eq!(patch.align_items, Some(Align::Center));
-    assert_eq!(patch.gap, Some(12.0));
+    assert_eq!(patch.row_gap, Some(12.0));
+    assert_eq!(patch.column_gap, Some(12.0));
   }
 
   #[test]

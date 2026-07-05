@@ -36,6 +36,8 @@ pub enum Justify {
   Center,
   End,
   SpaceBetween,
+  SpaceAround,
+  SpaceEvenly,
 }
 
 /// Cross-axis alignment of flex children (`align-items`). `Stretch`
@@ -43,6 +45,18 @@ pub enum Justify {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub enum Align {
   #[default]
+  Stretch,
+  Start,
+  Center,
+  End,
+}
+
+/// Per-child cross-axis override (`align-self`). `Auto` defers to
+/// the parent's `align-items` — the CSS initial value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub enum AlignSelf {
+  #[default]
+  Auto,
   Stretch,
   Start,
   Center,
@@ -225,7 +239,13 @@ pub struct ComputedStyle {
   pub flex_direction: FlexDirection,
   pub justify_content: Justify,
   pub align_items: Align,
-  pub gap: f32,
+  /// Per-child cross-axis override; `Auto` defers to the parent.
+  pub align_self: AlignSelf,
+  /// Gap between flex lines (the cross axis). The CSS `gap`
+  /// shorthand sets both gaps at once.
+  pub row_gap: f32,
+  /// Gap between items on the main axis.
+  pub column_gap: f32,
   pub flex_wrap: FlexWrap,
   pub flex_grow: f32,
   pub flex_shrink: f32,
@@ -277,7 +297,9 @@ impl ComputedStyle {
     flex_direction: FlexDirection::Row,
     justify_content: Justify::Start,
     align_items: Align::Stretch,
-    gap: 0.0,
+    align_self: AlignSelf::Auto,
+    row_gap: 0.0,
+    column_gap: 0.0,
     flex_wrap: FlexWrap::NoWrap,
     flex_grow: 0.0,
     flex_shrink: 1.0,
@@ -342,7 +364,9 @@ pub struct StylePatch {
   pub flex_direction: Option<FlexDirection>,
   pub justify_content: Option<Justify>,
   pub align_items: Option<Align>,
-  pub gap: Option<f32>,
+  pub align_self: Option<AlignSelf>,
+  pub row_gap: Option<f32>,
+  pub column_gap: Option<f32>,
   pub flex_wrap: Option<FlexWrap>,
   pub flex_grow: Option<f32>,
   pub flex_shrink: Option<f32>,
@@ -382,7 +406,9 @@ impl StylePatch {
     flex_direction: None,
     justify_content: None,
     align_items: None,
-    gap: None,
+    align_self: None,
+    row_gap: None,
+    column_gap: None,
     flex_wrap: None,
     flex_grow: None,
     flex_shrink: None,
@@ -437,8 +463,14 @@ impl StylePatch {
     if other.align_items.is_some() {
       self.align_items = other.align_items;
     }
-    if other.gap.is_some() {
-      self.gap = other.gap;
+    if other.align_self.is_some() {
+      self.align_self = other.align_self;
+    }
+    if other.row_gap.is_some() {
+      self.row_gap = other.row_gap;
+    }
+    if other.column_gap.is_some() {
+      self.column_gap = other.column_gap;
     }
     if other.font_family.is_some() {
       self.font_family = other.font_family;
@@ -538,8 +570,14 @@ impl StylePatch {
     if let Some(v) = self.align_items {
       base.align_items = v;
     }
-    if let Some(v) = self.gap {
-      base.gap = v;
+    if let Some(v) = self.align_self {
+      base.align_self = v;
+    }
+    if let Some(v) = self.row_gap {
+      base.row_gap = v;
+    }
+    if let Some(v) = self.column_gap {
+      base.column_gap = v;
     }
     if let Some(v) = self.font_family {
       base.font_family = v;

@@ -16,8 +16,8 @@ use crate::aot::MovedItems;
 use crate::reactive::DirtyCommands;
 
 use zo_ui_protocol::style::{
-  Align, ComputedStyle, Display, Edges, FlexDirection, FlexWrap, Justify,
-  Material, Size, StylePatch, cascade, css,
+  Align, AlignSelf, ComputedStyle, Display, Edges, FlexDirection, FlexWrap,
+  Justify, Material, Size, StylePatch, cascade, css,
 };
 use zo_ui_protocol::{Attr, ElementTag, UiCommand};
 
@@ -1041,6 +1041,13 @@ impl Builder {
       // Padding is folded into the text measure, so the leaf's own box
       // padding stays zero — setting both would double-count it.
       margin: edges_to_margin(&style),
+      align_self: match style.align_self {
+        AlignSelf::Auto => None,
+        AlignSelf::Stretch => Some(AlignItems::Stretch),
+        AlignSelf::Start => Some(AlignItems::Start),
+        AlignSelf::Center => Some(AlignItems::Center),
+        AlignSelf::End => Some(AlignItems::End),
+      },
       size: size.unwrap_or(TaffySize {
         width: Dimension::auto(),
         height: Dimension::auto(),
@@ -1277,7 +1284,17 @@ fn to_taffy(
         _ => AlignItems::Stretch,
       }
     }),
-    gap: length(style.gap),
+    gap: TaffySize {
+      width: length(style.column_gap),
+      height: length(style.row_gap),
+    },
+    align_self: match style.align_self {
+      AlignSelf::Auto => None,
+      AlignSelf::Stretch => Some(AlignItems::Stretch),
+      AlignSelf::Start => Some(AlignItems::Start),
+      AlignSelf::Center => Some(AlignItems::Center),
+      AlignSelf::End => Some(AlignItems::End),
+    },
     size: to_size(style.width, style.height),
     max_size: to_size(style.max_width, style.max_height),
     aspect_ratio: (style.aspect_ratio > 0.0).then_some(style.aspect_ratio),
@@ -1428,14 +1445,7 @@ fn children_are_inline_flow(cmds: &[UiCommand], start: usize) -> bool {
 /// Tags treated as inline flow at the parent-layout level — CSS
 /// `display: inline | inline-block` for the subset zo models.
 fn is_inline_flow_tag(tag: &ElementTag) -> bool {
-  matches!(
-    tag,
-    ElementTag::Span
-      | ElementTag::Button
-      | ElementTag::Input
-      | ElementTag::Textarea
-      | ElementTag::Img
-  )
+  zo_ui_protocol::style::ua::is_inline_level(tag.as_str())
 }
 
 /// Concatenate the direct `Text` children starting at `start`, up to
@@ -1549,6 +1559,8 @@ fn to_justify(justify: Justify) -> JustifyContent {
     Justify::Center => JustifyContent::Center,
     Justify::End => JustifyContent::End,
     Justify::SpaceBetween => JustifyContent::SpaceBetween,
+    Justify::SpaceAround => JustifyContent::SpaceAround,
+    Justify::SpaceEvenly => JustifyContent::SpaceEvenly,
   }
 }
 
@@ -1615,6 +1627,14 @@ mod tests {
     UiCommand::Element {
       tag,
       attrs: Vec::new(),
+      self_closing: false,
+    }
+  }
+
+  fn element_with(tag: ElementTag, attrs: Vec<Attr>) -> UiCommand {
+    UiCommand::Element {
+      tag,
+      attrs,
       self_closing: false,
     }
   }
@@ -1747,6 +1767,102 @@ mod tests {
     let author = resolve_author(&rules, "div", &attrs).unwrap();
 
     assert!(matches!(author.material, Some(Material::Glass(_))));
+  }
+
+  #[test]
+  fn space_evenly_and_gaps_distribute_the_row() {
+    // `space-evenly` on an explicit flex body spreads the three
+    // children with equal gaps including the edges; `column-gap`
+    // adds main-axis spacing on top.
+    let cmds = vec![
+      UiCommand::StyleSheet {
+        css: "body { display: flex; justify-content: space-evenly; }".into(),
+        scope: zo_ui_protocol::StyleScope::Global,
+        scope_hash: None,
+      },
+      element(ElementTag::Button),
+      text("-"),
+      UiCommand::EndElement,
+      element(ElementTag::Button),
+      text("+"),
+      UiCommand::EndElement,
+    ];
+
+    let mut tree = LayoutTree::build(&cmds);
+    let rects = tree.solve((320.0, 480.0));
+
+    assert_eq!(rects.len(), 2, "two buttons placed");
+
+    // Body's UA margin (8px) is root padding; evenly spacing
+    // distributes within the content box.
+    let left_edge = rects[0].1.x - 8.0;
+    let between = rects[1].1.x - (rects[0].1.x + rects[0].1.width);
+    let right_edge = (320.0 - 8.0) - (rects[1].1.x + rects[1].1.width);
+
+    // 1.5px tolerance: the solver rounds the thirds to whole
+    // pixels (e.g. 87/86/87 across a 304px content box).
+    assert!(
+      (left_edge - between).abs() <= 1.5 && (between - right_edge).abs() <= 1.5,
+      "evenly spaced: {left_edge} {between} {right_edge}"
+    );
+  }
+
+  #[test]
+  fn column_gap_spaces_a_row() {
+    let cmds = vec![
+      UiCommand::StyleSheet {
+        css: "body { column-gap: 24px; }".into(),
+        scope: zo_ui_protocol::StyleScope::Global,
+        scope_hash: None,
+      },
+      element(ElementTag::Button),
+      text("-"),
+      UiCommand::EndElement,
+      element(ElementTag::Button),
+      text("+"),
+      UiCommand::EndElement,
+    ];
+
+    let mut tree = LayoutTree::build(&cmds);
+    let rects = tree.solve((320.0, 480.0));
+    let between = rects[1].1.x - (rects[0].1.x + rects[0].1.width);
+
+    assert!(
+      (between - 24.0).abs() < 1.0,
+      "column-gap spaces the row: {between}"
+    );
+  }
+
+  #[test]
+  fn align_self_overrides_the_parent_cross_axis() {
+    // The parent stretches its block children; one child opts out
+    // with `align-self: start` and keeps its content width.
+    let cmds = vec![
+      UiCommand::StyleSheet {
+        css: "p.free { align-self: start; }".into(),
+        scope: zo_ui_protocol::StyleScope::Global,
+        scope_hash: None,
+      },
+      element(ElementTag::Div),
+      element(ElementTag::P),
+      text("stretched"),
+      UiCommand::EndElement,
+      element_with(ElementTag::P, vec![Attr::parse_prop("class", "free")]),
+      text("free"),
+      UiCommand::EndElement,
+      UiCommand::EndElement,
+    ];
+
+    let mut tree = LayoutTree::build(&cmds);
+    let rects = tree.solve((320.0, 480.0));
+
+    assert_eq!(rects.len(), 2, "both paragraphs placed");
+    assert!(
+      rects[1].1.width < rects[0].1.width,
+      "align-self:start child keeps content width: {} vs {}",
+      rects[1].1.width,
+      rects[0].1.width
+    );
   }
 
   #[test]
