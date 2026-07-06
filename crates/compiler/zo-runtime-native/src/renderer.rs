@@ -162,12 +162,22 @@ impl Renderer {
           .entry(rects[i].0)
           .or_insert(egui::Vec2::ZERO);
 
-        entry.x =
-          (entry.x - wheel.x).clamp(0.0, (content_w - rect.width).max(0.0));
-        entry.y =
-          (entry.y - wheel.y).clamp(0.0, (content_h - rect.height).max(0.0));
+        // Whole-point offsets: fractional smooth-scroll deltas
+        // would land every translated rect off the pixel grid —
+        // egui's `show_unaligned` debug paints orange edges on
+        // those, and text shimmers.
+        entry.x = (entry.x - wheel.x)
+          .clamp(0.0, (content_w - rect.width).max(0.0))
+          .round();
+        entry.y = (entry.y - wheel.y)
+          .clamp(0.0, (content_h - rect.height).max(0.0))
+          .round();
       }
     }
+
+    let debug_ids = std::env::var_os("ZO_DEBUG_IDS").is_some();
+    let mut seen_ids: HashMap<egui::Id, (usize, egui::Rect)> =
+      HashMap::default();
 
     for (i, (idx, rect)) in rects.iter().enumerate() {
       let placement = egui::Rect::from_min_size(
@@ -175,13 +185,14 @@ impl Renderer {
         egui::vec2(rect.width, rect.height),
       );
 
-      // Clipped out entirely: skip the widget — it can neither
-      // paint nor receive input.
-      if let Some(clip) = clips[i]
-        && !clip.intersects(placement)
-      {
-        continue;
-      }
+      // Fully-clipped placements still PLACE (their paint and
+      // interaction are clipped away): egui's debug pass warns —
+      // a bare red rect, `warn_if_rect_changes_id` — when a rect
+      // reappears under a new id while the old id vanished, and
+      // scrolling by a row pitch does exactly that if off-screen
+      // rows are culled. Keeping every id alive satisfies the
+      // "widgets merely shifted" heuristic. Virtualize when lists
+      // get big enough to care.
 
       // Interaction states resolve at paint time: immediate mode
       // re-runs this every frame, so overlaying the matching state
@@ -197,25 +208,46 @@ impl Renderer {
         &interactions[i],
       );
 
-      // Constrain painting and interaction to the scroll/clip
-      // chain; restore the caller's clip after the widget.
-      let saved_clip = ui.clip_rect();
+      // Every placement gets an explicit id scope keyed by its
+      // COMMAND index: egui's auto-ids follow per-frame placement
+      // order, and scroll culling changes that order between
+      // frames — without the scope, every widget after a culled
+      // row shifts identity and egui flags the clash (red debug
+      // rect). The child scope also carries the clip: painting
+      // and interaction constrain to the scroll chain, and the
+      // caller's clip is untouched outside the scope.
+      let scope = ui.push_id(("zo-cmd", *idx), |ui| {
+        if let Some(clip) = clips[i] {
+          let narrowed = clip.intersect(ui.clip_rect());
 
-      if let Some(clip) = clips[i] {
-        ui.set_clip_rect(clip.intersect(saved_clip));
-      }
+          ui.set_clip_rect(narrowed);
+        }
 
-      self.put_command(
-        ui,
-        &commands,
-        *idx,
-        placement,
-        &effective_style,
-        &effective_author,
-      );
+        self.put_command(
+          ui,
+          &commands,
+          *idx,
+          placement,
+          &effective_style,
+          &effective_author,
+        );
+      });
 
-      if clips[i].is_some() {
-        ui.set_clip_rect(saved_clip);
+      // `ZO_DEBUG_IDS=1` mirrors egui's id-clash rule on OUR side
+      // and names both parties (egui only paints the second): the
+      // per-placement scope id must be unique per pass; a repeat
+      // with a different rect is exactly the red-rect condition.
+      if debug_ids {
+        let scope_id = scope.response.id;
+
+        if let Some((prev_idx, prev_rect)) =
+          seen_ids.insert(scope_id, (*idx, placement))
+        {
+          eprintln!(
+            "zo-debug-ids: scope {scope_id:?} reused — cmd {prev_idx} \
+             at {prev_rect:?} vs cmd {idx} at {placement:?}",
+          );
+        }
       }
     }
   }
