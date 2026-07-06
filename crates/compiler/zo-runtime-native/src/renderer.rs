@@ -7,7 +7,7 @@ use zo_runtime_render::layout::InteractionAuthors;
 use zo_runtime_render::layout::{LayoutTree, collapse_text};
 use zo_runtime_render::render::{EventId, EventPayload, Render, WidgetId};
 use zo_ui_protocol::style::{
-  ComputedStyle, FontFamily, Rgba, StylePatch, cascade,
+  ComputedStyle, FontFamily, Overflow, Rgba, StylePatch, cascade,
 };
 use zo_ui_protocol::{Attr, ElementTag, EventKind, UiCommand};
 
@@ -55,6 +55,11 @@ pub struct Renderer {
   /// Async image loader — decodes on a worker thread,
   /// uploads textures to the GPU on the main thread.
   image_loader: ImageLoader,
+  /// Scroll offset per scroll container, keyed by the container's
+  /// COMMAND index (stable across frames for a static structure).
+  /// The renderer owns scrolling — no egui `ScrollArea` — so every
+  /// target consuming the shared solve stays pixel-identical.
+  scroll_offsets: HashMap<usize, egui::Vec2>,
 }
 
 impl Renderer {
@@ -64,6 +69,7 @@ impl Renderer {
       state: UiState::default(),
       pending_commands: ThinVec::new(),
       image_loader: ImageLoader::new(),
+      scroll_offsets: HashMap::default(),
     }
   }
 
@@ -88,12 +94,94 @@ impl Renderer {
     let authors = tree.authors();
     let interactions = tree.interactions();
     let origin = ui.min_rect().min;
+    let scroll_ancestors = tree.scroll_ancestors();
+    let content_sizes = tree.content_sizes();
+
+    // --- scrolling, pass 1: fold each placement's ancestor-chain
+    // translation and clip. Ancestors precede descendants in
+    // placement order, so one forward pass suffices.
+    let mut translations = vec![egui::Vec2::ZERO; rects.len()];
+    let mut clips: Vec<Option<egui::Rect>> = vec![None; rects.len()];
+
+    for i in 0..rects.len() {
+      let Some(ancestor) = scroll_ancestors[i] else {
+        continue;
+      };
+
+      let offset = self
+        .scroll_offsets
+        .get(&rects[ancestor].0)
+        .copied()
+        .unwrap_or(egui::Vec2::ZERO);
+
+      translations[i] = translations[ancestor] - offset;
+
+      let a = rects[ancestor].1;
+      let a_rect = egui::Rect::from_min_size(
+        origin + egui::vec2(a.x, a.y) + translations[ancestor],
+        egui::vec2(a.width, a.height),
+      );
+
+      clips[i] = Some(match clips[ancestor] {
+        Some(clip) => clip.intersect(a_rect),
+        None => a_rect,
+      });
+    }
+
+    // --- scrolling, pass 2: wheel input over a scroll container
+    // adjusts its offset, clamped to the content overhang. `Hidden`
+    // clips but never scrolls, so only Scroll/Auto listen.
+    let wheel = ui.input(|input| input.smooth_scroll_delta);
+
+    if wheel != egui::Vec2::ZERO {
+      // Innermost hovered container wins: descendants come after
+      // ancestors in placement order, so the LAST hovered hit is
+      // the deepest.
+      let mut target: Option<usize> = None;
+
+      for (i, (_, rect)) in rects.iter().enumerate() {
+        if !matches!(styles[i].overflow, Overflow::Scroll | Overflow::Auto) {
+          continue;
+        }
+
+        let container = egui::Rect::from_min_size(
+          origin + egui::vec2(rect.x, rect.y) + translations[i],
+          egui::vec2(rect.width, rect.height),
+        );
+
+        if ui.rect_contains_pointer(container) {
+          target = Some(i);
+        }
+      }
+
+      if let Some(i) = target {
+        let (_, rect) = rects[i];
+        let (content_w, content_h) = content_sizes[i];
+        let entry = self
+          .scroll_offsets
+          .entry(rects[i].0)
+          .or_insert(egui::Vec2::ZERO);
+
+        entry.x =
+          (entry.x - wheel.x).clamp(0.0, (content_w - rect.width).max(0.0));
+        entry.y =
+          (entry.y - wheel.y).clamp(0.0, (content_h - rect.height).max(0.0));
+      }
+    }
 
     for (i, (idx, rect)) in rects.iter().enumerate() {
       let placement = egui::Rect::from_min_size(
-        origin + egui::vec2(rect.x, rect.y),
+        origin + egui::vec2(rect.x, rect.y) + translations[i],
         egui::vec2(rect.width, rect.height),
       );
+
+      // Clipped out entirely: skip the widget — it can neither
+      // paint nor receive input.
+      if let Some(clip) = clips[i]
+        && !clip.intersects(placement)
+      {
+        continue;
+      }
 
       // Interaction states resolve at paint time: immediate mode
       // re-runs this every frame, so overlaying the matching state
@@ -109,6 +197,14 @@ impl Renderer {
         &interactions[i],
       );
 
+      // Constrain painting and interaction to the scroll/clip
+      // chain; restore the caller's clip after the widget.
+      let saved_clip = ui.clip_rect();
+
+      if let Some(clip) = clips[i] {
+        ui.set_clip_rect(clip.intersect(saved_clip));
+      }
+
       self.put_command(
         ui,
         &commands,
@@ -117,6 +213,10 @@ impl Renderer {
         &effective_style,
         &effective_author,
       );
+
+      if clips[i].is_some() {
+        ui.set_clip_rect(saved_clip);
+      }
     }
   }
 

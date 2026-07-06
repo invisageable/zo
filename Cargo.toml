@@ -278,6 +278,7 @@ taffy = { version = "0.8", default-features = false, features = [
   "std",
   "taffy_tree",
   "flexbox",
+  "content_size",
 ] }
 target-lexicon = "0.13.5"
 tempfile = "3.27.0"

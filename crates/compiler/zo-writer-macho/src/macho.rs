@@ -161,15 +161,26 @@ pub const ZO_RUNTIME_SYMBOL_PREFIX: &str = "_zo_";
 /// stage the 1.3 MB lean core instead of the 9.9 MB UI
 /// build. Kept in sync by `zo-runtime`'s
 /// `ui_exclusive_symbols_match_native_ffi` test.
-pub const UI_EXCLUSIVE_RUNTIME_SYMBOLS: &[&str] = &[
-  "_zo_run_native",
-  "_zo_state_init",
-  "_zo_state_get",
-  "_zo_state_get_str",
-  "_zo_state_set",
-  "_zo_state_set_str",
-  "_zo_state_arr_push",
-];
+/// UI-runtime-exclusive symbol FAMILIES. The lean core dylib
+/// exports none of these; importing any member forces the full
+/// `libzo_runtime_ui` flavor. Classified by prefix — the previous
+/// hand-enumerated list drifted (a non-reactive webview program
+/// imports only `zo_run_web`, which the list missed, so the
+/// linker staged the lean dylib and dyld aborted at launch with
+/// `Symbol not found`). New members of these families classify
+/// automatically; only a genuinely new family needs adding, and
+/// misclassifying lean as full merely stages the superset — the
+/// program still runs.
+pub const UI_EXCLUSIVE_SYMBOL_PREFIXES: &[&str] =
+  &["_zo_run_", "_zo_state_", "_zo_event_"];
+
+/// Whether an imported runtime symbol is exported only by the
+/// full UI runtime.
+pub fn is_ui_exclusive_runtime_symbol(c_sym: &str) -> bool {
+  UI_EXCLUSIVE_SYMBOL_PREFIXES
+    .iter()
+    .any(|prefix| c_sym.starts_with(prefix))
+}
 
 /// dyld load-time prefix for dylibs the compiler stages
 /// next to the user binary (`libzo_runtime`,

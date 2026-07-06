@@ -21,8 +21,8 @@ use zo_codegen_backend::Target;
 use zo_emitter_arm::X16;
 use zo_writer_macho::{
   CODE_OFFSET, DATA_SEGMENT_INDEX, LIBSYSTEM_DYLIB_ORDINAL, MachO, PAGE_MASK,
-  Simulator, TEXT_SECTION_BASE, UI_EXCLUSIVE_RUNTIME_SYMBOLS, VM_BASE,
-  ZO_RUNTIME_SYMBOL_PREFIX, round_up_segment,
+  Simulator, TEXT_SECTION_BASE, VM_BASE, ZO_RUNTIME_SYMBOL_PREFIX,
+  round_up_segment,
 };
 
 /// Which `libzo_runtime.dylib` flavor a linked binary
@@ -45,7 +45,8 @@ pub enum RuntimeKind {
   /// stage `libzo_runtime_core.dylib`.
   Lean,
   /// At least one [`UI_EXCLUSIVE_RUNTIME_SYMBOLS`] import —
-  /// stage the full `libzo_runtime_ui.dylib`.
+  /// stage the full `libzo_runtime_ui.dylib` (see
+  /// `UI_EXCLUSIVE_SYMBOL_PREFIXES`).
   Full,
 }
 
@@ -66,7 +67,7 @@ impl RuntimeKind {
 /// exported only by the UI runtime, else `Lean`. Caller has
 /// already established `c_sym` is a runtime symbol.
 fn classify(c_sym: &str) -> RuntimeKind {
-  if UI_EXCLUSIVE_RUNTIME_SYMBOLS.contains(&c_sym) {
+  if zo_writer_macho::is_ui_exclusive_runtime_symbol(c_sym) {
     RuntimeKind::Full
   } else {
     RuntimeKind::Lean

@@ -63,6 +63,21 @@ pub enum AlignSelf {
   End,
 }
 
+/// How a container treats content past its bounds. `Visible` is
+/// the CSS initial value; `Scroll` and `Auto` make the container
+/// scrollable (its automatic min-size drops to zero so a bounded
+/// height can actually bound it); `Hidden` clips without user
+/// scrolling. `Auto` stays distinct so the web serialization can
+/// let the browser decide scrollbar visibility.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub enum Overflow {
+  #[default]
+  Visible,
+  Hidden,
+  Scroll,
+  Auto,
+}
+
 /// Generic font family bucket. Mapped to a concrete font by the
 /// renderer (egui's proportional/monospace; CSS's
 /// sans-serif/serif/monospace on the web).
@@ -246,6 +261,8 @@ pub struct ComputedStyle {
   pub row_gap: f32,
   /// Gap between items on the main axis.
   pub column_gap: f32,
+  /// Content past the container's bounds: clip, scroll, or spill.
+  pub overflow: Overflow,
   pub flex_wrap: FlexWrap,
   pub flex_grow: f32,
   pub flex_shrink: f32,
@@ -300,6 +317,7 @@ impl ComputedStyle {
     align_self: AlignSelf::Auto,
     row_gap: 0.0,
     column_gap: 0.0,
+    overflow: Overflow::Visible,
     flex_wrap: FlexWrap::NoWrap,
     flex_grow: 0.0,
     flex_shrink: 1.0,
@@ -367,6 +385,7 @@ pub struct StylePatch {
   pub align_self: Option<AlignSelf>,
   pub row_gap: Option<f32>,
   pub column_gap: Option<f32>,
+  pub overflow: Option<Overflow>,
   pub flex_wrap: Option<FlexWrap>,
   pub flex_grow: Option<f32>,
   pub flex_shrink: Option<f32>,
@@ -409,6 +428,7 @@ impl StylePatch {
     align_self: None,
     row_gap: None,
     column_gap: None,
+    overflow: None,
     flex_wrap: None,
     flex_grow: None,
     flex_shrink: None,
@@ -471,6 +491,9 @@ impl StylePatch {
     }
     if other.column_gap.is_some() {
       self.column_gap = other.column_gap;
+    }
+    if other.overflow.is_some() {
+      self.overflow = other.overflow;
     }
     if other.font_family.is_some() {
       self.font_family = other.font_family;
@@ -578,6 +601,9 @@ impl StylePatch {
     }
     if let Some(v) = self.column_gap {
       base.column_gap = v;
+    }
+    if let Some(v) = self.overflow {
+      base.overflow = v;
     }
     if let Some(v) = self.font_family {
       base.font_family = v;

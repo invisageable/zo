@@ -14,7 +14,7 @@ pub mod ua;
 pub use cascade::resolve;
 pub use computed::{
   Align, AlignSelf, ComputedStyle, Display, Edges, FlexDirection, FlexWrap,
-  FontFamily, FontStyle, GlassStyle, Justify, Material, Rgba, Shadow, Size,
-  StylePatch, TextAlign, TextDecoration,
+  FontFamily, FontStyle, GlassStyle, Justify, Material, Overflow, Rgba, Shadow,
+  Size, StylePatch, TextAlign, TextDecoration,
 };
 pub use ua::{UA_SHEET, lookup as ua_lookup};

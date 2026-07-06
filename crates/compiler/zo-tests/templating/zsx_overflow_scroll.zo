@@ -1,0 +1,35 @@
+-- test-build-pass: a bounded scroll container — twelve rows in a
+-- 200px pane. Wheel over the pane scrolls its content; rows clip
+-- at the pane's edges; the page itself does not scroll.
+
+$: {
+  .pane {
+    height: 200px;
+    overflow: scroll;
+    bw: 1px;
+    bc: #30363d;
+    p: 8px;
+  }
+}
+
+fun main() {
+  imu list: </> ::= <>
+    <div class="pane">
+      <p>row 01</p>
+      <p>row 02</p>
+      <p>row 03</p>
+      <p>row 04</p>
+      <p>row 05</p>
+      <p>row 06</p>
+      <p>row 07</p>
+      <p>row 08</p>
+      <p>row 09</p>
+      <p>row 10</p>
+      <p>row 11</p>
+      <p>row 12</p>
+    </div>
+    <p>below the pane</p>
+  </>;
+
+  #render list;
+}

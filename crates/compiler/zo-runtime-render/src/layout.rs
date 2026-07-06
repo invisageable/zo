@@ -17,7 +17,7 @@ use crate::reactive::DirtyCommands;
 
 use zo_ui_protocol::style::{
   Align, AlignSelf, ComputedStyle, Display, Edges, FlexDirection, FlexWrap,
-  Justify, Material, Size, StylePatch, cascade, css,
+  Justify, Material, Overflow, Size, StylePatch, cascade, css,
 };
 use zo_ui_protocol::{Attr, ElementTag, UiCommand};
 
@@ -27,7 +27,8 @@ use taffy::{
   AlignItems, AvailableSpace, Dimension, Display as TaffyDisplay,
   FlexDirection as TaffyFlexDirection, FlexWrap as TaffyFlexWrap,
   JustifyContent, LengthPercentage, LengthPercentageAuto, NodeId,
-  Rect as TaffyRect, Size as TaffySize, Style as TaffyStyle, TaffyTree,
+  Overflow as TaffyOverflow, Point as TaffyPoint, Rect as TaffyRect,
+  Size as TaffySize, Style as TaffyStyle, TaffyTree,
 };
 
 /// Default image side when an `<img>` declares no dimensions, matching
@@ -68,6 +69,16 @@ struct Leaf {
   style: ComputedStyle,
 }
 
+/// The enclosing context a placement records: the paintable parent
+/// (retained-mode runtimes reparent into it) and the nearest
+/// SCROLLING ancestor (renderers chain its offset and clip through
+/// every descendant).
+#[derive(Clone, Copy)]
+struct Enclosing {
+  paint: Option<usize>,
+  scroll: Option<usize>,
+}
+
 /// A built Taffy tree plus the command-index ↔ node mapping. Built
 /// once per command stream and kept alive: `solve` re-runs whenever
 /// the viewport changes, and `reconcile` folds a new command stream
@@ -99,6 +110,15 @@ pub struct LayoutTree {
   /// the glass composites it) reads this to reparent; a flat runtime
   /// (egui) ignores it.
   parents: Vec<Option<usize>>,
+  /// Nearest scrolling ancestor per placement (a placement index),
+  /// `None` when no ancestor clips or scrolls. Ancestors precede
+  /// descendants in placement order, so renderers fold offset and
+  /// clip chains in one forward pass.
+  scroll_ancestors: Vec<Option<usize>>,
+  /// Solved content size per placement (Taffy's `content_size`),
+  /// refreshed by every `solve`. A scroll container's overhang is
+  /// `content − box`; everything else reads as its box.
+  content_sizes: Vec<(f32, f32)>,
   /// Last text per placed leaf, diffed against the next stream.
   texts: Vec<String>,
   /// The command stream this tree was built from. `reconcile`
@@ -148,7 +168,14 @@ impl LayoutTree {
     );
 
     let mut builder = Builder::new(author);
-    let children = builder.children(commands, None, ComputedStyle::ROOT);
+    let children = builder.children(
+      commands,
+      Enclosing {
+        paint: None,
+        scroll: None,
+      },
+      ComputedStyle::ROOT,
+    );
 
     // Synthetic root: just another container, styled by `body`'s
     // cascaded rule — the browser contract. Direction follows the
@@ -187,6 +214,8 @@ impl LayoutTree {
       authors: builder.authors,
       interactions: builder.interactions,
       parents: builder.parents,
+      scroll_ancestors: builder.scroll_ancestors,
+      content_sizes: Vec::new(),
       texts: builder.texts,
       source: commands.to_vec(),
       images,
@@ -738,6 +767,14 @@ impl LayoutTree {
   /// The interaction-state patches for each placement, parallel to
   /// `authors`. Empty entries mean no state rule targets the element
   /// — the renderer skips state tracking for those.
+  pub fn scroll_ancestors(&self) -> &[Option<usize>] {
+    &self.scroll_ancestors
+  }
+
+  pub fn content_sizes(&self) -> &[(f32, f32)] {
+    &self.content_sizes
+  }
+
   pub fn interactions(&self) -> &[InteractionAuthors] {
     &self.interactions
   }
@@ -789,6 +826,16 @@ impl LayoutTree {
 
     let mut absolute: HashMap<NodeId, Rect> = HashMap::default();
     self.collect_absolute(self.root, (0.0, 0.0), &mut absolute);
+
+    self.content_sizes = self
+      .nodes
+      .iter()
+      .map(|node| {
+        let layout = self.tree.layout(*node).expect("taffy layout");
+
+        (layout.content_size.width, layout.content_size.height)
+      })
+      .collect();
 
     self
       .cmd_index
@@ -848,6 +895,9 @@ struct Builder {
   /// The enclosing paintable container per placement, parallel to
   /// `cmd_index` — see `LayoutTree::parents`.
   parents: Vec<Option<usize>>,
+  /// Nearest scrolling ancestor per placement — see
+  /// `LayoutTree::scroll_ancestors`.
+  scroll_ancestors: Vec<Option<usize>>,
   texts: Vec<String>,
 }
 
@@ -863,6 +913,7 @@ impl Builder {
       authors: Vec::new(),
       interactions: Vec::new(),
       parents: Vec::new(),
+      scroll_ancestors: Vec::new(),
       texts: Vec::new(),
     }
   }
@@ -876,7 +927,7 @@ impl Builder {
   fn children(
     &mut self,
     cmds: &[UiCommand],
-    parent: Option<usize>,
+    enclosing: Enclosing,
     parent_style: ComputedStyle,
   ) -> Vec<NodeId> {
     let mut children = Vec::new();
@@ -907,7 +958,7 @@ impl Builder {
             author: StylePatch::EMPTY,
             interactions: InteractionAuthors::default(),
             size: None,
-            parent,
+            enclosing,
           });
 
           children.push(node);
@@ -944,7 +995,7 @@ impl Builder {
               author,
               interactions,
               size,
-              parent,
+              enclosing,
             });
 
             children.push(node);
@@ -957,7 +1008,12 @@ impl Builder {
             // flex` direction, else the inline-vs-block flow of kids.
             let direction = container_direction(&style, cmds, self.cursor);
 
-            if is_paintable(&style, author.as_ref()) {
+            // A scrolling/clipping container needs a placement even
+            // without a painted surface: the renderer hit-tests its
+            // rect for wheel input and clips descendants against it.
+            let scrolls = !matches!(style.overflow, Overflow::Visible);
+
+            if is_paintable(&style, author.as_ref()) || scrolls {
               // A declared surface (colour / image / glass): record the
               // placement BEFORE its children so the flat subview order
               // is back-to-front — the surface sits behind the content
@@ -977,7 +1033,8 @@ impl Builder {
               self.styles.push(style);
               self.authors.push(author.unwrap_or(StylePatch::EMPTY));
               self.interactions.push(interactions);
-              self.parents.push(parent);
+              self.parents.push(enclosing.paint);
+              self.scroll_ancestors.push(enclosing.scroll);
               self.texts.push(leaf_text(cmds, idx));
 
               if !self_closing {
@@ -988,9 +1045,20 @@ impl Builder {
                 let inner = if matches!(style.material, Material::Glass(_)) {
                   Some(placement)
                 } else {
-                  parent
+                  enclosing.paint
                 };
-                let kids = self.children(cmds, inner, style);
+                let kids = self.children(
+                  cmds,
+                  Enclosing {
+                    paint: inner,
+                    scroll: if scrolls {
+                      Some(placement)
+                    } else {
+                      enclosing.scroll
+                    },
+                  },
+                  style,
+                );
 
                 self
                   .tree
@@ -1006,7 +1074,7 @@ impl Builder {
               let kids = if self_closing {
                 Vec::new()
               } else {
-                self.children(cmds, parent, style)
+                self.children(cmds, enclosing, style)
               };
               let node = self
                 .tree
@@ -1035,7 +1103,7 @@ impl Builder {
       author,
       interactions,
       size,
-      parent,
+      enclosing,
     } = placement;
     let taffy_style = TaffyStyle {
       // Padding is folded into the text measure, so the leaf's own box
@@ -1071,7 +1139,8 @@ impl Builder {
     self.styles.push(style);
     self.authors.push(author);
     self.interactions.push(interactions);
-    self.parents.push(parent);
+    self.parents.push(enclosing.paint);
+    self.scroll_ancestors.push(enclosing.scroll);
     self.texts.push(text);
 
     node
@@ -1092,8 +1161,8 @@ struct LeafPlacement {
   interactions: InteractionAuthors,
   /// Explicit box override (images, inputs); `None` sizes from text.
   size: Option<TaffySize<Dimension>>,
-  /// Enclosing paintable container's placement index.
-  parent: Option<usize>,
+  /// Enclosing paint + scroll context this placement records.
+  enclosing: Enclosing,
 }
 
 /// Parse every `StyleSheet` command into one ordered list of author
@@ -1297,6 +1366,12 @@ fn to_taffy(
     },
     size: to_size(style.width, style.height),
     max_size: to_size(style.max_width, style.max_height),
+    // `Auto` scrolls like `Scroll` in the solve (min-size 0, no
+    // reserved gutter — scrollbar_width stays 0); `Hidden` clips.
+    overflow: TaffyPoint {
+      x: to_overflow(style.overflow),
+      y: to_overflow(style.overflow),
+    },
     aspect_ratio: (style.aspect_ratio > 0.0).then_some(style.aspect_ratio),
     padding: edges_to_padding(style),
     margin: edges_to_margin(style),
@@ -1550,6 +1625,14 @@ fn edges_to_margin(style: &ComputedStyle) -> TaffyRect<LengthPercentageAuto> {
     right: LengthPercentageAuto::length(edges.right),
     top: LengthPercentageAuto::length(edges.top),
     bottom: LengthPercentageAuto::length(edges.bottom),
+  }
+}
+
+fn to_overflow(overflow: Overflow) -> TaffyOverflow {
+  match overflow {
+    Overflow::Visible => TaffyOverflow::Visible,
+    Overflow::Hidden => TaffyOverflow::Hidden,
+    Overflow::Scroll | Overflow::Auto => TaffyOverflow::Scroll,
   }
 }
 
@@ -1862,6 +1945,64 @@ mod tests {
       "align-self:start child keeps content width: {} vs {}",
       rects[1].1.width,
       rects[0].1.width
+    );
+  }
+
+  #[test]
+  fn scroll_container_is_placed_with_content_size_and_ancestors() {
+    // An unpainted `overflow: scroll` container still earns a
+    // placement — the renderer hit-tests its rect and clips its
+    // descendants — and the solve exposes the content overhang.
+    let cmds = vec![
+      UiCommand::StyleSheet {
+        css: "div { overflow: scroll; height: 100px; }".into(),
+        scope: zo_ui_protocol::StyleScope::Global,
+        scope_hash: None,
+      },
+      element(ElementTag::Div),
+      element(ElementTag::P),
+      text("one"),
+      UiCommand::EndElement,
+      element(ElementTag::P),
+      text("two"),
+      UiCommand::EndElement,
+      element(ElementTag::P),
+      text("three"),
+      UiCommand::EndElement,
+      UiCommand::EndElement,
+    ];
+
+    let mut tree = LayoutTree::build(&cmds);
+    let rects = tree.solve((200.0, 400.0));
+
+    // Placements: the scroll div + its three paragraphs.
+    assert_eq!(rects.len(), 4, "scroll container + three paragraphs");
+    assert_eq!(rects[0].0, 1, "the div (cmd 1) is placed first");
+
+    let container = rects[0].1;
+
+    assert!(
+      (container.height - 100.0).abs() < 1.0,
+      "bounded height holds: {}",
+      container.height
+    );
+
+    // Every paragraph chains to the container.
+    let ancestors = tree.scroll_ancestors();
+
+    assert_eq!(ancestors[0], None, "the container itself chains higher");
+    assert!(
+      ancestors[1..4].iter().all(|a| *a == Some(0)),
+      "children chain to the scroll container: {ancestors:?}"
+    );
+
+    // The paragraphs (with their UA 16px vertical margins) overflow
+    // the 100px box — the solve reports the real content height.
+    let (_, content_h) = tree.content_sizes()[0];
+
+    assert!(
+      content_h > 100.0,
+      "content overhangs the bounded box: {content_h}"
     );
   }
 

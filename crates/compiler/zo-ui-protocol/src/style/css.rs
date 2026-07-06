@@ -15,7 +15,7 @@
 
 use super::computed::{
   Align, AlignSelf, Display, Edges, FlexDirection, FlexWrap, GlassStyle,
-  Justify, Material, Rgba, Shadow, Size, StylePatch,
+  Justify, Material, Overflow, Rgba, Shadow, Size, StylePatch,
 };
 
 /// A parsed stylesheet: per-selector rules plus the image catalog
@@ -252,6 +252,7 @@ fn apply_declaration(patch: &mut StylePatch, name: &str, value: &str) {
     }
     "row-gap" => patch.row_gap = parse_length(value),
     "column-gap" => patch.column_gap = parse_length(value),
+    "overflow" => patch.overflow = parse_overflow(value),
     "font-size" => patch.font_size = parse_length(value),
     "font-weight" => patch.font_weight = parse_weight(value),
     "width" => patch.width = parse_size(value),
@@ -482,6 +483,16 @@ fn parse_justify(value: &str) -> Option<Justify> {
     "space-between" => Justify::SpaceBetween,
     "space-around" => Justify::SpaceAround,
     "space-evenly" => Justify::SpaceEvenly,
+    _ => return None,
+  })
+}
+
+fn parse_overflow(value: &str) -> Option<Overflow> {
+  Some(match value {
+    "visible" => Overflow::Visible,
+    "hidden" => Overflow::Hidden,
+    "scroll" => Overflow::Scroll,
+    "auto" => Overflow::Auto,
     _ => return None,
   })
 }
