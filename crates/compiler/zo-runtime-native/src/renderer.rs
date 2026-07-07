@@ -297,7 +297,12 @@ impl Renderer {
             ));
           }
 
-          if ui.put(rect, button).clicked() {
+          let enabled = !attr_flag(attrs, "disabled");
+          let clicked = ui
+            .add_enabled_ui(enabled, |ui| ui.put(rect, button).clicked())
+            .inner;
+
+          if clicked {
             self.state.pending_events.push((
               id,
               EventKind::Click,
@@ -371,10 +376,15 @@ impl Renderer {
     }
 
     let text = self.state.text_inputs.entry(id).or_default();
-    let response = ui.put(
-      rect,
-      egui::TextEdit::singleline(text).hint_text(placeholder),
-    );
+    let enabled = !attr_flag(attrs, "disabled");
+    let response = ui
+      .add_enabled_ui(enabled, |ui| {
+        ui.put(
+          rect,
+          egui::TextEdit::singleline(text).hint_text(placeholder),
+        )
+      })
+      .inner;
 
     if response.changed() {
       // `last_value_attr` tracks the program-side attribute only —
@@ -528,6 +538,10 @@ impl Renderer {
     let mut changed = false;
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+      if attr_flag(attrs, "disabled") {
+        ui.disable();
+      }
+
       egui::ComboBox::from_id_salt(id)
         .selected_text(current.clone())
         .show_ui(ui, |ui| {
@@ -716,9 +730,27 @@ fn resolve_interaction_state(
   (resolved, effective)
 }
 
-/// True when a boolean attribute (`<button disabled>`) is present.
+/// True when a boolean attribute is SET: bare presence
+/// (`<button disabled>`) or a truthy value. A reactive
+/// `disabled={flag}` carries the CURRENT value (`0`/`false`
+/// when clear), so presence alone would read a re-enabled
+/// control as still disabled.
 fn attr_flag(attrs: &[Attr], name: &str) -> bool {
-  attrs.iter().any(|attr| attr.name() == name)
+  attrs.iter().any(|attr| {
+    if attr.name() != name {
+      return false;
+    }
+
+    if let Some(number) = attr.as_num() {
+      return number != 0;
+    }
+
+    if let Some(text) = attr.as_str() {
+      return !(text.is_empty() || text == "false" || text == "0");
+    }
+
+    true
+  })
 }
 
 /// Paint a container's surface at its solved rect: shadow first

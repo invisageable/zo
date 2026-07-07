@@ -61,11 +61,11 @@ fun main() {
 -- ELEM Ul
 -- /ELEM
 -- /ELEM
--- ELEM Button
+-- ELEM Button type="button"
 -- EVENT Click __closure_1
 -- TEXT Add
 -- /ELEM
--- ELEM Input /
+-- ELEM Input type="text" /
 -- EVENT Input __closure_0
 -- @@ZO_HEADLESS_END 0
 -- @@ZO_HEADLESS_STEP 1
@@ -76,11 +76,11 @@ fun main() {
 -- ELEM Ul
 -- /ELEM
 -- /ELEM
--- ELEM Button
+-- ELEM Button type="button"
 -- EVENT Click __closure_1
 -- TEXT Add
 -- /ELEM
--- ELEM Input /
+-- ELEM Input type="text" /
 -- EVENT Input __closure_0
 -- @@ZO_HEADLESS_END 1
 -- @@ZO_HEADLESS_STEP 2
@@ -89,19 +89,19 @@ fun main() {
 -- TEXT Todo List:
 -- /ELEM
 -- ELEM Ul
--- ELEM Li
+-- ELEM Li class="list-group-item"
 -- TEXT a
--- ELEM Input
+-- ELEM Input type="checkbox" checked="false"
 -- EVENT Change __closure_2
 -- /ELEM
 -- /ELEM
 -- /ELEM
 -- /ELEM
--- ELEM Button
+-- ELEM Button type="button"
 -- EVENT Click __closure_1
 -- TEXT Add
 -- /ELEM
--- ELEM Input /
+-- ELEM Input type="text" /
 -- EVENT Input __closure_0
 -- @@ZO_HEADLESS_END 2
 -- @@ZO_HEADLESS_STEP 3
@@ -110,19 +110,19 @@ fun main() {
 -- TEXT Todo List:
 -- /ELEM
 -- ELEM Ul
--- ELEM Li
+-- ELEM Li class="list-group-item"
 -- TEXT a
--- ELEM Input
+-- ELEM Input type="checkbox" checked="false"
 -- EVENT Change __closure_2
 -- /ELEM
 -- /ELEM
 -- /ELEM
 -- /ELEM
--- ELEM Button
+-- ELEM Button type="button"
 -- EVENT Click __closure_1
 -- TEXT Add
 -- /ELEM
--- ELEM Input /
+-- ELEM Input type="text" /
 -- EVENT Input __closure_0
 -- @@ZO_HEADLESS_END 3
 -- @@ZO_HEADLESS_STEP 4
@@ -131,25 +131,25 @@ fun main() {
 -- TEXT Todo List:
 -- /ELEM
 -- ELEM Ul
--- ELEM Li
+-- ELEM Li class="list-group-item"
 -- TEXT a
--- ELEM Input
+-- ELEM Input type="checkbox" checked="false"
 -- EVENT Change __closure_2
 -- /ELEM
 -- /ELEM
--- ELEM Li
+-- ELEM Li class="list-group-item"
 -- TEXT b
--- ELEM Input
+-- ELEM Input type="checkbox" checked="false"
 -- EVENT Change __closure_2
 -- /ELEM
 -- /ELEM
 -- /ELEM
 -- /ELEM
--- ELEM Button
+-- ELEM Button type="button"
 -- EVENT Click __closure_1
 -- TEXT Add
 -- /ELEM
--- ELEM Input /
+-- ELEM Input type="text" /
 -- EVENT Input __closure_0
 -- @@ZO_HEADLESS_END 4
 -- @@ZO_HEADLESS_STEP 5
@@ -158,25 +158,25 @@ fun main() {
 -- TEXT Todo List:
 -- /ELEM
 -- ELEM Ul
--- ELEM Li
+-- ELEM Li class="list-group-item"
 -- TEXT a
--- ELEM Input
+-- ELEM Input type="checkbox" checked="false"
 -- EVENT Change __closure_2
 -- /ELEM
 -- /ELEM
--- ELEM Li
+-- ELEM Li class="list-group-item"
 -- TEXT b
--- ELEM Input
+-- ELEM Input type="checkbox" checked="false"
 -- EVENT Change __closure_2
 -- /ELEM
 -- /ELEM
 -- /ELEM
 -- /ELEM
--- ELEM Button
+-- ELEM Button type="button"
 -- EVENT Click __closure_1
 -- TEXT Add
 -- /ELEM
--- ELEM Input /
+-- ELEM Input type="text" /
 -- EVENT Input __closure_0
 -- @@ZO_HEADLESS_END 5
 -- @@ZO_HEADLESS_STEP 6
@@ -185,31 +185,31 @@ fun main() {
 -- TEXT Todo List:
 -- /ELEM
 -- ELEM Ul
--- ELEM Li
+-- ELEM Li class="list-group-item"
 -- TEXT a
--- ELEM Input
+-- ELEM Input type="checkbox" checked="false"
 -- EVENT Change __closure_2
 -- /ELEM
 -- /ELEM
--- ELEM Li
+-- ELEM Li class="list-group-item"
 -- TEXT b
--- ELEM Input
+-- ELEM Input type="checkbox" checked="false"
 -- EVENT Change __closure_2
 -- /ELEM
 -- /ELEM
--- ELEM Li
+-- ELEM Li class="list-group-item"
 -- TEXT c
--- ELEM Input
+-- ELEM Input type="checkbox" checked="false"
 -- EVENT Change __closure_2
 -- /ELEM
 -- /ELEM
 -- /ELEM
 -- /ELEM
--- ELEM Button
+-- ELEM Button type="button"
 -- EVENT Click __closure_1
 -- TEXT Add
 -- /ELEM
--- ELEM Input /
+-- ELEM Input type="text" /
 -- EVENT Input __closure_0
 -- @@ZO_HEADLESS_END 6
 -- @@ZO_HEADLESS_STEP 7
@@ -218,25 +218,25 @@ fun main() {
 -- TEXT Todo List:
 -- /ELEM
 -- ELEM Ul
--- ELEM Li
+-- ELEM Li class="list-group-item"
 -- TEXT a
--- ELEM Input
+-- ELEM Input type="checkbox" checked="false"
 -- EVENT Change __closure_2
 -- /ELEM
 -- /ELEM
--- ELEM Li
+-- ELEM Li class="list-group-item"
 -- TEXT c
--- ELEM Input
+-- ELEM Input type="checkbox" checked="false"
 -- EVENT Change __closure_2
 -- /ELEM
 -- /ELEM
 -- /ELEM
 -- /ELEM
--- ELEM Button
+-- ELEM Button type="button"
 -- EVENT Click __closure_1
 -- TEXT Add
 -- /ELEM
--- ELEM Input /
+-- ELEM Input type="text" /
 -- EVENT Input __closure_0
 -- @@ZO_HEADLESS_END 7
 -- @@ZO_HEADLESS_STEP 8
@@ -245,18 +245,18 @@ fun main() {
 -- TEXT Todo List:
 -- /ELEM
 -- ELEM Ul
--- ELEM Li
+-- ELEM Li class="list-group-item"
 -- TEXT c
--- ELEM Input
+-- ELEM Input type="checkbox" checked="false"
 -- EVENT Change __closure_2
 -- /ELEM
 -- /ELEM
 -- /ELEM
 -- /ELEM
--- ELEM Button
+-- ELEM Button type="button"
 -- EVENT Click __closure_1
 -- TEXT Add
 -- /ELEM
--- ELEM Input /
+-- ELEM Input type="text" /
 -- EVENT Input __closure_0
 -- @@ZO_HEADLESS_END 8

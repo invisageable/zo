@@ -555,6 +555,21 @@ fn libm_arg_count(name: &str) -> usize {
   }
 }
 
+/// Whether the `Insn::Call` dispatch lowers `name` as a
+/// runtime container operation, overriding its (empty) SIR
+/// body. These `::`-mangled std methods (`Vec::push`,
+/// `HashMap::insert`, `arr_int::sort`, …) are declared as
+/// user `fun`s with placeholder bodies, so codegen must keep
+/// replacing them by name even though they are UserDefined.
+/// A plain user function never carries a `::`-mangled name,
+/// so it can never be mistaken for one of these.
+fn is_runtime_dispatched_name(name: &str) -> bool {
+  name.starts_with("Vec::")
+    || name.starts_with("HashMap::")
+    || name.starts_with("HashSet::")
+    || name.starts_with("arr_int::")
+}
+
 /// Index newtype: position in the SIR instruction stream.
 /// Reserves `u32::MAX` as the absent sentinel so a
 /// `DenseMap<ValueId, InsnIdx>` can store it directly with
@@ -867,6 +882,13 @@ pub struct ARM64Gen<'a> {
   /// (still-generic) enum-type variant fields with the
   /// actual struct payload types at this call site.
   enum_payload_struct_fields: EnumPayloadFields,
+  /// `(name, owning_pack)` of every `FunctionKind::UserDefined`
+  /// function. A user function whose bare name matches a core
+  /// intrinsic (a user `check` shadowing `assert::check`) must
+  /// call its own body, not the intrinsic — so the `Insn::Call`
+  /// dispatch consults this by the authoritative pack-qualified
+  /// identity before the name-only intrinsic arms.
+  user_fn_keys: HashSet<FnKey>,
   /// Set when the last emitted instruction was a math
   /// intrinsic (FSQRT, FRINT*). Result is in D0.
   last_was_math_intrinsic: bool,
@@ -1230,6 +1252,7 @@ impl<'a> ARM64Gen<'a> {
       io_shared_buf_offset: None,
       struct_return_fns: HashMap::default(),
       enum_payload_struct_fields: HashMap::default(),
+      user_fn_keys: HashSet::default(),
       last_was_math_intrinsic: false,
       extern_used: Vec::new(),
       extern_used_set: HashSet::default(),
@@ -2599,6 +2622,25 @@ impl<'a> ARM64Gen<'a> {
     // `ffi_sigs` feeds the generic AAPCS dispatch fallback
     // (`_` arm of `Insn::Call`). `extern_dylib_paths`
     // feeds the linker's `LC_LOAD_DYLIB` routing.
+
+    // Record every user-defined function's pack-qualified
+    // identity up front. A call can forward-reference its
+    // callee, so the `Insn::Call` dispatch can't wait for
+    // the emit walk to register the body. This lets a user
+    // `check` (in its own pack) out-vote the `assert::check`
+    // intrinsic arm that shares its bare name.
+    for insn in insns.iter() {
+      if let Insn::FunDef {
+        name,
+        kind: FunctionKind::UserDefined,
+        owning_pack,
+        ..
+      } = insn
+      {
+        self.user_fn_keys.insert((*name, *owning_pack));
+      }
+    }
+
     for insn in insns.iter() {
       if let Insn::FunDef {
         name,
@@ -4627,7 +4669,27 @@ impl<'a> ARM64Gen<'a> {
         ty_id: call_ret_ty,
         ..
       } => {
-        match self.interner.get(*name) {
+        // Dispatch a call to a user-defined function through
+        // the generic user-call path (`_` arm), never the
+        // name-only intrinsic arms below. The bare name of a
+        // user function can collide with a core intrinsic
+        // (`check` vs `assert::check`); the pack-qualified
+        // identity disambiguates. The container methods
+        // (`Vec::push`, `HashMap::insert`, …) are UserDefined
+        // placeholders whose real work IS the runtime dispatch,
+        // so they keep the intrinsic arm — blanking the name
+        // would emit a call to their empty body instead.
+        let raw_name = self.interner.get(*name);
+        let dispatch_name =
+          if self.user_fn_keys.contains(&(*name, *callee_pack))
+            && !is_runtime_dispatched_name(raw_name)
+          {
+            ""
+          } else {
+            raw_name
+          };
+
+        match dispatch_name {
           "show" | "showln" | "eshow" | "eshowln" => {
             let fn_name = self.interner.get(*name);
 
@@ -4958,8 +5020,15 @@ impl<'a> ARM64Gen<'a> {
             // with zero compiler edits — F4/F5 delete
             // the per-symbol arms above and the calls
             // fall through to here.
+            // `ffi_sigs` is keyed by bare name, so a user
+            // function sharing an intrinsic's name (`check`)
+            // would otherwise be emitted as an extern call to
+            // `_check`. The pack-qualified identity vetoes the
+            // FFI path for a real user body — an actual
+            // `pub ffi` is Intrinsic and never in `user_fn_keys`.
             if let Some(view) = self.type_view
               && let Some(sig) = self.ffi_sigs.get(name)
+              && !self.user_fn_keys.contains(&(*name, *callee_pack))
             {
               let abi = crate::abi::classify(
                 &sig.params,

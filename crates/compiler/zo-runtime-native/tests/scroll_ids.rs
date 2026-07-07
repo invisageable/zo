@@ -121,10 +121,10 @@ fn scrolling_never_trips_the_id_clash_error() {
   let mut harness = Harness::builder()
     .with_size(egui::vec2(800.0, 600.0))
     .with_pixels_per_point(2.0)
-    .build(move |ctx| {
+    .build_ui(move |ui| {
       egui::CentralPanel::default()
         .frame(zo_runtime_native::theme::body_frame())
-        .show(ctx, |ui| {
+        .show_inside(ui, |ui| {
           renderer.render(&commands);
           renderer.render_with_ui(ui);
         });

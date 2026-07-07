@@ -138,6 +138,13 @@ fn dump(step: usize, shared: &Arc<Mutex<Vec<UiCommand>>>) {
         let mut printed = String::new();
 
         for attr in attrs {
+          // Auto-assigned routing ids are internal noise — a
+          // shifted id would break every expectation without
+          // telling the author anything about their program.
+          if attr.name() == "data-id" {
+            continue;
+          }
+
           if let Some(text) = attr.as_str() {
             printed.push_str(&format!(" {}=\"{text}\"", attr.name()));
           } else if let Some(number) = attr.as_num() {

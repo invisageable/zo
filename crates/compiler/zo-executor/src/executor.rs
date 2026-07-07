@@ -19098,6 +19098,22 @@ impl<'a> Executor<'a> {
 
       self.finalize_pending_decl();
 
+      // An arm body is comma-terminated, so the Semicolon /
+      // RBrace handlers that normally flush an explicit
+      // `return` never fire for `Pat => return expr,`. Flush
+      // it here: otherwise the `Insn::Return` is dropped and
+      // `pending_return` leaks past the match, discarding the
+      // function's tail return (a `-> Option` body ending in
+      // `Option::Some(..)` after the match then returns void).
+      let arm_returned = self
+        .current_function
+        .as_ref()
+        .is_some_and(|ctx| ctx.pending_return);
+
+      if arm_returned {
+        self.check_pending_return();
+      }
+
       // If the arm body produced a non-unit value, store it
       // to the match result slot. Once ANY arm produces unit,
       // the match is a statement and we stop capturing.
@@ -19125,8 +19141,11 @@ impl<'a> Executor<'a> {
 
         match_result_ty = Some(body_ty);
         match_result_sym = Some(result_sym);
-      } else if body_ty == unit_ty || !body_produced_value {
-        // Statement arm — abandon expression capture.
+      } else if !arm_returned && (body_ty == unit_ty || !body_produced_value) {
+        // Statement arm — abandon expression capture. A
+        // diverging arm (`=> return ..`) is neutral: it yields
+        // no match value, so it must not downgrade an
+        // expression match to a statement.
         match_result_ty = Some(unit_ty);
       }
 
@@ -26371,7 +26390,10 @@ impl<'a> Executor<'a> {
     // via `e.target.dataset.id` and forward clicks/input
     // events back to the runtime.
     let widget_id: String = match &element_tag {
-      ElementTag::Button | ElementTag::Input | ElementTag::Textarea => {
+      ElementTag::Button
+      | ElementTag::Input
+      | ElementTag::Textarea
+      | ElementTag::Select => {
         let wid = self.next_widget_id();
 
         out_attrs.push(Attr::parse_prop("data-id", &wid.to_string()));

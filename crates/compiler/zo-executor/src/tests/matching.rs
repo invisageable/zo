@@ -774,3 +774,51 @@ fn match_string_literal_emits_const_string_and_cmp() {
     },
   );
 }
+
+#[test]
+fn return_inside_match_arm_emits_return_and_keeps_tail() {
+  // A `return` inside a comma-terminated match arm has no
+  // Semicolon / RBrace to flush the pending return, so it was
+  // dropped and `pending_return` leaked past the match — the
+  // function's tail `Opt::Some(left)` return was discarded and
+  // the enum came back as void, crashing the caller's deep-copy.
+  assert_sir_structure(
+    r#"
+enum Opt {
+  Some(int),
+  None,
+}
+
+fun pick(x: int) -> Opt {
+  mut left: int = 0;
+
+  match x {
+    0 => return Opt::None,
+    _ => left = x,
+  };
+
+  Opt::Some(left)
+}
+
+fun main() {
+  match pick(5) {
+    Opt::Some(v) => showln(v),
+    Opt::None => showln(0),
+  }
+}"#,
+    |sir| {
+      // Two value-carrying Returns in `pick`: the arm's
+      // `return Opt::None` and the tail `Opt::Some(left)`.
+      let value_returns = sir
+        .iter()
+        .filter(|i| matches!(i, Insn::Return { value: Some(_), .. }))
+        .count();
+
+      assert!(
+        value_returns >= 2,
+        "expected >= 2 value-carrying Return (arm return + \
+         tail), got {value_returns}"
+      );
+    },
+  );
+}

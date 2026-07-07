@@ -1,0 +1,36 @@
+-- tests-run-pass: a user-defined `fun` returning `Option`,
+-- matched with a runtime scrutinee. Regression guard: the
+-- AArch64 call dispatch matched builtins by bare name, so a
+-- user `check` collided with the `assert::check` intrinsic and
+-- was never called — the match then dereferenced the raw
+-- argument as an enum pointer and segfaulted.
+
+fun check(x: int) -> Option<int> {
+  if x < 0 {
+    return Option::None;
+  }
+
+  Option::Some(x * 2)
+}
+
+fun main() {
+  -- Runtime-derived seed (0 under the test runner). Reading it
+  -- from `args().len` keeps the scrutinee out of reach of
+  -- constant folding, matching the shape that used to crash.
+  imu argv: []str = args();
+  imu seed: int = argv.len;
+
+  match check(seed) {
+    Option::Some(doubled) => showln("some {doubled}"),
+    Option::None => showln("none"),
+  };
+
+  match check(seed - 1) {
+    Option::Some(doubled) => showln("some {doubled}"),
+    Option::None => showln("none"),
+  };
+}
+
+-- EXPECTED OUTPUT:
+-- some 0
+-- none

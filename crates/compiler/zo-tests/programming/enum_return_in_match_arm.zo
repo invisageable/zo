@@ -1,0 +1,52 @@
+-- tests-run-pass: a function returning `Option` whose body has a
+-- `return` inside a match arm, followed by a tail `Option::Some`.
+-- Regression: a comma-terminated arm never flushed the pending
+-- return, so the `return` was dropped and the tail return
+-- discarded — the enum came back as void and the caller's
+-- deep-copy dereferenced a null pointer (SIGSEGV).
+
+fun parse_pair(text: str) -> Option<int> {
+  imu parts: []str = text.split(".");
+
+  if parts.len != 2 {
+    return Option::None;
+  }
+
+  mut left: int = 0;
+
+  match parts[0].parse_int() {
+    Option::Some(value) => left = value,
+    Option::None => return Option::None,
+  };
+
+  Option::Some(left)
+}
+
+fun validate(text: str) -> bool {
+  mut result: int = 0;
+
+  match parse_pair(text) {
+    Option::Some(value) => result = value,
+    Option::None => return false,
+  };
+
+  result > 0
+}
+
+fun main() {
+  imu argv: []str = args();
+  mut text: str = "3.4";
+
+  if argv.len > 0 {
+    text = argv[0];
+  }
+
+  if validate(text) {
+    showln("valid");
+  } else {
+    showln("invalid");
+  }
+}
+
+-- EXPECTED OUTPUT:
+-- valid

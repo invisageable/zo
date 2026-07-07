@@ -1398,3 +1398,168 @@ fn test_reactive_closure_frame_covers_blanket_spill() {
      {max_frame}"
   );
 }
+
+/// A user `fun check` shares its bare name with the `assert::check`
+/// intrinsic. The `Insn::Call` dispatch must route to the user body
+/// by pack-qualified identity, never emit the assert lowering
+/// (`_zo_check_fail`) — that was the enum-return segfault's cause.
+#[test]
+fn test_user_fn_shadowing_intrinsic_calls_own_body() {
+  let mut interner = Interner::new();
+  let mut sir = Sir::new();
+
+  let check_sym = interner.intern("check");
+  let assert_pack = interner.intern("assert");
+  let user_pack = interner.intern("app");
+  let main_sym = interner.intern("main");
+  let cond_sym = interner.intern("condition");
+  let x_sym = interner.intern("x");
+
+  // `pub ffi check(condition: bool)` — the assert intrinsic.
+  sir.emit(Insn::FunDef {
+    name: check_sym,
+    params: vec![(cond_sym, TyId(3))],
+    return_ty: TyId(1),
+    body_start: 1,
+    kind: FunctionKind::Intrinsic,
+    pubness: Pubness::No,
+    self_kind: SelfKind::None,
+    link_name: None,
+    owning_pack: Some(assert_pack),
+    span: Span::ZERO,
+    is_test: false,
+  });
+
+  // The user's own `fun check(x: int) -> int` in a distinct pack.
+  sir.emit(Insn::FunDef {
+    name: check_sym,
+    params: vec![(x_sym, TyId(8))],
+    return_ty: TyId(8),
+    body_start: 2,
+    kind: FunctionKind::UserDefined,
+    pubness: Pubness::No,
+    self_kind: SelfKind::None,
+    link_name: None,
+    owning_pack: Some(user_pack),
+    span: Span::ZERO,
+    is_test: false,
+  });
+  sir.emit(Insn::ConstInt {
+    dst: ValueId(0),
+    value: 0,
+    ty_id: TyId(8),
+  });
+  sir.emit(Insn::Return {
+    value: Some(ValueId(0)),
+    ty_id: TyId(8),
+  });
+
+  sir.emit(Insn::FunDef {
+    name: main_sym,
+    params: vec![],
+    return_ty: TyId(1),
+    body_start: 5,
+    kind: FunctionKind::UserDefined,
+    pubness: Pubness::No,
+    self_kind: SelfKind::None,
+    link_name: None,
+    owning_pack: Some(user_pack),
+    span: Span::ZERO,
+    is_test: false,
+  });
+  sir.emit(Insn::ConstInt {
+    dst: ValueId(1),
+    value: 5,
+    ty_id: TyId(8),
+  });
+  sir.emit(Insn::Call {
+    dst: ValueId(2),
+    name: check_sym,
+    callee_pack: Some(user_pack),
+    args: vec![ValueId(1)],
+    ty_id: TyId(8),
+  });
+  sir.emit(Insn::Return {
+    value: None,
+    ty_id: TyId(1),
+  });
+
+  let mut codegen = ARM64Gen::new(&interner);
+  let _ = codegen.generate(&sir);
+
+  assert!(
+    !codegen.extern_used().iter().any(|s| s == "_zo_check_fail"),
+    "user `check` was misdispatched to the assert intrinsic; \
+     externs: {:?}",
+    codegen.extern_used()
+  );
+}
+
+/// The name-based intrinsic dispatch stays intact for a genuine
+/// `assert::check` call (pack `assert`): it still lowers to
+/// `_zo_check_fail`. Guards the shadowing fix from over-reaching.
+#[test]
+fn test_assert_check_intrinsic_still_lowers_to_check_fail() {
+  let mut interner = Interner::new();
+  let mut sir = Sir::new();
+
+  let check_sym = interner.intern("check");
+  let assert_pack = interner.intern("assert");
+  let user_pack = interner.intern("app");
+  let main_sym = interner.intern("main");
+  let cond_sym = interner.intern("condition");
+
+  sir.emit(Insn::FunDef {
+    name: check_sym,
+    params: vec![(cond_sym, TyId(3))],
+    return_ty: TyId(1),
+    body_start: 1,
+    kind: FunctionKind::Intrinsic,
+    pubness: Pubness::No,
+    self_kind: SelfKind::None,
+    link_name: None,
+    owning_pack: Some(assert_pack),
+    span: Span::ZERO,
+    is_test: false,
+  });
+
+  sir.emit(Insn::FunDef {
+    name: main_sym,
+    params: vec![],
+    return_ty: TyId(1),
+    body_start: 2,
+    kind: FunctionKind::UserDefined,
+    pubness: Pubness::No,
+    self_kind: SelfKind::None,
+    link_name: None,
+    owning_pack: Some(user_pack),
+    span: Span::ZERO,
+    is_test: false,
+  });
+  sir.emit(Insn::ConstInt {
+    dst: ValueId(0),
+    value: 1,
+    ty_id: TyId(3),
+  });
+  sir.emit(Insn::Call {
+    dst: ValueId(1),
+    name: check_sym,
+    callee_pack: Some(assert_pack),
+    args: vec![ValueId(0)],
+    ty_id: TyId(1),
+  });
+  sir.emit(Insn::Return {
+    value: None,
+    ty_id: TyId(1),
+  });
+
+  let mut codegen = ARM64Gen::new(&interner);
+  let _ = codegen.generate(&sir);
+
+  assert!(
+    codegen.extern_used().iter().any(|s| s == "_zo_check_fail"),
+    "genuine assert::check must still emit `_zo_check_fail`; \
+     externs: {:?}",
+    codegen.extern_used()
+  );
+}
