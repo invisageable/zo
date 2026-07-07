@@ -1016,7 +1016,16 @@ impl<'a> Tokenizer<'a> {
           self.advance();
           self.tokens.push(Token::SlashEq, start as u32, 2);
         } else {
-          let token_kind = if self.state.mode() == ModeState::TEMPLATE {
+          // Markup slashes (`</tag>`, `<input />`) are `Slash2`;
+          // a `/` INSIDE an interp/handler brace expression
+          // (`@input={fn(e) => c * 9.0 / 5.0}`) is division.
+          // Same `template_frame_base` gate as
+          // `scan_template_token`: nested markup bumps the base,
+          // so plain depth would misread `<li/>` inside a map
+          // closure as division.
+          let in_markup = self.state.mode() == ModeState::TEMPLATE
+            && self.state.brace_depth() <= self.template_frame_base;
+          let token_kind = if in_markup {
             Token::Slash2
           } else {
             Token::Slash

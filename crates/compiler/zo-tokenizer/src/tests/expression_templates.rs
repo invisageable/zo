@@ -226,3 +226,47 @@ fn template_assign_path_is_unchanged() {
     ],
   );
 }
+
+#[test]
+fn division_inside_handler_brace_is_slash() {
+  // A `/` inside a template brace expression is DIVISION, not
+  // a tag slash. The old mode-only gate tokenized `9.0 / 5.0`
+  // in an event handler as `Slash2` — the parser then dropped
+  // the division from the tree and the remaining constants
+  // folded pairwise (the 7GUIs temperature converter compiled
+  // `c * 9.0 / 5.0 + 32.0` to `const 77`).
+  assert_tokens_stream(
+    "imu v ::= <p @click={fn() => a * 9.0 / 5.0 + 32.0}>x</p>;",
+    &[
+      (Token::Imu, "imu"),
+      (Token::Ident, "v"),
+      (Token::TemplateAssign, "::="),
+      (Token::LAngle, "<"),
+      (Token::Ident, "p"),
+      (Token::At, "@"),
+      (Token::Ident, "click"),
+      (Token::Eq, "="),
+      (Token::LBrace, "{"),
+      (Token::Fn, "fn"),
+      (Token::LParen, "("),
+      (Token::RParen, ")"),
+      (Token::FatArrow, "=>"),
+      (Token::Ident, "a"),
+      (Token::Star, "*"),
+      (Token::Float, "9.0"),
+      (Token::Slash, "/"),
+      (Token::Float, "5.0"),
+      (Token::Plus, "+"),
+      (Token::Float, "32.0"),
+      (Token::RBrace, "}"),
+      (Token::RAngle, ">"),
+      (Token::TemplateText, "x"),
+      (Token::LAngle, "<"),
+      (Token::Slash2, "/"),
+      (Token::Ident, "p"),
+      (Token::RAngle, ">"),
+      (Token::Semicolon, ";"),
+      (Token::Eof, ""),
+    ],
+  );
+}

@@ -245,6 +245,93 @@ apply str {
 
     Option::Some(acc)
   }
+
+  -! Parse a decimal float: optional leading `'-'`, at least
+  -! one integer digit, then an optional `'.'` with at least
+  -! one fraction digit — `-12`, `3.75`, `98.6`. Rejects empty
+  -! input, bare `'-'`, `'.5'`, `'5.'`, and any other byte
+  -! (no exponents). Returns `Option::None` on rejection, so
+  -! an editor mid-keystroke (`"3."`) simply isn't a number
+  -! yet.
+  pub fun parse_float(self) -> Option<float> {
+    imu n: int = self.len;
+
+    if n == 0 {
+      return Option::None;
+    }
+
+    mut negative: bool = false;
+    mut i: int = 0;
+
+    if self[0] == '-' {
+      negative = true;
+      i = 1;
+    }
+
+    if i >= n {
+      return Option::None;
+    }
+
+    imu first: char = self[i];
+
+    if !first.is_digit() {
+      return Option::None;
+    }
+
+    mut acc: float = 0.0;
+    mut in_int: bool = true;
+
+    while i < n && in_int {
+      imu c: char = self[i];
+
+      if c.is_digit() {
+        acc = acc * 10.0 + (c.to_digit() as float);
+        i = i + 1;
+      } else {
+        in_int = false;
+      }
+    }
+
+    if i < n {
+      imu dot: char = self[i];
+
+      if dot != '.' {
+        return Option::None;
+      }
+
+      i = i + 1;
+
+      if i >= n {
+        return Option::None;
+      }
+
+      imu after_dot: char = self[i];
+
+      if !after_dot.is_digit() {
+        return Option::None;
+      }
+
+      mut scale: float = 0.1;
+
+      while i < n {
+        imu c: char = self[i];
+
+        if !c.is_digit() {
+          return Option::None;
+        }
+
+        acc = acc + (c.to_digit() as float) * scale;
+        scale = scale / 10.0;
+        i = i + 1;
+      }
+    }
+
+    if negative {
+      return Option::Some(-acc);
+    }
+
+    Option::Some(acc)
+  }
 }
 
 -! Apply `Eq` to `str` primitive type.

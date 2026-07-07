@@ -12,6 +12,7 @@ pub load core::assert::*;
 pub load core::bool::*;
 pub load core::char::*;
 pub load core::cmp::*;
+pub load core::float::*;
 pub load core::fmt::*;
 pub load core::int::*;
 pub load core::io::*;

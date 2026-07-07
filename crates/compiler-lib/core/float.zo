@@ -1,0 +1,16 @@
+#link {
+  macos: "@executable_path/libzo_runtime.dylib",
+  linux: "@executable_path/libzo_runtime.so",
+}
+
+pub ffi zo_float_to_str(f: float) -> str;
+
+apply float {
+  -! Shortest round-trip decimal format, as a fresh heap
+  -! `str` — `37.4` prints `"37.4"`, not a padded
+  -! `"37.400000"`. Use for composing strings; `showln(f)`
+  -! still routes through the codegen's built-in formatter.
+  pub fun to_str(self) -> str {
+    zo_float_to_str(self)
+  }
+}

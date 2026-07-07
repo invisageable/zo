@@ -353,7 +353,7 @@ WE ARE MEASURiNG HOW LONG DiD iT TOOK TO **BUiLD** AN EXECUTABLE FiLE.
 
 WE ARE MEASURiNG HOW LONG DiD iT TOOK TO **EXECUTE** AN EXECUTABLE FiLE.
 
-> *Optimized builds, enforced by the harness — zo `--release`, clang `-O2`, rustc `-O`, odin `-o:speed`, go default; gleam on the BEAM VM. Min of warm interleaved runs. Scales: n-body n=500000, fannkuch n=11, spectralnorm N=5500; others use each program's built-in default. Gleam's wrapper ignores the scale argv, so its scaled rows are omitted.*
+> *Optimized builds, enforced by the harness — zo `--release`, clang `-O2`, rustc `-O`, odin `-o:speed`, go default; gleam on the BEAM VM. Min of warm interleaved runs. Scales: n-body n=500000, fannkuch n=11, spectralnorm N=5500. Others use each program's built-in default. Gleam's wrapper ignores the scale argv, so its scaled rows are omitted.*
 
 | Benchmark         | clang     | go        | rustc     | odin      | zo        | gleam     |
 | :---------------- | :-------- | :-------- | :-------- | :-------- | :-------- | :-------- |

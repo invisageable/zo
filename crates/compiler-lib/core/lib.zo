@@ -11,6 +11,7 @@ pub pack assert;
 pub pack bool;
 pub pack char;
 pub pack cmp;
+pub pack float;
 pub pack fmt;
 pub pack int;
 pub pack io;

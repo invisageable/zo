@@ -125,11 +125,29 @@ fn dump(step: usize, shared: &Arc<Mutex<Vec<UiCommand>>>) {
         }
       }
       UiCommand::Element {
-        tag, self_closing, ..
+        tag,
+        attrs,
+        self_closing,
       } => {
         let slash = if *self_closing { " /" } else { "" };
 
-        println!("ELEM {tag:?}{slash}");
+        // Attrs make state visible to a script: `value={x}`
+        // updates are the OBSERVABLE of an input-driven test
+        // (the temperature converter's whole behavior is two
+        // `value` attributes).
+        let mut printed = String::new();
+
+        for attr in attrs {
+          if let Some(text) = attr.as_str() {
+            printed.push_str(&format!(" {}=\"{text}\"", attr.name()));
+          } else if let Some(number) = attr.as_num() {
+            printed.push_str(&format!(" {}={number}", attr.name()));
+          } else {
+            printed.push_str(&format!(" {}", attr.name()));
+          }
+        }
+
+        println!("ELEM {tag:?}{printed}{slash}");
       }
       UiCommand::EndElement => println!("/ELEM"),
       UiCommand::Event {
