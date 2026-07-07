@@ -469,7 +469,7 @@ fn splice_tree_slice(
       return None;
     }
 
-    if clone.child_count > 0 {
+    if clone.child_count() > 0 {
       let new_child_start = clone.child_start as i64 + offset;
 
       // Debug-only canary against a misrecorded body whose

@@ -95,7 +95,7 @@ impl Tree {
       token,
       flags: 0,
       child_start: 0,
-      child_count: 0,
+      child_count_lo: 0,
     };
 
     self.nodes.push(header);
@@ -118,7 +118,7 @@ impl Tree {
       token,
       flags: NodeHeader::FLAG_HAS_VALUE,
       child_start: 0,
-      child_count: 0,
+      child_count_lo: 0,
     };
 
     self.nodes.push(header);
@@ -134,12 +134,12 @@ impl Tree {
     &mut self,
     node_index: u32,
     child_start: u32,
-    child_count: u16,
+    child_count: u32,
   ) {
     let node = &mut self.nodes[node_index as usize];
 
     node.child_start = child_start;
-    node.child_count = child_count;
+    node.set_child_count(child_count);
   }
 
   /// Attach a value to a node already in `nodes`, keeping
@@ -362,7 +362,7 @@ impl Tree {
         token: *token,
         flags: 0, // Will be set below for nodes with values
         child_start: 0,
-        child_count: 0,
+        child_count_lo: 0,
       });
 
       replacement_spans.push(*span);
@@ -407,8 +407,10 @@ impl Default for Tree {
 /// u16 + two u8s fill the remaining 4 bytes. `child_start`
 /// is u32 (not u16) so a single parse tree can address more
 /// than 65535 nodes — a 500K-line program is ~2.4M nodes.
-/// `child_count` stays u16: one node never has more than
-/// 65535 direct children.
+/// The child count is SPLIT: low 16 bits in `child_count_lo`,
+/// six high bits in the flag byte — the postorder range counts
+/// every DESCENDANT, not direct children, and a big zsx
+/// template overflows a bare u16 (see the flags doc).
 #[derive(Debug, Clone, Copy, Serialize, serde::Deserialize)]
 #[repr(C)]
 pub struct NodeHeader {
@@ -416,9 +418,10 @@ pub struct NodeHeader {
   /// buffer. 0 means no children (leaf node).
   pub child_start: u32,
 
-  /// Number of children in postorder range.
-  /// 0 means no children (leaf node).
-  pub child_count: u16,
+  /// Low 16 bits of the postorder child count — read through
+  /// [`Self::child_count`], never directly: the high bits live in
+  /// the flag byte. 0 means no children (leaf node).
+  pub child_count_lo: u16,
 
   /// Token kind (1 byte).
   pub token: Token,
@@ -426,13 +429,50 @@ pub struct NodeHeader {
   /// Flags for node properties (1 byte).
   /// Bit 0: has_value (symbol or literal).
   /// Bit 1: has_explicit_children (uses child_index sidecar).
-  /// Bit 2-7: reserved.
+  /// Bit 2-7: child-count high bits. A postorder range counts
+  /// EVERY descendant, and a 500k-line zsx template wrapped the
+  /// old bare u16 silently at 65,536 — the tail of the template
+  /// lost its children and the analyzer reported phantom
+  /// undefined variables. Packing six high bits here extends the
+  /// range to 2^22 (4M descendants) with zero header growth;
+  /// pre-existing serialized trees carry zeros here, so they
+  /// decode unchanged.
   pub flags: u8,
 }
 
 impl NodeHeader {
   pub const FLAG_HAS_VALUE: u8 = 0x01;
   pub const FLAG_HAS_EXPLICIT_CHILDREN: u8 = 0x02;
+  /// Flag bits 2-7 carry the child count's high bits.
+  pub const FLAG_COUNT_HIGH_MASK: u8 = 0xFC;
+  const COUNT_HIGH_SHIFT: u32 = 16;
+  const COUNT_FLAG_SHIFT: u32 = 2;
+  /// Largest representable postorder child count (22 bits).
+  pub const MAX_CHILD_COUNT: u32 = (1 << 22) - 1;
+
+  /// The postorder child count, reassembled from the split
+  /// encoding.
+  #[inline(always)]
+  pub fn child_count(&self) -> u32 {
+    let high = ((self.flags & Self::FLAG_COUNT_HIGH_MASK)
+      >> Self::COUNT_FLAG_SHIFT) as u32;
+
+    (high << Self::COUNT_HIGH_SHIFT) | self.child_count_lo as u32
+  }
+
+  /// Store the postorder child count into the split encoding.
+  #[inline(always)]
+  pub fn set_child_count(&mut self, count: u32) {
+    debug_assert!(
+      count <= Self::MAX_CHILD_COUNT,
+      "postorder child count {count} exceeds the 22-bit encoding",
+    );
+
+    self.child_count_lo = count as u16;
+    self.flags = (self.flags & !Self::FLAG_COUNT_HIGH_MASK)
+      | ((((count >> Self::COUNT_HIGH_SHIFT) as u8) << Self::COUNT_FLAG_SHIFT)
+        & Self::FLAG_COUNT_HIGH_MASK);
+  }
 
   #[inline(always)]
   pub fn has_value(&self) -> bool {
@@ -446,14 +486,14 @@ impl NodeHeader {
 
   #[inline(always)]
   pub fn is_leaf(&self) -> bool {
-    self.child_count == 0
+    self.child_count() == 0
   }
 
   /// Get the postorder range of children
   #[inline(always)]
   pub fn children_range(&self) -> Range<usize> {
     let start = self.child_start as usize;
-    let end = start + self.child_count as usize;
+    let end = start + self.child_count() as usize;
 
     start..end
   }

@@ -161,9 +161,9 @@ fn splice_round_trip_keeps_parent_child_edges_in_range() {
   for idx in start..end {
     let node = &host.nodes[idx];
 
-    if node.child_count > 0 {
+    if node.child_count() > 0 {
       let cs = node.child_start as usize;
-      let ce = cs + node.child_count as usize;
+      let ce = cs + node.child_count() as usize;
 
       assert!(
         cs >= start && ce <= end,

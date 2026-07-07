@@ -301,6 +301,31 @@ WE ARE MEASURiNG HOW LONG DiD iT TOOK TO **BUiLD** AN EXECUTABLE FiLE.
 | go       | 16.97 MB |
 | rustc    | —        |
 
+#### stress_zsx_10k.
+
+@RUN: `just zo_bench stress_zsx_10k`
+
+> *zsx template lowering at scale — 1,000 components composed into
+> one page (12,024 lines). zo-only: zsx has no counterpart in the
+> other languages. Build-time bench only.*
+
+| Compiler | min      | median      | mean     |
+| :------- | :------- | :---------- | :------- |
+| **zo**   | 19.52ms  | **21.50ms** | 21.51ms  |
+
+#### stress_zsx_500k.
+
+@RUN: `just zo_bench stress_zsx_500k`
+
+> *zsx template lowering at 500k-line scale — 45,400 components
+> (544,823 lines). zo-only. Build-time bench only. The analyzer
+> dominates (94%): template lowering is currently superlinear
+> (0.6 µs/line at 12k → 5.6 µs/line at 545k).*
+
+| Compiler | min      | median     | mean     |
+| :------- | :------- | :--------- | :------- |
+| **zo**   | 3.11s    | **3.18s**  | 3.16s    |
+
 #### threadring.
 
 @RUN: `just zo_bench threadring`

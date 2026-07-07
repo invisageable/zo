@@ -975,7 +975,7 @@ impl Compiler {
     let mut loads = Vec::new();
 
     for (i, node) in tree.nodes_with_token(Token::Load) {
-      if node.child_count == 0 {
+      if node.child_count() == 0 {
         continue;
       }
 

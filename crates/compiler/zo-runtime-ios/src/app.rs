@@ -12,7 +12,7 @@ use zo_runtime_render::asset::load_image_bytes;
 use zo_runtime_render::layout::{LayoutTree, Rect, collapse_text};
 use zo_runtime_render::render::{EventPayload, EventRegistry, build_event_map};
 use zo_ui_protocol::style::{
-  ComputedStyle, GlassStyle, Material, Rgba, StylePatch,
+  ComputedStyle, GlassStyle, Material, Overflow, Rgba, StylePatch,
 };
 use zo_ui_protocol::{Attr, ElementTag, EventKind, UiCommand};
 
@@ -33,9 +33,9 @@ use objc2_ui_kit::{
   UIApplication, UIApplicationLaunchOptionsKey, UIButton,
   UIButtonConfiguration, UIButtonType, UIColor, UIControlEvents,
   UIControlState, UIFont, UIGlassEffect, UIGlassEffectStyle, UIImage,
-  UIImageView, UILabel, UISegmentedControl, UISwitch, UITextBorderStyle,
-  UITextField, UIView, UIViewContentMode, UIViewController, UIVisualEffectView,
-  UIWindow,
+  UIImageView, UILabel, UIScrollView, UISegmentedControl, UISwitch,
+  UITextBorderStyle, UITextField, UIView, UIViewContentMode, UIViewController,
+  UIVisualEffectView, UIWindow,
 };
 #[cfg(target_os = "ios")]
 use objc2_ui_kit::{
@@ -150,6 +150,12 @@ enum PlacedView {
   /// children; it holds no text of its own. Its children stay flat
   /// siblings layered on top — no compositing requirement.
   Backdrop(Retained<UIView>),
+  /// A scrolling/clipping container → native `UIScrollView`. UIKit
+  /// owns the pan/momentum/deceleration; the solve owns geometry —
+  /// `contentSize` is the solved content box, and descendants mount
+  /// INSIDE (framed in the scroll view's local space) so they ride
+  /// its offset natively.
+  Scroll(Retained<UIScrollView>),
 }
 
 impl PlacedView {
@@ -171,6 +177,7 @@ impl PlacedView {
       // re-framed by the placement loop in the panel's local space.
       Self::GlassBackdrop(panel) => panel.set_frame(frame),
       Self::Backdrop(view) => view.setFrame(frame),
+      Self::Scroll(view) => view.setFrame(frame),
     }
   }
 
@@ -189,6 +196,8 @@ impl PlacedView {
       Self::Glass { panel, .. } => panel.outer.removeFromSuperview(),
       Self::GlassBackdrop(panel) => panel.outer.removeFromSuperview(),
       Self::Backdrop(view) => view.removeFromSuperview(),
+      // A scroll pane detaches with its mounted children.
+      Self::Scroll(view) => view.removeFromSuperview(),
     }
   }
 
@@ -218,7 +227,7 @@ impl PlacedView {
       // inner content (a label whose text the reconciler refreshes).
       Self::Glass { inner, .. } => inner.set_text(text),
       // A container surface paints no text.
-      Self::GlassBackdrop(_) | Self::Backdrop(_) => {}
+      Self::GlassBackdrop(_) | Self::Backdrop(_) | Self::Scroll(_) => {}
     }
   }
 }
@@ -687,11 +696,15 @@ impl SceneDelegate {
         let mtm = MainThreadMarker::from(self);
         let builder = ViewBuilder::new(&cmds, self, mtm, &images);
 
+        let scroll_ancestors = host.tree.scroll_ancestors().to_vec();
+        let content_sizes = host.tree.content_sizes().to_vec();
+
         for i in new_placements {
+          let nest = effective_parent(&parents, &scroll_ancestors, i);
           let (superview, frame) = attach_target(
             &host.container,
             &host.views,
-            parents[i],
+            nest,
             &rects,
             rects[i].1,
           );
@@ -701,6 +714,7 @@ impl SceneDelegate {
             frame,
             style: &styles[i],
             author: &authors[i],
+            content_size: content_sizes[i],
           };
 
           host.views.push(builder.place(rects[i].0, &placement));
@@ -783,11 +797,15 @@ impl SceneDelegate {
                   let mtm = MainThreadMarker::from(self);
                   let builder = ViewBuilder::new(&cmds, self, mtm, &images);
 
+                  let scroll_ancestors = host.tree.scroll_ancestors().to_vec();
+                  let content_sizes = host.tree.content_sizes().to_vec();
+
                   for i in new_placements {
+                    let nest = effective_parent(&parents, &scroll_ancestors, i);
                     let (superview, frame) = attach_target(
                       &host.container,
                       &host.views,
-                      parents[i],
+                      nest,
                       &rects,
                       rects[i].1,
                     );
@@ -796,6 +814,7 @@ impl SceneDelegate {
                       frame,
                       style: &styles[i],
                       author: &authors[i],
+                      content_size: content_sizes[i],
                     };
 
                     host.views.push(builder.place(rects[i].0, &placement));
@@ -853,14 +872,29 @@ impl SceneDelegate {
             .tree
             .solve((bounds.size.width as f32, bounds.size.height as f32));
           // Re-frame in the same space `render_into` placed each view:
-          // a nested glass child stays in its effect view's local
+          // a nested glass/scroll child stays in its parent's local
           // coordinates, so offset it by the parent's origin.
           let parents = host.tree.parents();
+          let scroll_ancestors = host.tree.scroll_ancestors();
+          let content_sizes = host.tree.content_sizes();
 
           for (index, (view, (_, rect))) in
             host.views.iter().zip(&rects).enumerate()
           {
-            view.set_frame(local_frame(parents[index], &rects, *rect));
+            let nest = effective_parent(parents, scroll_ancestors, index);
+
+            view.set_frame(local_frame(nest, &rects, *rect));
+
+            // A re-solve can change the content box (text edits,
+            // rows added) — keep the native scroll range in step.
+            if let PlacedView::Scroll(scroll) = view {
+              let (content_w, content_h) = content_sizes[index];
+
+              scroll.setContentSize(CGSize::new(
+                content_w as CGFloat,
+                content_h as CGFloat,
+              ));
+            }
           }
 
           for (index, text) in changed {
@@ -903,13 +937,16 @@ struct ViewBuilder<'a> {
 /// `place` stays within the argument budget.
 struct Placement<'a> {
   /// The superview to attach to — the top-level container for a flat
-  /// leaf, or a glass effect view's `contentView` for a nested one.
+  /// leaf, or a glass effect view's `contentView` / a scroll view's
+  /// interior for a nested one.
   superview: &'a UIView,
   /// The frame in `superview`'s local space (already offset by the
   /// parent's origin when nested).
   frame: CGRect,
   style: &'a ComputedStyle,
   author: &'a StylePatch,
+  /// The solved content box — a scroll container's `contentSize`.
+  content_size: (f32, f32),
 }
 
 impl<'a> ViewBuilder<'a> {
@@ -940,6 +977,7 @@ impl<'a> ViewBuilder<'a> {
       frame,
       style,
       author,
+      content_size: _,
     } = placement;
 
     match &self.cmds[index] {
@@ -1210,6 +1248,15 @@ impl<'a> ViewBuilder<'a> {
         PlacedView::Other(view)
       }
 
+      // A scrolling/clipping container → native `UIScrollView`.
+      // UIKit owns pan/momentum; the solve owns geometry. `hidden`
+      // clips without user scrolling.
+      UiCommand::Element { .. }
+        if !matches!(placement.style.overflow, Overflow::Visible) =>
+      {
+        self.scroll_container(placement)
+      }
+
       // Any other placed `Element` is a paintable container — layout
       // placed it only because it declared a surface. Paint that
       // surface as a backmost sibling; its children sit on top (a glass
@@ -1237,6 +1284,7 @@ impl<'a> ViewBuilder<'a> {
       frame,
       style,
       author,
+      content_size: _,
     } = placement;
     let label = UILabel::new(self.mtm);
 
@@ -1289,6 +1337,7 @@ impl<'a> ViewBuilder<'a> {
       frame,
       style,
       author,
+      content_size: _,
     } = placement;
 
     // Glass first: a glass card frosts the surface behind it. Keep the
@@ -1324,6 +1373,40 @@ impl<'a> ViewBuilder<'a> {
     superview.addSubview(&view);
 
     PlacedView::Backdrop(view)
+  }
+
+  /// Build, frame, and attach the native scroll view for a
+  /// scrolling/clipping container. Descendants mount inside it
+  /// (`attach_target` routes them here), framed in its local space,
+  /// so UIKit's own pan handling moves them — no offset bookkeeping
+  /// on our side. `contentSize` is the solved content box; `hidden`
+  /// keeps the clip but disables user scrolling.
+  fn scroll_container(&self, placement: &Placement) -> PlacedView {
+    let &Placement {
+      superview,
+      frame,
+      style,
+      author,
+      content_size,
+    } = placement;
+
+    let view =
+      UIScrollView::initWithFrame(UIScrollView::alloc(self.mtm), frame);
+
+    view.setContentSize(CGSize::new(
+      content_size.0 as CGFloat,
+      content_size.1 as CGFloat,
+    ));
+    view.setScrollEnabled(!matches!(style.overflow, Overflow::Hidden));
+    view.setClipsToBounds(true);
+
+    if author.background.is_some() {
+      view.setBackgroundColor(Some(&ui_color(style.background)));
+    }
+
+    superview.addSubview(&view);
+
+    PlacedView::Scroll(view)
   }
 }
 
@@ -1689,17 +1772,21 @@ fn render_into(
   // before its children (layout records a paintable container before
   // the leaves it wraps). A nested child attaches to its parent glass
   // effect view's `contentView`, framed in that view's local space.
+  let scroll_ancestors = tree.scroll_ancestors().to_vec();
+  let content_sizes = tree.content_sizes().to_vec();
   let mut views: Vec<PlacedView> = Vec::with_capacity(rects.len());
 
   for (i, (index, rect)) in rects.iter().enumerate() {
+    let nest = effective_parent(&parents, &scroll_ancestors, i);
     let (superview, frame) =
-      attach_target(container, &views, parents[i], &rects, *rect);
+      attach_target(container, &views, nest, &rects, *rect);
 
     let placement = Placement {
       superview: &superview,
       frame,
       style: &styles[i],
       author: &authors[i],
+      content_size: content_sizes[i],
     };
 
     views.push(builder.place(*index, &placement));
@@ -1732,12 +1819,31 @@ fn attach_target(
   match parent {
     Some(p) => match &views[p] {
       PlacedView::GlassBackdrop(panel) => (panel.content(), frame),
-      // Layout never nests a leaf under a non-glass surface, so this
+      // Descendants of a scroll container mount INSIDE it so they
+      // ride its native offset.
+      PlacedView::Scroll(view) => (Retained::into_super(view.clone()), frame),
+      // Layout never nests a leaf under any other surface, so this
       // would be a builder/runtime mismatch — fail loud rather than
       // misplace against an offset frame.
-      _ => panic!("nesting parent {p} is not a glass container"),
+      _ => panic!("nesting parent {p} is not a glass/scroll container"),
     },
     None => (Retained::from(container), frame),
+  }
+}
+
+/// The nesting parent a placement mounts under: the DEEPER of its
+/// glass parent and its nearest scrolling ancestor (a glass card
+/// inside a scroll pane nests under the pane's card, which itself
+/// nests under the pane). Deeper = larger placement index, since a
+/// container is always placed before its descendants.
+fn effective_parent(
+  parents: &[Option<usize>],
+  scroll_ancestors: &[Option<usize>],
+  index: usize,
+) -> Option<usize> {
+  match (parents[index], scroll_ancestors[index]) {
+    (Some(paint), Some(scroll)) => Some(paint.max(scroll)),
+    (paint, scroll) => paint.or(scroll),
   }
 }
 

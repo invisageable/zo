@@ -5,163 +5,163 @@ expression: parsing
 tree:
   nodes:
     - child_start: 1
-      child_count: 39
+      child_count_lo: 39
       token: Fun
       flags: 0
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: Ident
       flags: 1
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: LParen
       flags: 0
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: RParen
       flags: 0
     - child_start: 5
-      child_count: 34
+      child_count_lo: 34
       token: LBrace
       flags: 0
     - child_start: 6
-      child_count: 29
+      child_count_lo: 29
       token: Imu
       flags: 0
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: Ident
       flags: 1
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: TemplateAssign
       flags: 0
     - child_start: 9
-      child_count: 25
+      child_count_lo: 25
       token: TemplateFragmentStart
       flags: 0
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: LAngle
       flags: 0
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: Ident
       flags: 1
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: RAngle
       flags: 0
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: TemplateText
       flags: 1
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: LAngle
       flags: 0
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: Slash2
       flags: 0
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: Ident
       flags: 1
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: RAngle
       flags: 0
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: LAngle
       flags: 0
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: Ident
       flags: 1
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: RAngle
       flags: 0
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: TemplateText
       flags: 1
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: LAngle
       flags: 0
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: Slash2
       flags: 0
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: Ident
       flags: 1
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: RAngle
       flags: 0
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: LAngle
       flags: 0
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: Ident
       flags: 1
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: RAngle
       flags: 0
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: TemplateText
       flags: 1
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: LAngle
       flags: 0
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: Slash2
       flags: 0
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: Ident
       flags: 1
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: RAngle
       flags: 0
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: TemplateFragmentEnd
       flags: 0
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: Semicolon
       flags: 0
     - child_start: 36
-      child_count: 3
+      child_count_lo: 3
       token: Hash
       flags: 0
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: Ident
       flags: 1
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: Ident
       flags: 1
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: Semicolon
       flags: 0
     - child_start: 0
-      child_count: 0
+      child_count_lo: 0
       token: RBrace
       flags: 0
   values:

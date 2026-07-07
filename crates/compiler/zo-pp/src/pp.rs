@@ -1117,9 +1117,9 @@ impl PrettyPrinter {
 
     // Mark all child nodes
     for node in &tree.nodes {
-      if node.child_count > 0 {
+      if node.child_count() > 0 {
         let child_start = node.child_start as usize;
-        let child_end = child_start + node.child_count as usize;
+        let child_end = child_start + node.child_count() as usize;
 
         for child_idx in child_start..child_end {
           if child_idx < is_child.len() {
@@ -1218,9 +1218,9 @@ impl PrettyPrinter {
     self.buffer.newline();
 
     // Print children if any
-    if node.child_count > 0 {
+    if node.child_count() > 0 {
       let child_start = node.child_start as usize;
-      let child_end = child_start + node.child_count as usize;
+      let child_end = child_start + node.child_count() as usize;
 
       // Build parent continuation state for children
       let mut new_parent_continues = parent_continues.to_vec();
@@ -1231,7 +1231,7 @@ impl PrettyPrinter {
           continue;
         }
 
-        let is_last_child = i == node.child_count as usize - 1;
+        let is_last_child = i == node.child_count() as usize - 1;
 
         self.print_tree_node(Printee {
           tree,

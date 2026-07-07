@@ -2090,7 +2090,7 @@ impl<'a> Parser<'a> {
     self.emit_node(Token::Dot);
 
     let children_end = self.tree.nodes.len() as u32;
-    let count = (children_end - children_start) as u16;
+    let count = children_end - children_start;
 
     if count > 0 {
       self.tree.set_children(attr_node, children_start, count);
@@ -2508,7 +2508,7 @@ impl<'a> Parser<'a> {
         self.tree.set_children(
           introducer.node_index,
           introducer.children_start,
-          children_count as u16,
+          children_count,
         );
       }
 
@@ -2638,11 +2638,11 @@ impl<'a> Parser<'a> {
         }
       };
 
-      let children = if node.child_count > 0 {
+      let children = if node.child_count() > 0 {
         format!(
           " (children: {}..{})",
           node.child_start,
-          node.child_start + node.child_count as u32
+          node.child_start + node.child_count()
         )
       } else {
         "".into()
