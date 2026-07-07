@@ -372,6 +372,16 @@ pub struct Executor<'a> {
   /// function registers only after its body completes, so
   /// self/mutual splices can never recurse.
   component_templates: HashMap<Symbol, ValueId>,
+  /// `Insn::Template.id` → its index in `sir.instructions`.
+  /// Component splicing resolves a template PER USE SITE; the
+  /// old linear scan over the whole (growing) instruction
+  /// stream made a 45k-component page quadratic — 3 s of the
+  /// 500k-line zsx bench's 3.2 s. The stream is append-only
+  /// during execution, so recorded indexes stay valid; lookups
+  /// verify the hit and fall back to the scan, keeping
+  /// semantics identical for any emission path that bypasses
+  /// the recording site.
+  template_insn_index: HashMap<ValueId, usize>,
   /// Body fragment per component function, for instantiation:
   /// `<greeting name="world" />` re-executes the range with the
   /// params bound as compile-time constants, so each use site
@@ -1068,6 +1078,7 @@ impl<'a> Executor<'a> {
       current_function: None,
       fn_typed_param_loads: HashMap::default(),
       component_templates: HashMap::default(),
+      template_insn_index: HashMap::default(),
       component_fragments: HashMap::default(),
       pending_slot: Vec::new(),
       saw_slot_tag: false,
@@ -26162,6 +26173,9 @@ impl<'a> Executor<'a> {
       bindings,
     });
 
+    self
+      .template_insn_index
+      .insert(template_id, self.sir.instructions.len() - 1);
     self.sir_values.push(sir_value);
 
     // An anonymous fragment that is the body value of a
@@ -27026,17 +27040,10 @@ impl<'a> Executor<'a> {
         // align when the template is the program's first value;
         // a `mut count := 0` before the component shifted them
         // apart and the splice silently missed.
-        for insn in &self.sir.instructions {
-          if let Insn::Template {
-            id,
-            commands: child_cmds,
-            bindings,
-            ..
-          } = insn
-            && *id == local.value_id
-          {
-            return Some((child_cmds.clone(), bindings.clone()));
-          }
+        if let Some((child_cmds, bindings)) =
+          self.template_commands(local.value_id)
+        {
+          return Some((child_cmds.clone(), bindings.clone()));
         }
       }
     }
@@ -27044,21 +27051,39 @@ impl<'a> Executor<'a> {
     // Component function: the tag names a `-> </>` function whose
     // body fragment registered in `component_templates`.
     let tpl_id = *self.component_templates.get(&sym)?;
+    let (child_cmds, bindings) = self.template_commands(tpl_id)?;
 
-    for insn in &self.sir.instructions {
-      if let Insn::Template {
-        id,
-        commands: child_cmds,
+    Some((child_cmds.clone(), bindings.clone()))
+  }
+
+  /// The `Insn::Template` payload for `id` — indexed fast path
+  /// with a verified hit, linear-scan fallback for any template
+  /// emitted outside the recording site.
+  fn template_commands(
+    &self,
+    id: ValueId,
+  ) -> Option<(&Vec<UiCommand>, &TemplateBindings)> {
+    if let Some(&idx) = self.template_insn_index.get(&id)
+      && let Some(Insn::Template {
+        id: found,
+        commands,
         bindings,
         ..
-      } = insn
-        && *id == tpl_id
-      {
-        return Some((child_cmds.clone(), bindings.clone()));
-      }
+      }) = self.sir.instructions.get(idx)
+      && *found == id
+    {
+      return Some((commands, bindings));
     }
 
-    None
+    self.sir.instructions.iter().find_map(|insn| match insn {
+      Insn::Template {
+        id: found,
+        commands,
+        bindings,
+        ..
+      } if *found == id => Some((commands, bindings)),
+      _ => None,
+    })
   }
 
   /// Merge a spliced child template's reactive bindings into the

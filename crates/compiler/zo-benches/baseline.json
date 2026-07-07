@@ -42,10 +42,10 @@
     "zo_hot_avg_ns": 980549667
   },
   "stress_zsx_10k": {
-    "zo_hot_avg_ns": 21500334
+    "zo_hot_avg_ns": 19136917
   },
   "stress_zsx_500k": {
-    "zo_hot_avg_ns": 3183737500
+    "zo_hot_avg_ns": 415564166
   },
   "threadring": {
     "zo_hot_avg_ns": 6450958

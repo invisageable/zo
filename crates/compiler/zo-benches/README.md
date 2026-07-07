@@ -311,20 +311,18 @@ WE ARE MEASURiNG HOW LONG DiD iT TOOK TO **BUiLD** AN EXECUTABLE FiLE.
 
 | Compiler | min      | median      | mean     |
 | :------- | :------- | :---------- | :------- |
-| **zo**   | 19.52ms  | **21.50ms** | 21.51ms  |
+| **zo**   | 17.15ms  | **19.14ms** | 18.99ms  |
 
 #### stress_zsx_500k.
 
 @RUN: `just zo_bench stress_zsx_500k`
 
 > *zsx template lowering at 500k-line scale — 45,400 components
-> (544,823 lines). zo-only. Build-time bench only. The analyzer
-> dominates (94%): template lowering is currently superlinear
-> (0.6 µs/line at 12k → 5.6 µs/line at 545k).*
+> (544,823 lines). zo-only. Build-time bench only.*
 
-| Compiler | min      | median     | mean     |
-| :------- | :------- | :--------- | :------- |
-| **zo**   | 3.11s    | **3.18s**  | 3.16s    |
+| Compiler | min      | median       | mean     |
+| :------- | :------- | :----------- | :------- |
+| **zo**   | 414.15ms | **415.56ms** | 415.50ms |
 
 #### threadring.
 
