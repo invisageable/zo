@@ -25,7 +25,7 @@ use zo_token::Base;
 use zo_ty::{Ty, TyId, TyTable, struct_leaf_words};
 use zo_ui_protocol::closure_box;
 use zo_ui_protocol::codec;
-use zo_ui_protocol::{Attr, LIST_ITEM_SENTINEL, UiCommand};
+use zo_ui_protocol::{Attr, LIST_ITEM_SENTINEL, SlotKind, UiCommand};
 use zo_value::{FunctionKind, ValueId};
 use zo_writer_macho::{CODE_OFFSET, DebugFrameEntry, MachO, TEXT_SECTION_BASE};
 
@@ -653,11 +653,13 @@ pub struct ARM64Gen<'a> {
   /// `Text` bindings after every event dispatch without
   /// crossing the ABI.
   reactive_slots: HashMap<Symbol, u32>,
-  /// Per-template list of `(cmd_idx, slot_id, is_str)`
+  /// Per-template list of `(cmd_idx, slot_id, slot_kind)`
   /// triples to pass into the `text_bindings` array of
-  /// the `ZoRuntimeContext` at `#render` time. Built by the
-  /// same pre-pass that populates `reactive_slots`.
-  template_text_bindings: HashMap<ValueId, Vec<(u32, u32, bool)>>,
+  /// the `ZoRuntimeContext` at `#render` time. The [`SlotKind`]
+  /// tells the runtime how to format the cell (int / str /
+  /// float bits). Built by the same pre-pass that populates
+  /// `reactive_slots`.
+  template_text_bindings: HashMap<ValueId, Vec<(u32, u32, SlotKind)>>,
   /// Reactive `[]str` array slots — a list binding's `items_var`.
   /// `arr.push` on these lowers to `_zo_state_arr_push` (into the
   /// runtime's `ARR_STATE`) instead of the local realloc path,
@@ -692,10 +694,12 @@ pub struct ARM64Gen<'a> {
   /// Built by the same pre-pass.
   template_computed_bindings: HashMap<ValueId, Vec<ComputedBindingEntry>>,
   /// Per-template attribute bindings — `(cmd_idx, attr_idx,
-  /// slot, is_str)` — to emit into the `ZoRuntimeContext`'s
-  /// `AttrBindingAbi` array. The runtime re-applies each on
-  /// every event so e.g. `input_val = ""` clears the input.
-  template_attr_bindings: HashMap<ValueId, Vec<(u32, u32, u32, bool)>>,
+  /// slot, slot_kind)` — to emit into the `ZoRuntimeContext`'s
+  /// `AttrBindingAbi` array. The [`SlotKind`] tells the runtime
+  /// how to format the cell (int / str / float bits). The runtime
+  /// re-applies each on every event so e.g. `input_val = ""`
+  /// clears the input.
+  template_attr_bindings: HashMap<ValueId, Vec<(u32, u32, u32, SlotKind)>>,
   /// Monotonic counter minting each item-recipe blob's symbol
   /// (`RECIPE_BLOB_SYM_BASE + n`).
   next_recipe_blob: u32,
@@ -1780,17 +1784,17 @@ impl<'a> ARM64Gen<'a> {
           index: field,
           ty_id,
         } => {
-          if let Some(&param) = roots.get(&tuple.0) {
-            if matches!(resolve_ty(view.tys, *ty_id), Ty::Array(_)) {
-              let field = *field as u32;
+          if let Some(&param) = roots.get(&tuple.0)
+            && matches!(resolve_ty(view.tys, *ty_id), Ty::Array(_))
+          {
+            let field = *field;
 
-              field_vids.insert(dst.0, (param, field));
-              candidates.push(FieldPtrCandidate {
-                index,
-                param,
-                field,
-              });
-            }
+            field_vids.insert(dst.0, (param, field));
+            candidates.push(FieldPtrCandidate {
+              index,
+              param,
+              field,
+            });
           }
           // A root use inside TupleIndex is blessed by the
           // whitelist sweep below; field-vids used as a tuple
@@ -1802,7 +1806,7 @@ impl<'a> ARM64Gen<'a> {
           base, index: field, ..
         } => {
           if let Some(&param) = roots.get(&base.0) {
-            killed_fields.insert((param, *field as u32));
+            killed_fields.insert((param, *field));
           }
         }
         // Rebinding the parameter symbol invalidates every
@@ -2149,6 +2153,21 @@ impl<'a> ARM64Gen<'a> {
     self
       .type_of(vid)
       .is_some_and(|ty| ty.0 >= FLOAT_TYPE_ID_MIN && ty.0 <= FLOAT_TYPE_ID_MAX)
+  }
+
+  /// The [`SlotKind`] a reactive text / attr binding stamps for a
+  /// slot whose value has type `ty` — the runtime formats the cell
+  /// with it. `str` reads the parallel string store, `float` reads
+  /// the cell's `i64` back as `f64` bits, everything else prints as
+  /// an integer decimal.
+  fn reactive_slot_kind(&self, ty: TyId) -> SlotKind {
+    if ty.0 == STR_TYPE_ID {
+      SlotKind::Str
+    } else if ty.0 >= FLOAT_TYPE_ID_MIN && ty.0 <= FLOAT_TYPE_ID_MAX {
+      SlotKind::Float
+    } else {
+      SlotKind::Int
+    }
   }
 
   fn is_bool_value(&self, vid: ValueId) -> bool {
@@ -2770,16 +2789,17 @@ impl<'a> ARM64Gen<'a> {
         continue;
       };
 
-      let mut entries: Vec<(u32, u32, bool)> =
+      let mut entries: Vec<(u32, u32, SlotKind)> =
         Vec::with_capacity(bindings.text.len());
 
       for &(cmd_idx, sym) in &bindings.text {
         let slot = self.reactive_slot_for(sym);
-        let is_str = sym_first_store_ty
+        let kind = sym_first_store_ty
           .get(&sym)
-          .is_some_and(|t| t.0 == STR_TYPE_ID);
+          .map(|t| self.reactive_slot_kind(*t))
+          .unwrap_or(SlotKind::Int);
 
-        entries.push((cmd_idx as u32, slot, is_str));
+        entries.push((cmd_idx as u32, slot, kind));
       }
 
       self.template_text_bindings.insert(*id, entries);
@@ -2799,7 +2819,7 @@ impl<'a> ARM64Gen<'a> {
       // Each attr binding is also recorded so the runtime can
       // re-apply it (`AttrBindingAbi`); `attr_idx` is the
       // attribute's position within its element's `attrs`.
-      let mut attr_entries: Vec<(u32, u32, u32, bool)> = Vec::new();
+      let mut attr_entries: Vec<(u32, u32, u32, SlotKind)> = Vec::new();
 
       for (cmd_idx, attr) in &bindings.attrs {
         let Attr::Dynamic { var, .. } = attr else {
@@ -2815,11 +2835,12 @@ impl<'a> ARM64Gen<'a> {
         });
 
         if let Some(attr_idx) = attr_idx {
-          let is_str = sym_first_store_ty
+          let kind = sym_first_store_ty
             .get(&Symbol(*var))
-            .is_some_and(|t| t.0 == STR_TYPE_ID);
+            .map(|t| self.reactive_slot_kind(*t))
+            .unwrap_or(SlotKind::Int);
 
-          attr_entries.push((*cmd_idx as u32, attr_idx as u32, slot, is_str));
+          attr_entries.push((*cmd_idx as u32, attr_idx as u32, slot, kind));
         }
       }
 
@@ -4134,7 +4155,20 @@ impl<'a> ARM64Gen<'a> {
           if let Some(&state_slot) = self.reactive_slots.get(sym)
             && !self.reactive_arr_slots.contains(sym)
           {
-            if let Some(dst_reg) = self.alloc_reg(*dst) {
+            let is_float =
+              ty_id.0 >= FLOAT_TYPE_ID_MIN && ty_id.0 <= FLOAT_TYPE_ID_MAX;
+
+            if is_float {
+              // Reactive `float` read: the cell is an `i64` bit
+              // pattern, reloaded into a D register via `fmov` so
+              // float consumers read the value, not the raw bits.
+              if let Some(fp_dst) = self
+                .alloc_fp_reg(*dst)
+                .or_else(|| self.fp_reg_for_insn(idx))
+              {
+                self.emit_state_load_float(fp_dst, state_slot);
+              }
+            } else if let Some(dst_reg) = self.alloc_reg(*dst) {
               if self.is_struct_ty(*ty_id) {
                 self.emit_state_load_struct(dst_reg, state_slot);
               } else {
@@ -5543,6 +5577,25 @@ impl<'a> ARM64Gen<'a> {
         if let Some(&slot) = self.reactive_slots.get(name)
           && !self.reactive_arr_slots.contains(name)
         {
+          let is_float =
+            ty_id.0 >= FLOAT_TYPE_ID_MIN && ty_id.0 <= FLOAT_TYPE_ID_MAX;
+
+          if is_float {
+            // Reactive `float` write (seed + updates): the value is
+            // in a D register; its bits are copied to the integer
+            // state cell via `fmov`. Without this the store fell
+            // through to `alloc_reg` (None for a float) and dropped
+            // silently — the cell kept its zero seed.
+            if let Some(fp_src) = self
+              .alloc_fp_reg(*value)
+              .or_else(|| self.scan_fp_reg_back(idx))
+            {
+              self.emit_state_store_float(slot, fp_src);
+            }
+
+            return;
+          }
+
           let value_reg = match self.alloc_reg(*value) {
             Some(r) => r,
             None => return,
@@ -10715,8 +10768,8 @@ impl<'a> ARM64Gen<'a> {
       })
       .unwrap_or_default();
     let list_count = list_bindings.len();
-    // (cmd_idx, attr_idx, slot, is_str) per attr binding.
-    let attr_bindings: Vec<(u32, u32, u32, bool)> = self
+    // (cmd_idx, attr_idx, slot, slot_kind) per attr binding.
+    let attr_bindings: Vec<(u32, u32, u32, SlotKind)> = self
       .template_attr_bindings
       .get(&value)
       .cloned()
@@ -10764,12 +10817,12 @@ impl<'a> ARM64Gen<'a> {
     //   [sp + 88..96] computed_bindings_ptr
     //   [sp + 96..104] computed_bindings_count
     //   [sp + 104 .. +16*T] TextBinding[T] — 16B each:
-    //         cmd_idx u32 @0, slot_id u32 @4, is_str u32 @8,
+    //         cmd_idx u32 @0, slot_id u32 @4, slot_kind u32 @8,
     //         _pad u32 @12.
     //   [.. +24*L] ListBindingAbi[L] — 24B each: cmd_idx u32 @0,
     //         items_slot u32 @4, recipe_ptr @8, recipe_len @16.
     //   [.. +16*A] AttrBindingAbi[A] — 16B each: cmd_idx u32 @0,
-    //         attr_idx u32 @4, slot u32 @8, is_str u32 @12.
+    //         attr_idx u32 @4, slot u32 @8, slot_kind u32 @12.
     //   [.. +32*C] ConditionalBindingAbi[C] — 32B each:
     //         cmd_idx u32 @0, len u32 @4, slot u32 @8, _pad @12,
     //         payload_ptr @16, payload_len @24.
@@ -10840,11 +10893,11 @@ impl<'a> ARM64Gen<'a> {
     if bindings_count > 0 {
       // 16-byte `#[repr(C)] TextBinding` per entry,
       // emitted as two `i64` halves: low = cmd_idx |
-      // slot_id<<32, high = is_str (with _pad=0).
-      for (i, &(cmd_idx, slot_id, is_str)) in bindings.iter().enumerate() {
+      // slot_id<<32, high = slot_kind (with _pad=0).
+      for (i, &(cmd_idx, slot_id, slot_kind)) in bindings.iter().enumerate() {
         let entry_base = TEXT_BASE + (i as i16) * TEXT_STRIDE;
         let lo = (cmd_idx as u64) | ((slot_id as u64) << 32);
-        let hi = is_str as u64;
+        let hi = slot_kind as u64;
 
         self.emit_mov_imm_64(X9, lo);
         self.emitter.emit_str(X9, SP, entry_base);
@@ -10904,13 +10957,13 @@ impl<'a> ARM64Gen<'a> {
     if attr_count > 0 {
       // 16-byte `#[repr(C)] AttrBindingAbi` per entry, two i64
       // halves: low = cmd_idx | attr_idx<<32; high = slot |
-      // is_str<<32.
-      for (i, &(cmd_idx, attr_idx, slot, is_str)) in
+      // slot_kind<<32.
+      for (i, &(cmd_idx, attr_idx, slot, slot_kind)) in
         attr_bindings.iter().enumerate()
       {
         let entry_base = attr_base + (i as i16) * ATTR_STRIDE;
         let lo = (cmd_idx as u64) | ((attr_idx as u64) << 32);
-        let hi = (slot as u64) | ((is_str as u64) << 32);
+        let hi = (slot as u64) | ((slot_kind as u64) << 32);
 
         self.emit_mov_imm_64(X9, lo);
         self.emitter.emit_str(X9, SP, entry_base);
@@ -11159,6 +11212,31 @@ impl<'a> ARM64Gen<'a> {
     } else {
       SYM_STATE_SET
     });
+  }
+
+  /// Emit `mov w0, slot; bl _zo_state_get; fmov dst, x0` — the read
+  /// side of a reactive `float mut`. A `float` state value lives in a
+  /// D register at the consumer, but the state cell is an `i64`, so
+  /// the FFI hands back the bit pattern in `x0` and the `fmov`
+  /// reinterprets those bits as the `f64` (no conversion). The `bl`
+  /// clobbers the caller-saved FP bank, so `dst` is written after it.
+  fn emit_state_load_float(&mut self, dst: FpRegister, slot: u32) {
+    self.ensure_runtime_dylib_registered();
+    self.emitter.emit_mov_imm(X0, slot as u16);
+    self.emit_extern_call(SYM_STATE_GET);
+    self.emitter.emit_fmov_gp_to_fp(dst, X0);
+  }
+
+  /// Emit `fmov x1, value; mov w0, slot; bl _zo_state_set` — the write
+  /// side of a reactive `float mut`. The `f64` value lives in a D
+  /// register; the `fmov` copies its raw bits into `x1` so the integer
+  /// state cell stores the pattern `emit_state_load_float` reads back.
+  /// X1 is staged before `x0` for the same reason as `emit_state_store`.
+  fn emit_state_store_float(&mut self, slot: u32, value: FpRegister) {
+    self.ensure_runtime_dylib_registered();
+    self.emitter.emit_fmov_fp_to_gp(X1, value);
+    self.emitter.emit_mov_imm(X0, slot as u16);
+    self.emit_extern_call(SYM_STATE_SET);
   }
 
   /// Emit `mov w0, slot; bl _zo_state_get_struct; mov dst, x0` — the

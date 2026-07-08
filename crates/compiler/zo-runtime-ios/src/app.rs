@@ -27,15 +27,19 @@ use objc2_foundation::{
   NSArray, NSBundle, NSData, NSDictionary, NSObjectProtocol,
   NSOperatingSystemVersion, NSProcessInfo, NSString,
 };
+#[cfg(target_os = "ios")]
+use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes};
+#[cfg(target_os = "ios")]
+use objc2_quartz_core::CADisplayLink;
 #[cfg(target_os = "watchos")]
 use objc2_ui_kit::UIScreen;
 use objc2_ui_kit::{
   UIApplication, UIApplicationLaunchOptionsKey, UIButton,
   UIButtonConfiguration, UIButtonType, UIColor, UIControlEvents,
   UIControlState, UIFont, UIGlassEffect, UIGlassEffectStyle, UIImage,
-  UIImageView, UILabel, UIScrollView, UISegmentedControl, UISwitch,
-  UITextBorderStyle, UITextField, UIView, UIViewContentMode, UIViewController,
-  UIVisualEffectView, UIWindow,
+  UIImageView, UILabel, UIProgressView, UIScrollView, UISegmentedControl,
+  UISlider, UISwitch, UITextBorderStyle, UITextField, UIView,
+  UIViewContentMode, UIViewController, UIVisualEffectView, UIWindow,
 };
 #[cfg(target_os = "ios")]
 use objc2_ui_kit::{
@@ -78,6 +82,27 @@ thread_local! {
   /// it alive.
   static TARGET: RefCell<Option<Retained<SceneDelegate>>> =
     const { RefCell::new(None) };
+}
+
+#[cfg(target_os = "ios")]
+thread_local! {
+  /// The live frame clock — present exactly while the rendered
+  /// stream declares an `@tick` handler, so idle programs cost
+  /// nothing. A `thread_local` for the same reason as `WINDOW`.
+  static TICK: RefCell<Option<TickClock>> = const { RefCell::new(None) };
+}
+
+/// The vsync-bound frame source driving `@tick` handlers, plus the
+/// timing state for the dt payload.
+#[cfg(target_os = "ios")]
+struct TickClock {
+  /// Invalidated (which unregisters it from the run loop) when the
+  /// stream stops declaring a tick handler.
+  link: Retained<CADisplayLink>,
+  /// The previous fire's `timestamp()` in seconds; `None` before the
+  /// first fire, which therefore reads dt = 0 — same seeding as the
+  /// egui backend's frame clock.
+  last_timestamp: Option<f64>,
 }
 
 /// Per-process reactive wiring, built once at startup from the
@@ -129,6 +154,12 @@ enum PlacedView {
   /// children — the idiomatic iOS one-of-N picker; `@change`
   /// carries the chosen option's title.
   Segmented(Retained<UISegmentedControl>),
+  /// A `<progress>` → `UIProgressView`; the reactive `value` / `max`
+  /// attrs drive its fill on every reconcile.
+  Progress(Retained<UIProgressView>),
+  /// An `<input type="range">` → `UISlider`, firing `@input` with
+  /// the thumb's value on every movement.
+  SliderCtl(Retained<UISlider>),
   /// Reserved geometry for leaves the iOS path does not paint yet
   /// (image).
   Other(Retained<UIView>),
@@ -166,6 +197,8 @@ impl PlacedView {
       Self::Field(field) => field.setFrame(frame),
       Self::Switch(toggle) => toggle.setFrame(frame),
       Self::Segmented(control) => control.setFrame(frame),
+      Self::Progress(gauge) => gauge.setFrame(frame),
+      Self::SliderCtl(slider) => slider.setFrame(frame),
       Self::Other(view) => view.setFrame(frame),
       // Frame the glass panel; the inner view fills it at local origin,
       // so the solver's geometry stays the source of truth.
@@ -192,6 +225,8 @@ impl PlacedView {
       Self::Field(field) => field.removeFromSuperview(),
       Self::Switch(toggle) => toggle.removeFromSuperview(),
       Self::Segmented(control) => control.removeFromSuperview(),
+      Self::Progress(gauge) => gauge.removeFromSuperview(),
+      Self::SliderCtl(slider) => slider.removeFromSuperview(),
       Self::Other(view) => view.removeFromSuperview(),
       Self::Glass { panel, .. } => panel.outer.removeFromSuperview(),
       Self::GlassBackdrop(panel) => panel.outer.removeFromSuperview(),
@@ -220,9 +255,12 @@ impl PlacedView {
         }
       }
       Self::Other(_) => {}
-      // Switch / segmented state is driven by their controls, not
-      // by reconciled text.
-      Self::Switch(_) | Self::Segmented(_) => {}
+      // Switch / segmented / gauge / slider state is driven by their
+      // controls or attrs, not by reconciled text.
+      Self::Switch(_)
+      | Self::Segmented(_)
+      | Self::Progress(_)
+      | Self::SliderCtl(_) => {}
       // The glass wrapper holds no text of its own; defer to its
       // inner content (a label whose text the reconciler refreshes).
       Self::Glass { inner, .. } => inner.set_text(text),
@@ -430,6 +468,44 @@ define_class!(
         EventPayload::with_value(text),
       );
     }
+
+    /// `UISlider` movement → `@input`, carrying the thumb's value
+    /// as a decimal string. `ValueChanged` fires per movement — the
+    /// "immediately, not on release" contract.
+    #[unsafe(method(sliderMoved:))]
+    fn slider_moved(&self, sender: &UISlider) {
+      self.dispatch_widget_event(
+        sender.tag().to_string(),
+        EventKind::Input,
+        EventPayload::with_value(sender.value().to_string()),
+      );
+    }
+
+    /// `CADisplayLink` frame → every `@tick` handler in the stream.
+    /// dt comes from the link's own frame timestamps, so it is
+    /// vsync-exact rather than dispatch-jittery.
+    #[unsafe(method(tickFired:))]
+    fn tick_fired(&self, sender: &CADisplayLink) {
+      let now = sender.timestamp();
+      let dt_ms = TICK.with(|t| {
+        t.borrow_mut().as_mut().map(|clock| {
+          let dt_ms = clock
+            .last_timestamp
+            .map(|previous| (now - previous) * 1e3)
+            .unwrap_or(0.0);
+
+          clock.last_timestamp = Some(now);
+
+          dt_ms
+        })
+      });
+
+      // A queued frame can still land after `invalidate` dropped
+      // the clock — nothing to time against, nothing to dispatch.
+      if let Some(dt_ms) = dt_ms {
+        self.dispatch_tick(dt_ms);
+      }
+    }
   }
 
   unsafe impl NSObjectProtocol for SceneDelegate {}
@@ -556,6 +632,18 @@ define_class!(
         EventPayload::with_value(text),
       );
     }
+
+    /// `UISlider` movement → `@input`, carrying the thumb's value
+    /// as a decimal string. `ValueChanged` fires per movement — the
+    /// "immediately, not on release" contract.
+    #[unsafe(method(sliderMoved:))]
+    fn slider_moved(&self, sender: &UISlider) {
+      self.dispatch_widget_event(
+        sender.tag().to_string(),
+        EventKind::Input,
+        EventPayload::with_value(sender.value().to_string()),
+      );
+    }
   }
 
   unsafe impl NSObjectProtocol for SceneDelegate {}
@@ -598,6 +686,11 @@ fn present(window: &UIWindow, target: &SceneDelegate, mtm: MainThreadMarker) {
 
   window.setRootViewController(Some(&controller));
   window.makeKeyAndVisible();
+
+  // The first render may already declare a `@tick` handler; the
+  // frame clock must be running before any tap arrives.
+  #[cfg(target_os = "ios")]
+  sync_tick_clock(target, &cmds);
 }
 
 impl SceneDelegate {
@@ -634,13 +727,6 @@ impl SceneDelegate {
         runtime.registry.dispatch(&handler, &payload);
       }
 
-      // The handler mutated `shared` in place. The registry's
-      // report says exactly what happened: the delta names the one
-      // applicable fast path (or the wholesale rebuild); `InPlace`
-      // means `apply_dirty` patches O(dirty) placements with no
-      // structural scan and no stream clone.
-      let delta = runtime.report.lock().unwrap().delta.clone();
-
       // Radio group exclusivity: a tapped radio takes the filled
       // glyph and clears its same-`name` siblings immediately — a
       // plain `UIButton` does not self-toggle the way UISwitch /
@@ -653,241 +739,292 @@ impl SceneDelegate {
         }
       }
 
-      let Some(host) = runtime.host.as_mut() else {
+      self.reconcile_after_event(runtime);
+    });
+  }
+
+  /// Fire every `@tick` handler in the current stream with the
+  /// elapsed milliseconds since the previous frame, reconciling
+  /// after each dispatch exactly like a tap: the tick is an event
+  /// in the same queue, so competing user/tick interactions
+  /// serialize by construction.
+  #[cfg(target_os = "ios")]
+  fn dispatch_tick(&self, dt_ms: f64) {
+    RUNTIME.with(|r| {
+      let mut runtime = r.borrow_mut();
+      let Some(runtime) = runtime.as_mut() else {
         return;
       };
 
-      // `ZO_UI_TRACE=1` prints the patch path per event so a manual run
-      // confirms the incremental path fired, not a silent rebuild.
-      let mut ui_path = "patch (apply_dirty in place)";
-
-      // The append and mid-insert fast paths both build only the new
-      // items' views — existing placements keep their views and just
-      // re-frame. The tree op differs (tail vs positioned splice); the
-      // delta is a single variant, so at most one path can fire.
-      let built = {
+      // Dispatch goes by the Event command's own handler name — a
+      // tick can sit on any element, interactive or not. Collect
+      // the names first: the registry callback re-locks `shared`
+      // to refresh bindings, so the lock cannot span a dispatch.
+      let handlers: Vec<String> = {
         let cmds = runtime.shared.lock().unwrap();
 
-        match &delta {
-          ViewDelta::Appended(block) => host
-            .tree
-            .append_list_items(block.at, block.count, &cmds)
-            .map(|range| (range, "list-append (incremental)")),
-          ViewDelta::Inserted(block) => host
-            .tree
-            .insert_list_item(block.at, block.count, &cmds)
-            .map(|range| (range, "list-insert (incremental)")),
-          _ => None,
-        }
+        cmds
+          .iter()
+          .filter_map(|cmd| match cmd {
+            UiCommand::Event {
+              event_kind: EventKind::Tick,
+              handler,
+              ..
+            } => Some(handler.clone()),
+            _ => None,
+          })
+          .collect()
       };
 
-      let patched = if let Some((new_placements, built_path)) = built {
-        ui_path = built_path;
+      let payload = EventPayload::with_value(format!("{dt_ms:.3}"));
 
-        let cmds = runtime.shared.lock().unwrap().clone();
-        let bounds = host.container.bounds();
-        let rects = host
+      for handler in &handlers {
+        runtime.registry.dispatch(handler, &payload);
+        self.reconcile_after_event(runtime);
+      }
+    });
+  }
+
+  /// Patch the view tree against the refreshed command stream — the
+  /// shared post-dispatch path for taps, edits, and ticks.
+  fn reconcile_after_event(&self, runtime: &mut Runtime) {
+    // The handler mutated `shared` in place. The registry's
+    // report says exactly what happened: the delta names the one
+    // applicable fast path (or the wholesale rebuild); `InPlace`
+    // means `apply_dirty` patches O(dirty) placements with no
+    // structural scan and no stream clone.
+    let delta = runtime.report.lock().unwrap().delta.clone();
+
+    let Some(host) = runtime.host.as_mut() else {
+      return;
+    };
+
+    // `ZO_UI_TRACE=1` prints the patch path per event so a manual run
+    // confirms the incremental path fired, not a silent rebuild.
+    let mut ui_path = "patch (apply_dirty in place)";
+
+    // The append and mid-insert fast paths both build only the new
+    // items' views — existing placements keep their views and just
+    // re-frame. The tree op differs (tail vs positioned splice); the
+    // delta is a single variant, so at most one path can fire.
+    let built = {
+      let cmds = runtime.shared.lock().unwrap();
+
+      match &delta {
+        ViewDelta::Appended(block) => host
           .tree
-          .solve((bounds.size.width as f32, bounds.size.height as f32));
-        let styles = host.tree.styles().to_vec();
-        let authors = host.tree.authors().to_vec();
-        let parents = host.tree.parents().to_vec();
-        let images = host.tree.images().to_vec();
-        let mtm = MainThreadMarker::from(self);
-        let builder = ViewBuilder::new(&cmds, self, mtm, &images);
+          .append_list_items(block.at, block.count, &cmds)
+          .map(|range| (range, "list-append (incremental)")),
+        ViewDelta::Inserted(block) => host
+          .tree
+          .insert_list_item(block.at, block.count, &cmds)
+          .map(|range| (range, "list-insert (incremental)")),
+        _ => None,
+      }
+    };
 
-        let scroll_ancestors = host.tree.scroll_ancestors().to_vec();
-        let content_sizes = host.tree.content_sizes().to_vec();
+    let patched = if let Some((new_placements, built_path)) = built {
+      ui_path = built_path;
 
-        for i in new_placements {
-          let nest = effective_parent(&parents, &scroll_ancestors, i);
-          let (superview, frame) = attach_target(
-            &host.container,
-            &host.views,
-            nest,
-            &rects,
-            rects[i].1,
-          );
+      let cmds = runtime.shared.lock().unwrap().clone();
+      let bounds = host.container.bounds();
+      let rects = host
+        .tree
+        .solve((bounds.size.width as f32, bounds.size.height as f32));
+      let styles = host.tree.styles().to_vec();
+      let authors = host.tree.authors().to_vec();
+      let parents = host.tree.parents().to_vec();
+      let images = host.tree.images().to_vec();
+      let mtm = MainThreadMarker::from(self);
+      let builder = ViewBuilder::new(&cmds, self, mtm, &images);
 
-          let placement = Placement {
-            superview: &superview,
-            frame,
-            style: &styles[i],
-            author: &authors[i],
-            content_size: content_sizes[i],
-          };
+      let scroll_ancestors = host.tree.scroll_ancestors().to_vec();
+      let content_sizes = host.tree.content_sizes().to_vec();
 
-          host.views.push(builder.place(rects[i].0, &placement));
-        }
+      for i in new_placements {
+        let nest = effective_parent(&parents, &scroll_ancestors, i);
+        let (superview, frame) =
+          attach_target(&host.container, &host.views, nest, &rects, rects[i].1);
 
-        // Existing widgets re-frame below via the fast path; no
-        // text changed, so the patch list is empty.
+        let placement = Placement {
+          superview: &superview,
+          frame,
+          style: &styles[i],
+          author: &authors[i],
+          content_size: content_sizes[i],
+        };
+
+        host.views.push(builder.place(rects[i].0, &placement));
+      }
+
+      // Existing widgets re-frame below via the fast path; no
+      // text changed, so the patch list is empty.
+      Some(Vec::new())
+    } else if let ViewDelta::Removed(block) = &delta
+      && let Some(dropped) = host.tree.remove_list_item(block.at, block.count)
+    {
+      ui_path = "list-remove (detach + re-frame)";
+
+      // The pop fast path: detach just the dropped items' views and
+      // drop their slots; the survivors re-frame below.
+      for i in dropped.clone() {
+        host.views[i].detach();
+      }
+
+      host.views.drain(dropped);
+
+      Some(Vec::new())
+    } else if let ViewDelta::Moved(block) = &delta {
+      let cmds = runtime.shared.lock().unwrap();
+
+      if host.tree.move_list_item(*block, &cmds).is_some() {
+        ui_path = "list-move (relocate + re-frame)";
+
+        // The reordered item's view re-frames to its new solved slot
+        // below; no view is created or dropped.
         Some(Vec::new())
-      } else if let ViewDelta::Removed(block) = &delta
-        && let Some(dropped) = host.tree.remove_list_item(block.at, block.count)
-      {
-        ui_path = "list-remove (detach + re-frame)";
+      } else {
+        // A declined relocate still renders right: a reorder is
+        // same-length, so its text diffs are in `touched`.
+        let report = runtime.report.lock().unwrap();
 
-        // The pop fast path: detach just the dropped items' views and
-        // drop their slots; the survivors re-frame below.
-        for i in dropped.clone() {
-          host.views[i].detach();
-        }
+        Some(host.tree.apply_dirty(&report.touched, &cmds))
+      }
+    } else if let ViewDelta::MultiEdit(list_ops) = &delta {
+      ui_path = "list-multi-edit (replay + re-frame)";
 
-        host.views.drain(dropped);
+      // A length-changing multi-edit: replay the lowered ops in
+      // order — removes (descending) detach just the dropped items'
+      // views, inserts (ascending) build only the new items' views.
+      // Survivors keep their views and re-frame below; a bail from
+      // any op rebuilds via `None`.
+      let cmds = runtime.shared.lock().unwrap().clone();
+      let mut applied = true;
 
-        Some(Vec::new())
-      } else if let ViewDelta::Moved(block) = &delta {
-        let cmds = runtime.shared.lock().unwrap();
-
-        if host.tree.move_list_item(*block, &cmds).is_some() {
-          ui_path = "list-move (relocate + re-frame)";
-
-          // The reordered item's view re-frames to its new solved slot
-          // below; no view is created or dropped.
-          Some(Vec::new())
-        } else {
-          // A declined relocate still renders right: a reorder is
-          // same-length, so its text diffs are in `touched`.
-          let report = runtime.report.lock().unwrap();
-
-          Some(host.tree.apply_dirty(&report.touched, &cmds))
-        }
-      } else if let ViewDelta::MultiEdit(list_ops) = &delta {
-        ui_path = "list-multi-edit (replay + re-frame)";
-
-        // A length-changing multi-edit: replay the lowered ops in
-        // order — removes (descending) detach just the dropped items'
-        // views, inserts (ascending) build only the new items' views.
-        // Survivors keep their views and re-frame below; a bail from
-        // any op rebuilds via `None`.
-        let cmds = runtime.shared.lock().unwrap().clone();
-        let mut applied = true;
-
-        for op in list_ops {
-          match *op {
-            ListViewOp::Remove { at, count } => {
-              match host.tree.remove_list_item(at, count) {
-                Some(dropped) => {
-                  for i in dropped.clone() {
-                    host.views[i].detach();
-                  }
-
-                  host.views.drain(dropped);
+      for op in list_ops {
+        match *op {
+          ListViewOp::Remove { at, count } => {
+            match host.tree.remove_list_item(at, count) {
+              Some(dropped) => {
+                for i in dropped.clone() {
+                  host.views[i].detach();
                 }
-                None => {
-                  applied = false;
-                  break;
-                }
+
+                host.views.drain(dropped);
+              }
+              None => {
+                applied = false;
+                break;
               }
             }
-            ListViewOp::Insert { at, count, index } => {
-              match host.tree.insert_list_item_general(at, count, index, &cmds)
-              {
-                Some(new_placements) => {
-                  let bounds = host.container.bounds();
-                  let rects = host.tree.solve((
-                    bounds.size.width as f32,
-                    bounds.size.height as f32,
-                  ));
-                  let styles = host.tree.styles().to_vec();
-                  let authors = host.tree.authors().to_vec();
-                  let parents = host.tree.parents().to_vec();
-                  let images = host.tree.images().to_vec();
-                  let mtm = MainThreadMarker::from(self);
-                  let builder = ViewBuilder::new(&cmds, self, mtm, &images);
+          }
+          ListViewOp::Insert { at, count, index } => {
+            match host.tree.insert_list_item_general(at, count, index, &cmds) {
+              Some(new_placements) => {
+                let bounds = host.container.bounds();
+                let rects = host
+                  .tree
+                  .solve((bounds.size.width as f32, bounds.size.height as f32));
+                let styles = host.tree.styles().to_vec();
+                let authors = host.tree.authors().to_vec();
+                let parents = host.tree.parents().to_vec();
+                let images = host.tree.images().to_vec();
+                let mtm = MainThreadMarker::from(self);
+                let builder = ViewBuilder::new(&cmds, self, mtm, &images);
 
-                  let scroll_ancestors = host.tree.scroll_ancestors().to_vec();
-                  let content_sizes = host.tree.content_sizes().to_vec();
+                let scroll_ancestors = host.tree.scroll_ancestors().to_vec();
+                let content_sizes = host.tree.content_sizes().to_vec();
 
-                  for i in new_placements {
-                    let nest = effective_parent(&parents, &scroll_ancestors, i);
-                    let (superview, frame) = attach_target(
-                      &host.container,
-                      &host.views,
-                      nest,
-                      &rects,
-                      rects[i].1,
-                    );
-                    let placement = Placement {
-                      superview: &superview,
-                      frame,
-                      style: &styles[i],
-                      author: &authors[i],
-                      content_size: content_sizes[i],
-                    };
+                for i in new_placements {
+                  let nest = effective_parent(&parents, &scroll_ancestors, i);
+                  let (superview, frame) = attach_target(
+                    &host.container,
+                    &host.views,
+                    nest,
+                    &rects,
+                    rects[i].1,
+                  );
+                  let placement = Placement {
+                    superview: &superview,
+                    frame,
+                    style: &styles[i],
+                    author: &authors[i],
+                    content_size: content_sizes[i],
+                  };
 
-                    host.views.push(builder.place(rects[i].0, &placement));
-                  }
+                  host.views.push(builder.place(rects[i].0, &placement));
                 }
-                None => {
-                  applied = false;
-                  break;
-                }
+              }
+              None => {
+                applied = false;
+                break;
               }
             }
           }
         }
+      }
 
-        if applied {
-          Some(Vec::new())
-        } else {
-          ui_path = "rebuild (full)";
-
-          None
-        }
-      } else if matches!(delta, ViewDelta::InPlace) {
-        let cmds = runtime.shared.lock().unwrap();
-        let report = runtime.report.lock().unwrap();
-
-        Some(host.tree.apply_dirty(&report.touched, &cmds))
+      if applied {
+        Some(Vec::new())
       } else {
-        // `Rebuild`, or a structural fast path whose tree op declined
-        // above — fall back to the wholesale rebuild.
         ui_path = "rebuild (full)";
 
         None
-      };
-
-      if std::env::var_os("ZO_UI_TRACE").is_some() {
-        eprintln!("[zo-ui] {ui_path}");
       }
+    } else if matches!(delta, ViewDelta::InPlace) {
+      let cmds = runtime.shared.lock().unwrap();
+      let report = runtime.report.lock().unwrap();
 
-      let reconciled = match patched {
-        Some(changed) => Some(changed),
-        None => {
-          let cmds = runtime.shared.lock().unwrap().clone();
+      Some(host.tree.apply_dirty(&report.touched, &cmds))
+    } else {
+      // `Rebuild`, or a structural fast path whose tree op declined
+      // above — fall back to the wholesale rebuild.
+      ui_path = "rebuild (full)";
 
-          host.tree.reconcile(&cmds)
-        }
-      };
+      None
+    };
 
-      match reconciled {
-        // Fast path: structure unchanged. Re-solve (Taffy only
-        // re-measures the dirtied leaves), re-frame every view,
-        // and rewrite text on just the changed ones.
-        Some(changed) => {
-          let bounds = host.container.bounds();
-          let rects = host
-            .tree
-            .solve((bounds.size.width as f32, bounds.size.height as f32));
-          // Re-frame in the same space `render_into` placed each view:
-          // a nested glass/scroll child stays in its parent's local
-          // coordinates, so offset it by the parent's origin.
-          let parents = host.tree.parents();
-          let scroll_ancestors = host.tree.scroll_ancestors();
-          let content_sizes = host.tree.content_sizes();
+    if std::env::var_os("ZO_UI_TRACE").is_some() {
+      eprintln!("[zo-ui] {ui_path}");
+    }
 
-          for (index, (view, (_, rect))) in
-            host.views.iter().zip(&rects).enumerate()
-          {
-            let nest = effective_parent(parents, scroll_ancestors, index);
+    let reconciled = match patched {
+      Some(changed) => Some(changed),
+      None => {
+        let cmds = runtime.shared.lock().unwrap().clone();
 
-            view.set_frame(local_frame(nest, &rects, *rect));
+        host.tree.reconcile(&cmds)
+      }
+    };
 
+    match reconciled {
+      // Fast path: structure unchanged. Re-solve (Taffy only
+      // re-measures the dirtied leaves), re-frame every view,
+      // and rewrite text on just the changed ones.
+      Some(changed) => {
+        let cmds = runtime.shared.lock().unwrap();
+        let bounds = host.container.bounds();
+        let rects = host
+          .tree
+          .solve((bounds.size.width as f32, bounds.size.height as f32));
+        // Re-frame in the same space `render_into` placed each view:
+        // a nested glass/scroll child stays in its parent's local
+        // coordinates, so offset it by the parent's origin.
+        let parents = host.tree.parents();
+        let scroll_ancestors = host.tree.scroll_ancestors();
+        let content_sizes = host.tree.content_sizes();
+
+        for (index, (view, (command_index, rect))) in
+          host.views.iter().zip(&rects).enumerate()
+        {
+          let nest = effective_parent(parents, scroll_ancestors, index);
+
+          view.set_frame(local_frame(nest, &rects, *rect));
+
+          match view {
             // A re-solve can change the content box (text edits,
             // rows added) — keep the native scroll range in step.
-            if let PlacedView::Scroll(scroll) = view {
+            PlacedView::Scroll(scroll) => {
               let (content_w, content_h) = content_sizes[index];
 
               scroll.setContentSize(CGSize::new(
@@ -895,26 +1032,61 @@ impl SceneDelegate {
                 content_h as CGFloat,
               ));
             }
-          }
+            // `apply_dirty` reports only text edits; a gauge's
+            // fill and a slider's thumb live in reactive attrs,
+            // so they re-read their command's current attrs.
+            PlacedView::Progress(gauge) => {
+              if let Some(UiCommand::Element { attrs, .. }) =
+                cmds.get(*command_index)
+              {
+                gauge.setProgress(progress_fraction(attrs));
+              }
+            }
+            PlacedView::SliderCtl(slider) => {
+              if let Some(UiCommand::Element { attrs, .. }) =
+                cmds.get(*command_index)
+                && let Some(value) = attr_float(attrs, "value")
+              {
+                // Only a real programmatic change writes back —
+                // echoing the live drag would fight the user's
+                // thumb (the `Field::set_text` contract).
+                let value = value as f32;
 
-          for (index, text) in changed {
-            host.views[index].set_text(&text);
+                if (slider.value() - value).abs() > f32::EPSILON {
+                  slider.setValue(value);
+                }
+              }
+            }
+            _ => {}
           }
         }
-        // Structure changed (items added/removed): rebuild the
-        // container's widgets once from the new stream.
-        None => {
-          clear_subviews(&host.container);
 
-          let cmds = runtime.shared.lock().unwrap().clone();
-          let mtm = MainThreadMarker::from(self);
-          let (tree, views) = render_into(&cmds, &host.container, self, mtm);
-
-          host.tree = tree;
-          host.views = views;
+        for (index, text) in changed {
+          host.views[index].set_text(&text);
         }
       }
-    });
+      // Structure changed (items added/removed): rebuild the
+      // container's widgets once from the new stream.
+      None => {
+        clear_subviews(&host.container);
+
+        let cmds = runtime.shared.lock().unwrap().clone();
+        let mtm = MainThreadMarker::from(self);
+        let (tree, views) = render_into(&cmds, &host.container, self, mtm);
+
+        host.tree = tree;
+        host.views = views;
+      }
+    }
+
+    // The event may have replaced the stream; start or stop the
+    // frame clock to match its `@tick` declaration.
+    #[cfg(target_os = "ios")]
+    {
+      let cmds = runtime.shared.lock().unwrap();
+
+      sync_tick_clock(self, &cmds);
+    }
   }
 }
 
@@ -1125,6 +1297,44 @@ impl<'a> ViewBuilder<'a> {
         PlacedView::Button(button)
       }
 
+      // `<input type="range">` -> `UISlider`. `ValueChanged` fires
+      // per thumb movement (-> `@input`) — the "immediately, not on
+      // release" contract the other backends honour.
+      UiCommand::Element {
+        tag: ElementTag::Input,
+        attrs,
+        ..
+      } if attr_text(attrs, "type").as_deref() == Some("range") => {
+        let slider = UISlider::initWithFrame(UISlider::alloc(self.mtm), frame);
+        let min = attr_float(attrs, "min").unwrap_or(0.0);
+        let max = attr_float(attrs, "max").unwrap_or(100.0);
+        let value = attr_float(attrs, "value").unwrap_or(min);
+
+        slider.setMinimumValue(min as f32);
+        slider.setMaximumValue(max as f32);
+        slider.setValue(value as f32);
+
+        if let Some(id) = widget_id(attrs) {
+          slider.setTag(id);
+        }
+
+        // SAFETY: the scene delegate is live; `sliderMoved:` is a
+        // registered selector taking the sender.
+        let target_object: &AnyObject = self.target.as_ref();
+
+        unsafe {
+          slider.addTarget_action_forControlEvents(
+            Some(target_object),
+            sel!(sliderMoved:),
+            UIControlEvents::ValueChanged,
+          );
+        }
+
+        superview.addSubview(&slider);
+
+        PlacedView::SliderCtl(slider)
+      }
+
       // `<select>` -> `UISegmentedControl` over its `<option>`
       // children (gathered from the stream; Select is a layout leaf,
       // so its options are not placed separately).
@@ -1230,6 +1440,22 @@ impl<'a> ViewBuilder<'a> {
         superview.addSubview(&field);
 
         PlacedView::Field(field)
+      }
+
+      // `<progress value max>` -> `UIProgressView`; the fill is the
+      // clamped value/max fraction, mirroring the egui/web gauges.
+      UiCommand::Element {
+        tag: ElementTag::Progress,
+        attrs,
+        ..
+      } => {
+        let gauge =
+          UIProgressView::initWithFrame(UIProgressView::alloc(self.mtm), frame);
+
+        gauge.setProgress(progress_fraction(attrs));
+        superview.addSubview(&gauge);
+
+        PlacedView::Progress(gauge)
       }
 
       UiCommand::Element { tag, .. } if tag.is_text_tag() => {
@@ -1926,6 +2152,94 @@ fn attr_bool(attrs: &[Attr], name: &str) -> bool {
     Some(attr) => attr.as_str().map(|v| v != "false").unwrap_or(true),
     None => false,
   }
+}
+
+/// The numeric value of attribute `name` — stored as a number
+/// (`PropValue::Num`) or as a string to parse (the reactive
+/// rendered form, which carries decimals).
+fn attr_float(attrs: &[Attr], name: &str) -> Option<f64> {
+  attrs.iter().find(|a| a.name() == name).and_then(|a| {
+    a.as_num()
+      .map(f64::from)
+      .or_else(|| a.as_str().and_then(|text| text.parse().ok()))
+  })
+}
+
+/// The clamped `value`/`max` fill fraction of a `<progress>`
+/// element — `max <= 0` reads empty, mirroring the egui gauge.
+fn progress_fraction(attrs: &[Attr]) -> f32 {
+  let value = attr_float(attrs, "value").unwrap_or(0.0);
+  let max = attr_float(attrs, "max").unwrap_or(1.0);
+
+  if max > 0.0 {
+    (value / max).clamp(0.0, 1.0) as f32
+  } else {
+    0.0
+  }
+}
+
+/// Start or stop the frame clock to match the stream: a
+/// `CADisplayLink` runs exactly while a `@tick` handler is rendered,
+/// so idle programs never wake per frame. Called after the first
+/// render and after every event's reconcile — the two moments the
+/// stream can change.
+#[cfg(target_os = "ios")]
+fn sync_tick_clock(target: &SceneDelegate, cmds: &[UiCommand]) {
+  let wants_tick = cmds.iter().any(|cmd| {
+    matches!(
+      cmd,
+      UiCommand::Event {
+        event_kind: EventKind::Tick,
+        ..
+      }
+    )
+  });
+
+  TICK.with(|t| {
+    let mut clock = t.borrow_mut();
+
+    match (clock.is_some(), wants_tick) {
+      (false, true) => {
+        // SAFETY: the scene delegate is live (UIKit retains it for
+        // the scene's lifetime — and the link retains it too until
+        // `invalidate`) and `tickFired:` is a registered selector
+        // taking the sender.
+        let target_object: &AnyObject = target.as_ref();
+        let link = unsafe {
+          CADisplayLink::displayLinkWithTarget_selector(
+            target_object,
+            sel!(tickFired:),
+          )
+        };
+
+        // Common modes keep ticks flowing while a scroll gesture
+        // holds the run loop in tracking mode — no backend pauses
+        // its frame clock mid-gesture.
+        // SAFETY: the main run loop on the main thread; the mode
+        // constant is a Foundation static valid for the process.
+        unsafe {
+          link.addToRunLoop_forMode(
+            &NSRunLoop::mainRunLoop(),
+            NSRunLoopCommonModes,
+          );
+        }
+
+        *clock = Some(TickClock {
+          link,
+          last_timestamp: None,
+        });
+      }
+      (true, false) => {
+        // `invalidate` unregisters the link from the run loop and
+        // releases its target reference; dropping the clock
+        // releases ours.
+        if let Some(stopped) = clock.take() {
+          stopped.link.invalidate();
+        }
+      }
+      _ => {}
+    }
+  });
 }
 
 /// Apply radio group exclusivity after a radio tap: the tapped

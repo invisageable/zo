@@ -278,3 +278,20 @@ fn emit_mulh_encodings() {
   assert_eq!(read_insn(&emitter.code(), 8), 0x9B42_7C23);
   assert_eq!(read_insn(&emitter.code(), 12), 0x9BC7_7CC5);
 }
+
+/// Exact words for FMOV Xd, Dn — the FP-to-GP bit-copy that hands a
+/// `float` reactive value's bit pattern to the integer state FFI.
+/// Verified against `llvm-mc -triple=arm64` (`fmov x0,d0 = 9e660000`,
+/// `fmov x1,d5 = 9e6600a1`, `fmov x9,d31 = 9e6603e9`).
+#[test]
+fn emit_fmov_fp_to_gp_encodings() {
+  let mut emitter = ARM64Emitter::new();
+
+  emitter.emit_fmov_fp_to_gp(X0, D0);
+  emitter.emit_fmov_fp_to_gp(Register::new(1), D5);
+  emitter.emit_fmov_fp_to_gp(Register::new(9), FpRegister::new(31));
+
+  assert_eq!(read_insn(&emitter.code(), 0), 0x9E66_0000);
+  assert_eq!(read_insn(&emitter.code(), 4), 0x9E66_00A1);
+  assert_eq!(read_insn(&emitter.code(), 8), 0x9E66_03E9);
+}

@@ -204,11 +204,13 @@ objc2-foundation = { version = "0.3", features = [
   "NSString",
   "NSArray",
   "NSObject",
+  "NSObjCRuntime",
   "NSDictionary",
   "NSGeometry",
   "NSProcessInfo",
   "NSData",
   "NSBundle",
+  "NSRunLoop",
 ] }
 objc2-ui-kit = { version = "0.3", features = [
   "UIApplication",
@@ -235,6 +237,8 @@ objc2-ui-kit = { version = "0.3", features = [
   "UIScrollView",
   "UISwitch",
   "UISegmentedControl",
+  "UIProgressView",
+  "UISlider",
   "UIImage",
   "UIImageView",
   "objc2-core-foundation",
@@ -242,6 +246,7 @@ objc2-ui-kit = { version = "0.3", features = [
   "objc2-core-graphics",
 ] }
 objc2-quartz-core = { version = "0.3", features = [
+  "CADisplayLink",
   "CALayer",
   "objc2-core-graphics",
 ] }

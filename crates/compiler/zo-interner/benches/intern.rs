@@ -141,7 +141,7 @@ fn per_thread_remap(c: &mut Criterion) {
       let mut global = Interner::new();
 
       for (local, symbols) in locals {
-        let remap: Vec<Symbol> = (0..local.len() as u32)
+        let remap: Vec<Symbol> = (0..local.len())
           .map(|i| global.intern(local.get(Symbol::new(i))))
           .collect();
 

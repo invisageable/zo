@@ -2329,7 +2329,6 @@ impl<'a> Executor<'a> {
 
       for (i, v) in world.vars.iter().enumerate() {
         let lit = world.var_literals.get(i).cloned().flatten();
-        let v = v.clone();
 
         let v = if let Some(ref exported_lit) = lit {
           use zo_module_resolver::ExportedLiteral;
@@ -2342,9 +2341,9 @@ impl<'a> Executor<'a> {
             ExportedLiteral::Bytes(b) => self.values.store_int(*b as u64),
           };
 
-          Local { value_id, ..v }
+          Local { value_id, ..*v }
         } else {
-          v
+          *v
         };
 
         if let Some(pack) = v.owning_pack {
@@ -8663,6 +8662,17 @@ impl<'a> Executor<'a> {
     let mut closures: Vec<usize> = Vec::new();
     let mut idx = body_start;
 
+    // An event handler runs AFTER its closure was created, so a `mut`
+    // it merely READS must resolve to the live cell too — a by-value
+    // capture would freeze the stale creation-time value (and a
+    // `float` capture crashes: the reactive dispatcher invokes the
+    // handler with no env, so the capture load dereferences garbage).
+    // Scoped to template functions so ordinary `map` / callback
+    // closures keep by-value capture; `spawn` bodies are skipped
+    // below and snapshot by value regardless.
+    let has_template = (body_start..body_end)
+      .any(|i| self.tree.nodes[i].token == Token::TemplateAssign);
+
     while idx < body_end {
       while closures.last().is_some_and(|&end| idx >= end) {
         closures.pop();
@@ -8685,10 +8695,18 @@ impl<'a> Executor<'a> {
         _ => {}
       }
 
-      if !closures.is_empty()
-        && let Some(sym) = self.write_target_at(idx, body_start, body_end)
-      {
-        cells.insert(sym);
+      if !closures.is_empty() {
+        if let Some(sym) = self.write_target_at(idx, body_start, body_end) {
+          cells.insert(sym);
+        } else if has_template
+          && node.token == Token::Ident
+          && let Some(NodeValue::Symbol(sym)) = self.node_value(idx)
+        {
+          // Over-collects (fn names, fields, closure params); the
+          // `state_vars` filter keeps only mutable outer locals and
+          // `identify_captures` skips params, so the noise is inert.
+          cells.insert(sym);
+        }
       }
 
       idx += 1;
@@ -8993,6 +9011,11 @@ impl<'a> Executor<'a> {
 
     let mut closure_sir = Sir::new();
     closure_sir.next_value_id = self.sir.next_value_id;
+    // Carry the label counter so the closure's `Insn::Label` ids stay
+    // globally unique — codegen resolves every branch fixup against
+    // one flat label map, so two closures restarting at `L0` would
+    // make the first's `jmp L0` bind to the second's epilogue.
+    closure_sir.next_label_id = self.sir.next_label_id;
 
     let outer_sir = std::mem::replace(&mut self.sir, closure_sir);
 
@@ -9261,6 +9284,7 @@ impl<'a> Executor<'a> {
     let closure_sir = std::mem::replace(&mut self.sir, outer_sir);
 
     self.sir.next_value_id = closure_sir.next_value_id;
+    self.sir.next_label_id = closure_sir.next_label_id;
     self.deferred_closures.extend(closure_sir.instructions);
     self
       .deferred_closure_node_idxs
@@ -25932,6 +25956,9 @@ impl<'a> Executor<'a> {
           // after the outer fragment finishes.
           let mut closure_sir = Sir::new();
           closure_sir.next_value_id = self.sir.next_value_id;
+          // Keep label ids globally unique across closures (see the
+          // note at the primary closure-emission site).
+          closure_sir.next_label_id = self.sir.next_label_id;
           let outer_sir = std::mem::replace(&mut self.sir, closure_sir);
 
           let body_start = 1u32;
@@ -26062,6 +26089,7 @@ impl<'a> Executor<'a> {
           let closure_sir = std::mem::replace(&mut self.sir, outer_sir);
 
           self.sir.next_value_id = closure_sir.next_value_id;
+          self.sir.next_label_id = closure_sir.next_label_id;
           self.deferred_closures.extend(closure_sir.instructions);
           self
             .deferred_closure_node_idxs

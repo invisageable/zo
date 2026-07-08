@@ -1,0 +1,102 @@
+-- tests-headless-pass: float reactive state. A `@tick` handler
+-- accumulates elapsed seconds into a `float` cell and clamps at the
+-- duration; `<progress value={elapsed} max={duration}>` and the
+-- `{shown}s` label read those float cells. Exercises three fixes: a
+-- `float` state cell stores the f64 bit pattern in the i64 buffer
+-- (`fmov` across the state FFI), a read-only reactive `mut`
+-- (`duration`, read in `@tick`, written in `@input`) resolves to its
+-- live cell instead of a stale by-value capture, and two closures
+-- keep globally-unique branch labels so `@tick`'s exit branch can't
+-- bind to `@input`'s epilogue.
+
+load core::zsx::*;
+
+fun main() {
+  mut elapsed: float = 0.0;
+  mut duration: float = 15.0;
+  mut shown: str = "0";
+
+  imu app: </> ::= <div @tick={fn(e) => {
+    match e.value.parse_float() {
+      Option::Some(dt_ms) => {
+        if elapsed < duration {
+          mut next: float = elapsed + dt_ms / 1000.0;
+
+          if next > duration {
+            next = duration;
+          }
+
+          elapsed = next;
+          shown = elapsed.to_str();
+        }
+      }
+      Option::None => {}
+    };
+  }}>
+    <progress value={elapsed} max={duration} />
+    <p>{shown}s</p>
+    <input
+      type="range"
+      value={duration}
+      @input={fn(e) => {
+        match e.value.parse_float() {
+          Option::Some(next) => duration = next,
+          Option::None => {}
+        };
+      }}
+    />
+  </div>;
+
+  #render app;
+}
+
+-- SCRIPT: tick:0:100 ; tick:0:400 ; tick:0:20000
+-- EXPECTED RENDER:
+-- @@ZO_HEADLESS_STEP 0
+-- ELEM Div
+-- EVENT Tick __closure_0
+-- ELEM Progress value=0 max=15 /
+-- ELEM P
+-- TEXT 0
+-- TEXT s
+-- /ELEM
+-- ELEM Input type="range" value=15 /
+-- EVENT Input __closure_1
+-- /ELEM
+-- @@ZO_HEADLESS_END 0
+-- @@ZO_HEADLESS_STEP 1
+-- ELEM Div
+-- EVENT Tick __closure_0
+-- ELEM Progress value="0.1" max=15 /
+-- ELEM P
+-- TEXT 0.1
+-- TEXT s
+-- /ELEM
+-- ELEM Input type="range" value=15 /
+-- EVENT Input __closure_1
+-- /ELEM
+-- @@ZO_HEADLESS_END 1
+-- @@ZO_HEADLESS_STEP 2
+-- ELEM Div
+-- EVENT Tick __closure_0
+-- ELEM Progress value="0.5" max=15 /
+-- ELEM P
+-- TEXT 0.5
+-- TEXT s
+-- /ELEM
+-- ELEM Input type="range" value=15 /
+-- EVENT Input __closure_1
+-- /ELEM
+-- @@ZO_HEADLESS_END 2
+-- @@ZO_HEADLESS_STEP 3
+-- ELEM Div
+-- EVENT Tick __closure_0
+-- ELEM Progress value=15 max=15 /
+-- ELEM P
+-- TEXT 15
+-- TEXT s
+-- /ELEM
+-- ELEM Input type="range" value=15 /
+-- EVENT Input __closure_1
+-- /ELEM
+-- @@ZO_HEADLESS_END 3

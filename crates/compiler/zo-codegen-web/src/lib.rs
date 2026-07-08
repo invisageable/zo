@@ -252,6 +252,19 @@ impl WebGen {
 
   fn render_command(&mut self, cmd: &UiCommand, idx: usize) {
     match cmd {
+      UiCommand::Event {
+        event_kind: zo_ui_protocol::EventKind::Tick,
+        widget_id,
+        ..
+      } => {
+        // The frame clock has no DOM event to listen for — the
+        // bridge's rAF pump reads this marker and posts
+        // `tick:<id>:<dt>` frames while it exists.
+        self.html_buffer.push_str(&format!(
+          "<script>window.__ZO_TICK_ID='{widget_id}';</script>"
+        ));
+      }
+
       UiCommand::Event { .. } => {
         // Events are handled via data attributes and JS.
       }
@@ -305,7 +318,16 @@ impl WebGen {
         }
 
         if *self_closing {
-          self.html_buffer.push_str(" />\n");
+          // HTML only honours the `/` on VOID elements — on
+          // anything else (`<progress />`, `<div />`) browsers
+          // parse an OPEN tag and swallow every following
+          // sibling as content. Serialize non-void
+          // self-closers as an explicit open+close pair.
+          if is_html_void(tag_name) {
+            self.html_buffer.push_str(" />\n");
+          } else {
+            self.html_buffer.push_str(&format!("></{tag_name}>\n"));
+          }
         } else {
           self.html_buffer.push('>');
           self.container_stack.push(tag_name.to_string());
@@ -486,11 +508,49 @@ fn is_boolean_attr(name: &str) -> bool {
   )
 }
 
+/// The HTML void elements — the only tags whose serialized
+/// form may end with `/>` and still parse as closed.
+fn is_html_void(tag: &str) -> bool {
+  matches!(
+    tag,
+    "area"
+      | "base"
+      | "br"
+      | "col"
+      | "embed"
+      | "hr"
+      | "img"
+      | "input"
+      | "link"
+      | "meta"
+      | "source"
+      | "track"
+      | "wbr"
+  )
+}
+
 #[cfg(test)]
 mod tests {
   use super::{WebGen, escape_html, is_absolute_fs_path, normalize_uri_path};
 
   use zo_ui_protocol::{Attr, ElementTag, PropValue, UiCommand};
+
+  #[test]
+  fn non_void_self_closer_serializes_open_close() {
+    // `<progress />` must NOT reach the browser as `/>` — HTML
+    // ignores the slash on non-void tags and swallows every
+    // following sibling as fallback content.
+    let mut renderer = WebGen::new();
+    let commands = vec![UiCommand::Element {
+      tag: ElementTag::Progress,
+      attrs: vec![Attr::parse_prop("value", "5")],
+      self_closing: true,
+    }];
+    let html = renderer.render_to_html(&commands);
+
+    assert!(html.contains("></progress>"), "got: {html}");
+    assert!(!html.contains("/>\n"), "got: {html}");
+  }
 
   #[test]
   fn test_escape_html() {

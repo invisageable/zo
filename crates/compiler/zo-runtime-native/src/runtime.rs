@@ -3,8 +3,9 @@
 use crate::renderer::Renderer;
 
 use zo_runtime_render::render::{
-  EventRegistry, Render, RuntimeConfig, build_event_map,
+  EventPayload, EventRegistry, Render, RuntimeConfig, build_event_map,
 };
+use zo_ui_protocol::EventKind;
 use zo_ui_protocol::UiCommand;
 use zo_ui_protocol::loader::LibraryLoader;
 
@@ -83,6 +84,7 @@ impl Runtime {
           renderer: self.renderer,
           commands: self.commands,
           events: self.events,
+          last_tick: None,
         }))
       }),
     )
@@ -105,6 +107,10 @@ struct App {
   /// mutating state. Each frame reads the current commands.
   commands: Arc<Mutex<Vec<UiCommand>>>,
   events: EventRegistry,
+  /// Previous tick instant — `None` while no `@tick` handler is
+  /// in the stream, so an idle program schedules no repaints and
+  /// the first tick after (re)appearing reads dt = 0.
+  last_tick: Option<std::time::Instant>,
 }
 
 impl eframe::App for App {
@@ -154,6 +160,48 @@ impl eframe::App for App {
               self.events.dispatch(handler_name, &payload);
             }
           }
+        }
+
+        // Frame clock: each `@tick` handler in the stream fires
+        // once per frame with the elapsed milliseconds since the
+        // previous frame as its payload. Dispatch goes by the
+        // Event command's own handler name — a tick can sit on
+        // any element, interactive or not. `request_repaint`
+        // keeps frames coming only while a tick handler exists;
+        // user and tick events share one queue, so competing
+        // interactions serialize by construction.
+        let now = std::time::Instant::now();
+        let mut ticked = false;
+
+        for command in &commands {
+          let UiCommand::Event {
+            event_kind: EventKind::Tick,
+            handler,
+            ..
+          } = command
+          else {
+            continue;
+          };
+
+          let dt_ms = self
+            .last_tick
+            .map(|previous| now.duration_since(previous).as_secs_f64() * 1e3)
+            .unwrap_or(0.0);
+
+          zo_runtime_render::aot::set_event_row(-1);
+          self.events.dispatch(
+            handler,
+            &EventPayload::with_value(format!("{dt_ms:.3}")),
+          );
+
+          ticked = true;
+        }
+
+        if ticked {
+          self.last_tick = Some(now);
+          ui.ctx().request_repaint();
+        } else {
+          self.last_tick = None;
         }
       });
   }

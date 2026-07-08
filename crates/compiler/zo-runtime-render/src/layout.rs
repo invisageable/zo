@@ -39,6 +39,12 @@ const IMAGE_FALLBACK: f32 = 256.0;
 /// height falls out of the line measure.
 const INPUT_WIDTH: f32 = 180.0;
 
+/// Default box of a `<progress>` gauge leaf — browsers render
+/// roughly a 160×16 bar; egui's `ProgressBar` fills whatever box
+/// it is given.
+const PROGRESS_WIDTH: f32 = 160.0;
+const PROGRESS_HEIGHT: f32 = 16.0;
+
 /// Intrinsic box for a checkbox / radio leaf (`<input
 /// type="checkbox|radio">`). The native control (egui checkbox,
 /// `UISwitch`/radio `UIButton`) draws inside this; without an
@@ -1443,6 +1449,12 @@ fn leaf_size_override(
       width: Dimension::length(SELECT_WIDTH),
       height: Dimension::length(SELECT_HEIGHT),
     }),
+    // A gauge draws a bar, not text — pin the box so the solver
+    // reserves real space (mirrors the checkbox rationale).
+    ElementTag::Progress => Some(TaffySize {
+      width: Dimension::length(PROGRESS_WIDTH),
+      height: Dimension::length(PROGRESS_HEIGHT),
+    }),
     _ => None,
   }
 }
@@ -1459,6 +1471,7 @@ fn is_leaf_tag(tag: &ElementTag) -> bool {
         | ElementTag::Input
         | ElementTag::Textarea
         | ElementTag::Select
+        | ElementTag::Progress
     )
 }
 

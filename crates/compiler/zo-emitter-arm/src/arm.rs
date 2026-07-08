@@ -59,6 +59,7 @@ const ASRV: u32 = 0x9AC02800;
 const STP_PRE: u32 = 0xA9800000;
 const LDP_POST: u32 = 0xA8C00000;
 const FMOV_GP_FP: u32 = 0x9E670000;
+const FMOV_FP_GP: u32 = 0x9E660000;
 const FMOV_FP_FP: u32 = 0x1E604000;
 const FADD: u32 = 0x1E602800;
 const FSUB: u32 = 0x1E603800;
@@ -901,6 +902,17 @@ impl ARM64Emitter {
   /// FMOV Dd, Xn — move GP register to FP register.
   pub fn emit_fmov_gp_to_fp(&mut self, dst: FpRegister, src: Register) {
     let insn = FMOV_GP_FP | ((src.index() as u32) << 5) | (dst.index() as u32);
+
+    self.emit_u32(insn);
+  }
+
+  /// FMOV Xd, Dn — move FP register bit-pattern to a GP register.
+  /// The reverse of [`emit_fmov_gp_to_fp`]: copies the raw 64 bits
+  /// (no conversion), which is how a `float` reactive state value
+  /// crosses to the integer `zo_state_set` FFI (`sf=1, type=01,
+  /// rmode=00, opcode=110`).
+  pub fn emit_fmov_fp_to_gp(&mut self, dst: Register, src: FpRegister) {
+    let insn = FMOV_FP_GP | ((src.index() as u32) << 5) | (dst.index() as u32);
 
     self.emit_u32(insn);
   }

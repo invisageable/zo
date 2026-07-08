@@ -29,6 +29,20 @@
     }
   });
 
+  // Change events on selects with data-id — the dropdown's
+  // committed choice, payload = the selected value.
+  document.addEventListener('change', function(event) {
+    const select = event.target.closest && event.target.closest('select');
+
+    if (select) {
+      const id = select.dataset.id;
+
+      if (id && window.ipc) {
+        window.ipc.postMessage('change:' + id + ':' + select.value);
+      }
+    }
+  });
+
   // Focus events on elements with data-id.
   document.addEventListener('focus', function(event) {
     const el = event.target.closest && event.target.closest('[data-id]');
@@ -63,4 +77,27 @@
       }
     }
   });
+  // Frame clock: while the page carries a tick marker
+  // (`window.__ZO_TICK_ID`, emitted by codegen for `@tick`),
+  // post one tick frame per animation frame with the elapsed
+  // milliseconds — the same ipc channel user events use, so
+  // user and timer interactions serialize in one queue.
+  if (window.__ZO_TICK_ID !== undefined) {
+    let lastTick = null;
+
+    const pump = function(now) {
+      if (window.ipc) {
+        const dt = lastTick === null ? 0 : now - lastTick;
+
+        lastTick = now;
+        window.ipc.postMessage(
+          'tick:' + window.__ZO_TICK_ID + ':' + dt.toFixed(3)
+        );
+      }
+
+      requestAnimationFrame(pump);
+    };
+
+    requestAnimationFrame(pump);
+  }
 })();

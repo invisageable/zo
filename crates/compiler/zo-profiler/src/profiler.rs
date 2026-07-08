@@ -107,7 +107,7 @@ impl Profiler {
       .map(|(name, duration)| (name.as_str(), *duration))
       .collect();
 
-    subs.sort_by(|a, b| b.1.cmp(&a.1));
+    subs.sort_by_key(|(_, duration)| std::cmp::Reverse(*duration));
     subs
   }
 

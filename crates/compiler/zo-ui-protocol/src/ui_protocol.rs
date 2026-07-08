@@ -176,6 +176,10 @@ pub enum ElementTag {
   P,
   // Media
   Img,
+  /// Determinate gauge: `<progress value={e} max={d}>`. A leaf
+  /// the renderer paints as a filled bar; `value`/`max` ride the
+  /// reactive Dynamic-attr machinery.
+  Progress,
   // Interactive
   Button,
   Input,
@@ -212,6 +216,7 @@ impl ElementTag {
       Self::H6 => "h6",
       Self::P => "p",
       Self::Img => "img",
+      Self::Progress => "progress",
       Self::Button => "button",
       Self::Input => "input",
       Self::Textarea => "textarea",
@@ -253,6 +258,7 @@ impl ElementTag {
       "h6" => Self::H6,
       "p" => Self::P,
       "img" => Self::Img,
+      "progress" => Self::Progress,
       "button" => Self::Button,
       "input" => Self::Input,
       "textarea" => Self::Textarea,
@@ -317,6 +323,9 @@ impl ElementTag {
       Self::Select => 24,
       Self::Option => 25,
       Self::Custom(_) => 26,
+      // Appended after Custom: the codes are a wire format —
+      // existing encodings must keep their numbers.
+      Self::Progress => 27,
     }
   }
 
@@ -350,6 +359,7 @@ impl ElementTag {
       23 => Self::Textarea,
       24 => Self::Select,
       25 => Self::Option,
+      27 => Self::Progress,
       _ => return None,
     })
   }
@@ -383,6 +393,14 @@ pub enum EventKind {
   /// `lost_focus() && Enter`. Web binding: `keydown` with
   /// `key === "Enter"`.
   Submit,
+  /// Frame clock: fired by the platform at frame cadence while
+  /// the template declares an `@tick` handler. Payload is the
+  /// elapsed time since the previous tick in MILLISECONDS as a
+  /// decimal string — handlers integrate `dt`, so a
+  /// fixed-interval timer is an accumulating handler. Enters
+  /// the same queue as user events: competing user/tick
+  /// interactions serialize by construction.
+  Tick,
 }
 
 impl EventKind {
@@ -402,6 +420,7 @@ impl EventKind {
       "focus" => Self::Focus,
       "blur" => Self::Blur,
       "submit" => Self::Submit,
+      "tick" => Self::Tick,
       _ => return None,
     })
   }
@@ -411,7 +430,43 @@ impl EventKind {
   /// element's current text. Other kinds (`@click`,
   /// `@focus`, …) deliver an empty payload.
   pub fn has_value_payload(self) -> bool {
-    matches!(self, Self::Input | Self::Change | Self::Submit)
+    matches!(self, Self::Input | Self::Change | Self::Submit | Self::Tick)
+  }
+}
+
+/// How a reactive state slot's raw `i64` cell is interpreted for
+/// display. The compiler stamps this onto every text / attribute
+/// binding record (`TextBinding` / `AttrBindingAbi`) so the runtime
+/// formats the cell correctly: an integer prints its decimal, a
+/// string reads the parallel string store, and a `float` reads the
+/// cell's `i64` back as the bit pattern of an `f64`.
+///
+/// The discriminants are the wire encoding — a `u32` in the binding
+/// ABI. They are append-only: `Int` / `Str` predate `Float`, so a
+/// value's number must never change or a stale compiled binary would
+/// misread the tag against a newer runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotKind {
+  /// Integer / bool / char cell — the `i64` prints as its decimal.
+  Int = 0,
+  /// String cell — the display text lives in the parallel string
+  /// store, not this cell.
+  Str = 1,
+  /// `f64` cell — the `i64` is the float's bit pattern, decoded with
+  /// `f64::from_bits` before formatting.
+  Float = 2,
+}
+
+impl SlotKind {
+  /// Decode a wire tag back to a [`SlotKind`]. Any unknown value
+  /// falls back to [`SlotKind::Int`] — a stale binary reads soft
+  /// rather than panicking.
+  pub fn from_u32(tag: u32) -> Self {
+    match tag {
+      1 => Self::Str,
+      2 => Self::Float,
+      _ => Self::Int,
+    }
   }
 }
 

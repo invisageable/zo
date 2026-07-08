@@ -39,6 +39,9 @@ pub struct UiState {
   radios: HashMap<String, String>,
   /// Select (dropdown) current value per widget id.
   selects: HashMap<u32, String>,
+  /// Range-slider live values, same resync protocol as
+  /// `text_inputs`.
+  sliders: HashMap<u32, f64>,
   /// Events fired this frame and waiting to be drained
   /// by the runtime, as `(widget_id, kind, payload)`. The
   /// `payload.value` is empty for `Click`-shaped events
@@ -320,12 +323,25 @@ impl Renderer {
         ElementTag::Input => match attr_str(attrs, "type").unwrap_or("text") {
           "checkbox" => self.put_checkbox(ui, attrs, rect),
           "radio" => self.put_radio(ui, attrs, rect),
+          "range" => self.put_range(ui, attrs, rect),
           _ => self.put_input(ui, attrs, rect),
         },
 
         ElementTag::Textarea => self.put_input(ui, attrs, rect),
 
         ElementTag::Select => self.put_select(ui, commands, idx, attrs, rect),
+
+        ElementTag::Progress => {
+          let value = attr_float(attrs, "value").unwrap_or(0.0);
+          let max = attr_float(attrs, "max").unwrap_or(1.0);
+          let fraction = if max > 0.0 {
+            (value / max).clamp(0.0, 1.0) as f32
+          } else {
+            0.0
+          };
+
+          ui.put(rect, egui::ProgressBar::new(fraction));
+        }
 
         t if t.is_text_tag() => {
           let content = collapse_text(commands, idx + 1);
@@ -563,6 +579,56 @@ impl Renderer {
         id,
         EventKind::Change,
         EventPayload::with_value(current),
+      ));
+    }
+  }
+
+  /// `<input type="range">` → egui `Slider`. The value lives in
+  /// renderer state and resyncs whenever the reactive `value`
+  /// attr changes (same protocol as `put_input`); every drag
+  /// movement fires `@input` — the 7GUIs "immediately, not on
+  /// release" contract.
+  fn put_range(&mut self, ui: &mut egui::Ui, attrs: &[Attr], rect: egui::Rect) {
+    let id = attr_num(attrs, "data-id").unwrap_or(0);
+    let min = attr_float(attrs, "min").unwrap_or(0.0);
+    let max = attr_float(attrs, "max").unwrap_or(100.0);
+    let step = attr_float(attrs, "step").unwrap_or(0.0);
+    let value_attr = attr_str(attrs, "value").unwrap_or("").to_string();
+
+    let resync = self
+      .state
+      .last_value_attr
+      .get(&id)
+      .map(|prev| prev != &value_attr)
+      .unwrap_or(true);
+
+    if resync {
+      let initial = value_attr.parse::<f64>().unwrap_or(min);
+
+      self.state.sliders.insert(id, initial);
+      self.state.last_value_attr.insert(id, value_attr);
+    }
+
+    let mut value = self.state.sliders.get(&id).copied().unwrap_or(min);
+    let enabled = !attr_flag(attrs, "disabled");
+
+    let mut slider = egui::Slider::new(&mut value, min..=max);
+
+    if step > 0.0 {
+      slider = slider.step_by(step);
+    }
+
+    let changed = ui
+      .add_enabled_ui(enabled, |ui| ui.put(rect, slider).changed())
+      .inner;
+
+    self.state.sliders.insert(id, value);
+
+    if changed {
+      self.state.pending_events.push((
+        id,
+        EventKind::Input,
+        EventPayload::with_value(value.to_string()),
       ));
     }
   }
@@ -836,6 +902,16 @@ fn gather_options(commands: &[UiCommand], select_idx: usize) -> Vec<String> {
   }
 
   options
+}
+
+/// Numeric attribute as f64 — stored either as a `Num` (integer
+/// literals) or a `Str` the reactive update wrote (`"12.5"`).
+fn attr_float(attrs: &[Attr], name: &str) -> Option<f64> {
+  attrs.iter().find(|attr| attr.name() == name).and_then(|a| {
+    a.as_num()
+      .map(f64::from)
+      .or_else(|| a.as_str().and_then(|text| text.parse().ok()))
+  })
 }
 
 fn attr_num(attrs: &[Attr], name: &str) -> Option<u32> {

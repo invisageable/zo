@@ -18,7 +18,9 @@ use crate::render::{EventHandler, EventRegistry};
 
 use zo_ui_protocol::closure_box;
 use zo_ui_protocol::codec::{self, CodecError};
-use zo_ui_protocol::{Attr, ConditionalPayload, LIST_ITEM_SENTINEL, UiCommand};
+use zo_ui_protocol::{
+  Attr, ConditionalPayload, LIST_ITEM_SENTINEL, SlotKind, UiCommand,
+};
 
 use std::collections::HashSet;
 use std::slice;
@@ -201,14 +203,17 @@ unsafe fn read_length_prefixed(ptr: *const u8) -> &'static [u8] {
 }
 
 /// One reactive text binding: replace `commands[cmd_idx]`
-/// (a `Text`) with the rendered form of `STATE[slot_id]`
-/// (`is_str == 0`) or `STR_STATE[slot_id]` (`is_str != 0`).
-/// `_pad` reserves a future tag byte without an ABI break.
+/// (a `Text`) with the rendered form of state slot `slot_id`.
+/// `slot_kind` (a [`SlotKind`] wire tag) selects the cell's
+/// interpretation: `0` reads `STATE[slot_id]` as an integer,
+/// `1` reads `STR_STATE[slot_id]`, `2` reads `STATE[slot_id]`
+/// back as an `f64` bit pattern. `_pad` keeps the record
+/// 16-byte-aligned.
 #[repr(C)]
 pub struct TextBinding {
   pub cmd_idx: u32,
   pub slot_id: u32,
-  pub is_str: u32,
+  pub slot_kind: u32,
   pub _pad: u32,
 }
 
@@ -262,19 +267,21 @@ pub struct ComputedBindingAbi {
   pub deps_len: usize,
 }
 
-/// One reactive attribute binding (`<input value={input_val}>`).
-/// The runtime re-applies `commands[cmd_idx].attrs[attr_idx]`'s
-/// value from state slot `slot` (`is_str` selects `STR_STATE`
-/// over `STATE`) via `UiCommand::set_attr`, so a program-side
-/// `input_val = ""` clears the input. Field order + sizes are
-/// ABI: `cmd_idx`@0, `attr_idx`@4, `slot`@8, `is_str`@12
-/// (16 bytes).
+/// One reactive attribute binding (`<input value={input_val}>`,
+/// `<progress max={duration}>`). The runtime re-applies
+/// `commands[cmd_idx].attrs[attr_idx]`'s value from state slot
+/// `slot` via `UiCommand::set_attr`, so a program-side
+/// `input_val = ""` clears the input. `slot_kind` (a [`SlotKind`]
+/// wire tag) selects the cell's interpretation, exactly as in
+/// [`TextBinding`]: `0` integer, `1` string, `2` `f64` bits.
+/// Field order + sizes are ABI: `cmd_idx`@0, `attr_idx`@4,
+/// `slot`@8, `slot_kind`@12 (16 bytes).
 #[repr(C)]
 pub struct AttrBindingAbi {
   pub cmd_idx: u32,
   pub attr_idx: u32,
   pub slot: u32,
-  pub is_str: u32,
+  pub slot_kind: u32,
 }
 
 /// AOT entry-point context. Built in the compiled exe's
@@ -1189,7 +1196,7 @@ pub struct AttrBindingDecoded {
   pub cmd_idx: usize,
   pub attr_idx: usize,
   pub slot: u32,
-  pub is_str: bool,
+  pub kind: SlotKind,
 }
 
 /// Decode the context's `AttrBindingAbi` array. Null pointer →
@@ -1216,7 +1223,7 @@ pub unsafe fn decode_attr_bindings(
       cmd_idx: abi.cmd_idx as usize,
       attr_idx: abi.attr_idx as usize,
       slot: abi.slot,
-      is_str: abi.is_str != 0,
+      kind: SlotKind::from_u32(abi.slot_kind),
     })
     .collect()
 }
@@ -1279,7 +1286,7 @@ pub unsafe fn decode_computed_bindings(
 /// already carries the attr name (`commands[cmd_idx].attrs[attr_idx]`),
 /// so no name blob crosses the ABI.
 fn apply_one_attr(cmds: &mut [UiCommand], attr: &AttrBindingDecoded) {
-  let Some(value) = state_slot_text(attr.slot, attr.is_str) else {
+  let Some(value) = state_slot_text(attr.slot, attr.kind) else {
     return;
   };
 
@@ -1423,8 +1430,12 @@ pub unsafe fn rebuild_with_regions(
     let mut rendered = blob.clone();
 
     for &(branch_idx, slot, is_str) in texts {
+      // Conditional-branch texts are int-or-str only; a float branch
+      // text is out of scope, so the bool maps directly.
+      let kind = if is_str { SlotKind::Str } else { SlotKind::Int };
+
       if let Some(UiCommand::Text(out)) = rendered.get_mut(branch_idx as usize)
-        && let Some(text) = state_slot_text(slot, is_str)
+        && let Some(text) = state_slot_text(slot, kind)
       {
         *out = text;
       }
@@ -1528,37 +1539,51 @@ unsafe fn refresh_bindings(
       continue;
     };
 
-    if binding.is_str != 0 {
-      let buf = match str_state.get(slot) {
-        Some(b) if b.len() >= 8 => b,
-        _ => continue,
-      };
-      let len = u64::from_le_bytes(buf[..8].try_into().unwrap()) as usize;
+    match SlotKind::from_u32(binding.slot_kind) {
+      SlotKind::Str => {
+        let buf = match str_state.get(slot) {
+          Some(b) if b.len() >= 8 => b,
+          _ => continue,
+        };
+        let len = u64::from_le_bytes(buf[..8].try_into().unwrap()) as usize;
 
-      if 8 + len > buf.len() {
-        continue;
+        if 8 + len > buf.len() {
+          continue;
+        }
+
+        let new_bytes = &buf[8..8 + len];
+
+        // Bytes-equal short-circuit avoids the
+        // `String::from_utf8_lossy` allocation on the no-op
+        // path — for steady-state UI loops refresh fires
+        // every frame and most slots are unchanged.
+        if target.as_bytes() == new_bytes {
+          continue;
+        }
+
+        *target = String::from_utf8_lossy(new_bytes).into_owned();
       }
+      SlotKind::Float => {
+        let bits = match state.get(slot) {
+          Some(v) => *v as u64,
+          None => continue,
+        };
+        let new_text = f64::from_bits(bits).to_string();
 
-      let new_bytes = &buf[8..8 + len];
-
-      // Bytes-equal short-circuit avoids the
-      // `String::from_utf8_lossy` allocation on the no-op
-      // path — for steady-state UI loops refresh fires
-      // every frame and most slots are unchanged.
-      if target.as_bytes() == new_bytes {
-        continue;
+        if *target != new_text {
+          *target = new_text;
+        }
       }
+      SlotKind::Int => {
+        let value = match state.get(slot) {
+          Some(v) => *v,
+          None => continue,
+        };
+        let new_text = value.to_string();
 
-      *target = String::from_utf8_lossy(new_bytes).into_owned();
-    } else {
-      let value = match state.get(slot) {
-        Some(v) => *v,
-        None => continue,
-      };
-      let new_text = value.to_string();
-
-      if *target != new_text {
-        *target = new_text;
+        if *target != new_text {
+          *target = new_text;
+        }
       }
     }
   }
@@ -1611,8 +1636,8 @@ struct GraphInputs<'a> {
 /// slot), list, and conditional binding. Over-approximating is
 /// safe — an extra refresh is cheap, a missing edge is a stale-UI
 /// bug — so a computed `{a + b}` registers under both `a` and `b`.
-/// Returns the graph and `is_str` (per text slot, selects
-/// `STR_STATE` over `STATE`).
+/// Returns the graph and the per-text-slot [`SlotKind`] the
+/// `refresh_dirty` reader formats each cell with.
 ///
 /// # Safety
 ///
@@ -1620,7 +1645,7 @@ struct GraphInputs<'a> {
 /// valid `TextBinding` entries.
 unsafe fn build_binding_graph(
   inputs: GraphInputs<'_>,
-) -> (BindingGraph, Vec<bool>) {
+) -> (BindingGraph, Vec<SlotKind>) {
   let GraphInputs {
     text_ptr,
     text_count,
@@ -1630,7 +1655,7 @@ unsafe fn build_binding_graph(
     conditionals,
   } = inputs;
   let mut edges: Vec<(u32, BindingRef)> = Vec::new();
-  let mut is_str = Vec::new();
+  let mut slot_kinds = Vec::new();
   // The slot axis must span every edge kind, not just text — an
   // attr / list slot past the last text slot would otherwise be
   // dropped by `from_edges`.
@@ -1650,11 +1675,11 @@ unsafe fn build_binding_graph(
 
       let slot = binding.slot_id as usize;
 
-      if slot >= is_str.len() {
-        is_str.resize(slot + 1, false);
+      if slot >= slot_kinds.len() {
+        slot_kinds.resize(slot + 1, SlotKind::Int);
       }
 
-      is_str[slot] = binding.is_str != 0;
+      slot_kinds[slot] = SlotKind::from_u32(binding.slot_kind);
     }
   }
 
@@ -1710,34 +1735,45 @@ unsafe fn build_binding_graph(
     max_slot as usize + 1
   };
 
-  (BindingGraph::from_edges(num_slots, &edges), is_str)
+  (BindingGraph::from_edges(num_slots, &edges), slot_kinds)
 }
 
-/// The display string of state `slot` — the decimal of
-/// `STATE[slot]` for a scalar, or the UTF-8 of `STR_STATE[slot]`
-/// for a string slot. `None` for an out-of-range scalar slot;
-/// a malformed string buffer reads as empty. The value source
+/// The display string of state `slot`, formatted per its
+/// [`SlotKind`]: the decimal of `STATE[slot]` for an integer, the
+/// UTF-8 of `STR_STATE[slot]` for a string, or `STATE[slot]`'s bits
+/// read back as an `f64` (shortest round-trip form, matching
+/// `zo_float_to_str`) for a float. `None` for an out-of-range scalar
+/// slot; a malformed string buffer reads as empty. The value source
 /// the per-event `refresh_dirty` reads.
-fn state_slot_text(slot: u32, is_str: bool) -> Option<String> {
-  if is_str {
-    let str_state = str_state().lock().unwrap_or_else(|e| e.into_inner());
-    let buf = str_state.get(slot as usize)?;
+fn state_slot_text(slot: u32, kind: SlotKind) -> Option<String> {
+  match kind {
+    SlotKind::Str => {
+      let str_state = str_state().lock().unwrap_or_else(|e| e.into_inner());
+      let buf = str_state.get(slot as usize)?;
 
-    if buf.len() < 8 {
-      return Some(String::new());
+      if buf.len() < 8 {
+        return Some(String::new());
+      }
+
+      let len = u64::from_le_bytes(buf[..8].try_into().unwrap()) as usize;
+
+      if 8 + len > buf.len() {
+        return Some(String::new());
+      }
+
+      Some(String::from_utf8_lossy(&buf[8..8 + len]).into_owned())
     }
+    SlotKind::Float => {
+      let state = state().lock().unwrap_or_else(|e| e.into_inner());
+      let bits = *state.get(slot as usize)? as u64;
 
-    let len = u64::from_le_bytes(buf[..8].try_into().unwrap()) as usize;
-
-    if 8 + len > buf.len() {
-      return Some(String::new());
+      Some(f64::from_bits(bits).to_string())
     }
+    SlotKind::Int => {
+      let state = state().lock().unwrap_or_else(|e| e.into_inner());
 
-    Some(String::from_utf8_lossy(&buf[8..8 + len]).into_owned())
-  } else {
-    let state = state().lock().unwrap_or_else(|e| e.into_inner());
-
-    Some(state.get(slot as usize)?.to_string())
+      Some(state.get(slot as usize)?.to_string())
+    }
   }
 }
 
@@ -2067,7 +2103,7 @@ pub fn build_registry(
 
   // One reverse index for every handler — the binding tables are
   // immutable for the program's life, so build it once.
-  let (graph, is_str) = unsafe {
+  let (graph, slot_kinds) = unsafe {
     build_binding_graph(GraphInputs {
       text_ptr: bindings_ptr.0,
       text_count: bindings_count,
@@ -2078,7 +2114,7 @@ pub fn build_registry(
     })
   };
   let graph = Arc::new(graph);
-  let is_str = Arc::new(is_str);
+  let slot_kinds = Arc::new(slot_kinds);
   let base = Arc::new(base);
   let lists = Arc::new(lists);
   let attrs = Arc::new(attrs);
@@ -2121,7 +2157,7 @@ pub fn build_registry(
     let bindings_send = bindings_ptr;
     let cmds_arc = Arc::clone(&shared_cmds);
     let graph = Arc::clone(&graph);
-    let is_str = Arc::clone(&is_str);
+    let slot_kinds = Arc::clone(&slot_kinds);
     let base = Arc::clone(&base);
     let lists = Arc::clone(&lists);
     let attrs = Arc::clone(&attrs);
@@ -2360,7 +2396,10 @@ pub fn build_registry(
         refresh_dirty(&graph, &written, &[], &mut cmds, &mut touched, |slot| {
           state_slot_text(
             slot,
-            is_str.get(slot as usize).copied().unwrap_or(false),
+            slot_kinds
+              .get(slot as usize)
+              .copied()
+              .unwrap_or(SlotKind::Int),
           )
         });
 
@@ -2743,16 +2782,16 @@ mod tests {
   #[test]
   fn text_binding_layout_matches_codegen_pack() {
     // Codegen serialises 16 bytes per entry: cmd_idx@0,
-    // slot_id@4, is_str@8, _pad@12. If this drifts, the
+    // slot_id@4, slot_kind@8, _pad@12. If this drifts, the
     // binding pointer the runtime decodes will misalign
-    // and the wrong slot/flag will land per binding.
+    // and the wrong slot/kind will land per binding.
     use std::mem::{align_of, offset_of, size_of};
 
     assert_eq!(size_of::<TextBinding>(), 16);
     assert_eq!(align_of::<TextBinding>(), 4);
     assert_eq!(offset_of!(TextBinding, cmd_idx), 0);
     assert_eq!(offset_of!(TextBinding, slot_id), 4);
-    assert_eq!(offset_of!(TextBinding, is_str), 8);
+    assert_eq!(offset_of!(TextBinding, slot_kind), 8);
     assert_eq!(offset_of!(TextBinding, _pad), 12);
   }
 
@@ -2797,7 +2836,7 @@ mod tests {
     let bindings = [TextBinding {
       cmd_idx: 0,
       slot_id: 0,
-      is_str: 0,
+      slot_kind: 0,
       _pad: 0,
     }];
 
@@ -2825,7 +2864,7 @@ mod tests {
     let bindings = [TextBinding {
       cmd_idx: 0,
       slot_id: 0,
-      is_str: 1,
+      slot_kind: 1,
       _pad: 0,
     }];
 
@@ -2865,14 +2904,14 @@ mod tests {
       TextBinding {
         cmd_idx: 5,
         slot_id: 0,
-        is_str: 0,
+        slot_kind: 0,
         _pad: 0,
       },
       // Out-of-range slot_id — should be skipped.
       TextBinding {
         cmd_idx: 0,
         slot_id: 10,
-        is_str: 0,
+        slot_kind: 0,
         _pad: 0,
       },
     ];
@@ -3670,7 +3709,7 @@ mod tests {
   #[test]
   fn attr_binding_abi_layout_matches_codegen_pack() {
     // Codegen emits 16 bytes per entry: cmd_idx@0, attr_idx@4,
-    // slot@8, is_str@12.
+    // slot@8, slot_kind@12.
     use std::mem::{align_of, offset_of, size_of};
 
     assert_eq!(size_of::<AttrBindingAbi>(), 16);
@@ -3678,7 +3717,7 @@ mod tests {
     assert_eq!(offset_of!(AttrBindingAbi, cmd_idx), 0);
     assert_eq!(offset_of!(AttrBindingAbi, attr_idx), 4);
     assert_eq!(offset_of!(AttrBindingAbi, slot), 8);
-    assert_eq!(offset_of!(AttrBindingAbi, is_str), 12);
+    assert_eq!(offset_of!(AttrBindingAbi, slot_kind), 12);
   }
 
   #[test]
@@ -3703,7 +3742,7 @@ mod tests {
       cmd_idx: 0,
       attr_idx: 0,
       slot: 430,
-      is_str: true,
+      kind: SlotKind::Str,
     }];
 
     apply_attr_bindings(&mut cmds, &attrs, |_| true);

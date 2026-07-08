@@ -137,7 +137,10 @@ pub const UA_SHEET: &[(&str, StylePatch)] = &[
 /// `inline-flex`, since plain `flex` is block-level and would stack
 /// each element on its own line.
 pub fn is_inline_level(tag: &str) -> bool {
-  matches!(tag, "span" | "button" | "input" | "textarea" | "img")
+  matches!(
+    tag,
+    "span" | "button" | "input" | "textarea" | "img" | "progress"
+  )
 }
 
 /// Serialize the UA sheet to CSS for the web runtime. The browser
