@@ -88,6 +88,10 @@ const FRINTZ: u32 = 0x1E65C000; // trunc
 const FRINTN: u32 = 0x1E644000; // round nearest
 const FCVTZS: u32 = 0x9E780000;
 const SCVTF: u32 = 0x9E620000;
+/// FCVT Sd, Dn — type=01 (double source), opcode=100 (to single).
+const FCVT_D_TO_S: u32 = 0x1E624000;
+/// FCVT Dd, Sn — type=00 (single source), opcode=101 (to double).
+const FCVT_S_TO_D: u32 = 0x1E22C000;
 const LDR_FP: u32 = 0xFD400000;
 const STR_FP: u32 = 0xFD000000;
 const BR: u32 = 0xD61F0000;
@@ -1048,10 +1052,15 @@ impl ARM64Emitter {
   /// FCVT Sd, Dn — convert double-precision float to
   /// single-precision (`f64 → f32`). Used at the FFI
   /// boundary when a C function expects `float` (S-reg
-  /// arg) but zo passes `float` as f64 in a D-reg.
+  /// arg) but zo passes `float` as f64 in a D-reg, and by
+  /// the `as f32` cast, which widens straight back so the
+  /// register keeps zo's f64 representation.
+  ///
+  /// Writing the S view zeroes the upper half of the V
+  /// register: the result is only meaningful as an S
+  /// operand until it is widened again.
   pub fn emit_fcvt_d_to_s(&mut self, dst: FpRegister, src: FpRegister) {
-    let insn =
-      0x1E624000u32 | ((src.index() as u32) << 5) | (dst.index() as u32);
+    let insn = FCVT_D_TO_S | ((src.index() as u32) << 5) | (dst.index() as u32);
 
     self.emit_u32(insn);
   }
@@ -1061,8 +1070,7 @@ impl ARM64Emitter {
   /// function's `float` return into zo's f64
   /// representation.
   pub fn emit_fcvt_s_to_d(&mut self, dst: FpRegister, src: FpRegister) {
-    let insn =
-      0x1E22C000u32 | ((src.index() as u32) << 5) | (dst.index() as u32);
+    let insn = FCVT_S_TO_D | ((src.index() as u32) << 5) | (dst.index() as u32);
 
     self.emit_u32(insn);
   }

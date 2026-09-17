@@ -1,0 +1,40 @@
+-- tests-run-pass: `as f32` keeps the value readable as a double.
+-- The backend carries every float as f64 and `as f32` only drops
+-- precision; a narrowed value must read back through widening
+-- unchanged, on its own and as a struct field.
+-- @cmd — zo run cast_f32_round_trip.zo
+
+struct Point3 {
+  x: f32,
+  y: f32,
+  z: f32,
+}
+
+fun point(x: float, y: float, z: float) -> Point3 {
+  Point3 { x = x as f32, y = y as f32, z = z as f32 }
+}
+
+fun main() {
+  imu wide: float = 1.5;
+  imu narrow: f32 = wide as f32;
+
+  check@eq(narrow as float, 1.5);
+
+  -- Precision really drops: 0.1 has no exact f32.
+  imu tenth: f32 = 0.1 as f32;
+
+  check(tenth as float != 0.1);
+  check(tenth as float > 0.0999);
+  check(tenth as float < 0.1001);
+
+  imu pos: Point3 = point(10.0, 6.0, -2.5);
+
+  check@eq(pos.x as float, 10.0);
+  check@eq(pos.y as float, 6.0);
+  check@eq(pos.z as float, -2.5);
+
+  showln("DONE");
+}
+
+-- EXPECTED OUTPUT:
+-- DONE

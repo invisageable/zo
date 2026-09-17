@@ -37,7 +37,7 @@ use zo_tree::{NodeValue, Tree, TreeBaseline};
 use zo_ty::{Mutability, SelfKind};
 use zo_ty_checker::TyChecker;
 use zo_value::ValueId;
-use zo_value::{AutoDrop, FunctionKind, Local, LocalKind, Pubness};
+use zo_value::{AutoDrop, FunctionKind, Local, Pubness};
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
@@ -419,7 +419,7 @@ fn module_exports_to_imports(exports: &ModuleExports) -> ImportedSymbols {
       pubness: Pubness::Yes,
       mutability: Mutability::No,
       sir_value: var.init,
-      local_kind: LocalKind::Variable,
+      local_kind: var.kind,
       auto_drop: AutoDrop::No,
       owning_pack: var.owning_pack,
       span: Span::ZERO,

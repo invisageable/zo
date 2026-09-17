@@ -295,3 +295,24 @@ fn emit_fmov_fp_to_gp_encodings() {
   assert_eq!(read_insn(&emitter.code(), 4), 0x9E66_00A1);
   assert_eq!(read_insn(&emitter.code(), 8), 0x9E66_03E9);
 }
+
+/// Exact words for the FCVT pair behind `as f32`: narrow to single,
+/// then widen back so the register stays an f64. Verified against
+/// `llvm-mc -triple=arm64` (`fcvt s16,d16 = 1e624210`,
+/// `fcvt d16,s16 = 1e22c210`, `fcvt s0,d0 = 1e624000`,
+/// `fcvt d0,s0 = 1e22c000`).
+#[test]
+fn emit_fcvt_narrow_widen_encodings() {
+  let mut emitter = ARM64Emitter::new();
+  let d16 = FpRegister::new(16);
+
+  emitter.emit_fcvt_d_to_s(d16, d16);
+  emitter.emit_fcvt_s_to_d(d16, d16);
+  emitter.emit_fcvt_d_to_s(D0, D0);
+  emitter.emit_fcvt_s_to_d(D0, D0);
+
+  assert_eq!(read_insn(&emitter.code(), 0), 0x1E62_4210);
+  assert_eq!(read_insn(&emitter.code(), 4), 0x1E22_C210);
+  assert_eq!(read_insn(&emitter.code(), 8), 0x1E62_4000);
+  assert_eq!(read_insn(&emitter.code(), 12), 0x1E22_C000);
+}

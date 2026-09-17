@@ -6,7 +6,7 @@ use zo_span::Span;
 use zo_token::LiteralStore;
 use zo_tree::{NodeHeader, NodeValue, Tree};
 use zo_ty::TyId;
-use zo_value::{FunDef, Local, Pubness, ValueId};
+use zo_value::{FunDef, Local, LocalKind, Pubness, ValueId};
 
 use rustc_hash::FxHashMap;
 
@@ -123,6 +123,35 @@ pub struct ExportedVar {
   pub owning_pack: Option<Symbol>,
   /// Portable literal value for cross-module `val` import.
   pub literal: Option<ExportedLiteral>,
+  /// `Constant` for a `val`, `Variable` for a module-level
+  /// binding. The importing executor inlines a constant at
+  /// every bare-name use; a variable becomes a `Load`, which
+  /// no importer can service for a foreign module's binding.
+  pub kind: LocalKind,
+}
+
+/// The literal behind `vid` in `instructions`, if the
+/// initializer was a constant the importing module can
+/// re-materialize without this module's value table.
+fn exported_literal(
+  instructions: &[Insn],
+  vid: ValueId,
+) -> Option<ExportedLiteral> {
+  instructions.iter().find_map(|i| match i {
+    Insn::ConstInt { dst, value, .. } if *dst == vid => {
+      Some(ExportedLiteral::Int(*value))
+    }
+    Insn::ConstFloat { dst, value, .. } if *dst == vid => {
+      Some(ExportedLiteral::Float(*value))
+    }
+    Insn::ConstBool { dst, value, .. } if *dst == vid => {
+      Some(ExportedLiteral::Int(if *value { 1 } else { 0 }))
+    }
+    Insn::ConstString { dst, symbol, .. } if *dst == vid => {
+      Some(ExportedLiteral::StringSym(*symbol))
+    }
+    _ => None,
+  })
 }
 
 /// Exported enum definition for cross-module import. Carries
@@ -781,23 +810,8 @@ pub fn extract_exports(
 
         let dst_ty_id = *ty_id;
 
-        let literal = init.and_then(|vid| {
-          sir.instructions.iter().find_map(|i| match i {
-            Insn::ConstInt { dst, value, .. } if *dst == vid => {
-              Some(ExportedLiteral::Int(*value))
-            }
-            Insn::ConstFloat { dst, value, .. } if *dst == vid => {
-              Some(ExportedLiteral::Float(*value))
-            }
-            Insn::ConstBool { dst, value, .. } if *dst == vid => {
-              Some(ExportedLiteral::Int(if *value { 1 } else { 0 }))
-            }
-            Insn::ConstString { dst, symbol, .. } if *dst == vid => {
-              Some(ExportedLiteral::StringSym(*symbol))
-            }
-            _ => None,
-          })
-        });
+        let literal =
+          init.and_then(|vid| exported_literal(&sir.instructions, vid));
 
         vars.push(ExportedVar {
           name: *name,
@@ -805,6 +819,7 @@ pub fn extract_exports(
           init: *init,
           owning_pack: current_pack,
           literal,
+          kind: LocalKind::Variable,
         });
       }
 
@@ -897,18 +912,7 @@ pub fn extract_exports(
         // Also export as ExportedVar so the import
         // pipeline (which only reads `vars`) can
         // materialize the value in the consuming module.
-        let literal = sir.instructions.iter().find_map(|i| match i {
-          Insn::ConstInt { dst, value: v, .. } if *dst == *value => {
-            Some(ExportedLiteral::Int(*v))
-          }
-          Insn::ConstBool { dst, value: v, .. } if *dst == *value => {
-            Some(ExportedLiteral::Int(if *v { 1 } else { 0 }))
-          }
-          Insn::ConstString { dst, symbol, .. } if *dst == *value => {
-            Some(ExportedLiteral::StringSym(*symbol))
-          }
-          _ => None,
-        });
+        let literal = exported_literal(&sir.instructions, *value);
 
         vars.push(ExportedVar {
           name: *name,
@@ -916,6 +920,7 @@ pub fn extract_exports(
           init: Some(*value),
           owning_pack: current_pack,
           literal,
+          kind: LocalKind::Constant,
         });
       }
 

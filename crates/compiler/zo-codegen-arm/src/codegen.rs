@@ -6633,7 +6633,14 @@ impl<'a> ARM64Gen<'a> {
             let fp_dst = self.alloc_fp_reg(*dst).unwrap_or(D0);
 
             if is_from_f64 && is_to_f32 {
+              // Narrow, then widen back in place: the value must
+              // stay an f64 (holding a single-precision number)
+              // because every slot load, FP op and FFI seam reads
+              // D registers. A lone `fcvt s, d` zeroes the upper
+              // half and leaves an f32 bit pattern that later
+              // reads as a denormal.
               self.emitter.emit_fcvt_d_to_s(fp_dst, fp_src);
+              self.emitter.emit_fcvt_s_to_d(fp_dst, fp_dst);
             } else if is_from_f32 && is_to_f64 && fp_dst != fp_src {
               self.emitter.emit_fmov_fp(fp_dst, fp_src);
             }

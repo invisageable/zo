@@ -1198,6 +1198,25 @@ impl<'a> Executor<'a> {
     }
   }
 
+  /// Drops a literal to single precision. Every `f32`-typed
+  /// constant goes through here: literals parse as f64, and an
+  /// `f32` carrying f64 precision would make `0.1 as f32 == 0.1`
+  /// hold and a literal disagree with the same number narrowed
+  /// at run time.
+  fn round_to_single(value: f64) -> f64 {
+    (value as f32) as f64
+  }
+
+  /// The value a float constant of type `ty_id` carries: the
+  /// parsed f64 for every width but `f32`, which rounds through
+  /// [`Self::round_to_single`].
+  fn float_literal_value(&self, value: f64, ty_id: TyId) -> f64 {
+    match self.ty_checker.resolve_ty(ty_id) {
+      Ty::Float(FloatWidth::F32) => Self::round_to_single(value),
+      _ => value,
+    }
+  }
+
   /// Opens a call context at an LParen whose callee resolves
   /// to a user [`FunDef`] in `self.funs`. Walks the tree
   /// between the LParen and its matching RParen to pin down
@@ -4583,13 +4602,16 @@ impl<'a> Executor<'a> {
 
       Token::Float => {
         if let Some(NodeValue::Literal(lit_idx)) = self.node_value(idx) {
-          let value = self.literals.float_literals[lit_idx as usize];
           // Context-directed width when the enclosing site
           // pushed an expected float type; otherwise
           // default to `f64`.
           let ty_id = self
             .peek_expected_float_ty()
             .unwrap_or_else(|| self.ty_checker.f64_type());
+          let value = self.float_literal_value(
+            self.literals.float_literals[lit_idx as usize],
+            ty_id,
+          );
 
           let dst = ValueId(self.sir.next_value_id);
           self.sir.next_value_id += 1;
@@ -6957,6 +6979,7 @@ impl<'a> Executor<'a> {
             FoldResult::Float(value) => {
               self.nop_folded_operands(lhs_sir, rhs_sir);
 
+              let value = self.float_literal_value(value, ty_id);
               let dst = ValueId(self.sir.next_value_id);
               self.sir.next_value_id += 1;
 
@@ -7505,6 +7528,7 @@ impl<'a> Executor<'a> {
           return;
         }
         FoldResult::Float(value) => {
+          let value = self.float_literal_value(value, ty_id);
           let dst = ValueId(self.sir.next_value_id);
           self.sir.next_value_id += 1;
 
@@ -11069,7 +11093,9 @@ impl<'a> Executor<'a> {
   /// Float counterpart to [`narrow_int_literal`]. Rewrites
   /// a default-typed `ConstFloat` (f64) in place when the
   /// caller's context wants a non-default float (`f32` or
-  /// arch-float).
+  /// arch-float), rounding the value to single precision for
+  /// `f32` so the literal holds exactly what the same number
+  /// narrowed at run time would.
   ///
   /// No-op in every other case — source not default float,
   /// target not float, target also default — so calling it
@@ -11086,9 +11112,10 @@ impl<'a> Executor<'a> {
       return false;
     }
 
-    if !matches!(self.ty_checker.kind_of(target_ty), Ty::Float(_)) {
-      return false;
-    }
+    let target_width = match self.ty_checker.kind_of(target_ty) {
+      Ty::Float(width) => width,
+      _ => return false,
+    };
 
     if let Some(insn) = self
       .sir
@@ -11096,9 +11123,15 @@ impl<'a> Executor<'a> {
       .iter_mut()
       .rev()
       .find(|i| matches!(i, Insn::ConstFloat { dst, .. } if *dst == sir_val))
-      && let Insn::ConstFloat { ty_id: cty, .. } = insn
+      && let Insn::ConstFloat {
+        ty_id: cty, value, ..
+      } = insn
     {
       *cty = target_ty;
+
+      if matches!(target_width, FloatWidth::F32) {
+        *value = Self::round_to_single(*value);
+      }
 
       return true;
     }
@@ -13039,6 +13072,7 @@ impl<'a> Executor<'a> {
               }
               _ => 0.0,
             };
+            let value = self.float_literal_value(value, *fty);
 
             self.sir.emit(Insn::ConstFloat {
               dst,
@@ -17686,6 +17720,7 @@ impl<'a> Executor<'a> {
               }
               _ => 0.0,
             };
+            let value = self.float_literal_value(value, field_ty);
 
             self.sir.emit(Insn::ConstFloat {
               dst: pat_dst,
@@ -18337,6 +18372,7 @@ impl<'a> Executor<'a> {
               }
               _ => 0.0,
             };
+            let value = self.float_literal_value(value, scrutinee_ty);
 
             self.sir.emit(Insn::ConstFloat {
               dst: pat_dst,
@@ -18900,6 +18936,7 @@ impl<'a> Executor<'a> {
                 }
                 _ => 0.0,
               };
+              let value = self.float_literal_value(value, field_ty);
 
               self.sir.emit(Insn::ConstFloat {
                 dst: pat_dst,

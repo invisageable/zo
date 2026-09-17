@@ -1,0 +1,13 @@
+-- The shape of a binding file: a struct, its methods, then
+-- module-scope constants that importers read by bare name.
+pub struct Vec3 { pub x: f32, pub y: f32, pub z: f32 }
+
+apply Vec3 {
+  pub fun new(x: float, y: float, z: float) -> Self {
+    Self { x = x as f32, y = y as f32, z = z as f32 }
+  }
+}
+
+pub val PERSPECTIVE: int = 0;
+pub val ORTHOGRAPHIC: int = 1;
+pub val NEAR_PLANE: float = 0.1;

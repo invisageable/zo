@@ -1,0 +1,28 @@
+load camera::*;
+
+-- Enough local constants to reuse the value ids the pack's
+-- constants were born with: an import that keeps a foreign
+-- id resolves to one of these instead.
+val WIDTH: int = 800;
+val HEIGHT: int = 450;
+val FPS: int = 60;
+val DEPTH: float = 6.0;
+
+fun main() {
+  imu up: Vec3 = Vec3::new(0.0, 1.0, 0.0);
+
+  check@eq(up.y as float, 1.0);
+  check@eq(NEAR_PLANE, 0.1);
+  check@eq(DEPTH, 6.0);
+
+  showln(WIDTH);
+  showln(PERSPECTIVE);
+  showln(ORTHOGRAPHIC);
+  showln("DONE");
+}
+
+-- EXPECTED OUTPUT:
+-- 800
+-- 0
+-- 1
+-- DONE

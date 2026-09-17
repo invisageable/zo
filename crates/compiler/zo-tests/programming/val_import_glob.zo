@@ -1,0 +1,24 @@
+-- tests-run-pass: a `pub val` reached by bare name through a
+-- glob import. The importer must inline the exported literal;
+-- a variable load would read a slot that no module owns.
+-- @cmd — zo run val_import_glob.zo
+load core::math::*;
+load core::process::*;
+
+val WIDTH: int = 800;
+val HEIGHT: int = 450;
+
+fun main() {
+  check(PI > 3.1415);
+  check(PI < 3.1416);
+  check@eq(TAU, PI * 2.0);
+  check@eq(EXIT_CODE_SUCCESS, 0);
+  check@eq(WIDTH + HEIGHT, 1250);
+
+  showln(EXIT_CODE_SUCCESS);
+  showln("DONE");
+}
+
+-- EXPECTED OUTPUT:
+-- 0
+-- DONE
