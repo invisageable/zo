@@ -124,7 +124,7 @@ fn scrolling_never_trips_the_id_clash_error() {
     .build_ui(move |ui| {
       egui::CentralPanel::default()
         .frame(zo_runtime_native::theme::body_frame())
-        .show_inside(ui, |ui| {
+        .show(ui, |ui| {
           renderer.render(&commands);
           renderer.render_with_ui(ui);
         });

@@ -115,14 +115,14 @@ struct App {
 
 impl eframe::App for App {
   fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-    // eframe 0.34 hands us a raw `Ui`, not a CentralPanel — if we
+    // eframe hands us a raw `Ui`, not a CentralPanel — if we
     // skip wrapping, the viewport clears to whatever the root
     // area paints (black). Own the page background explicitly
     // via `theme::body_frame`, which reads the canonical body
     // gutter from `UA_SHEET`.
     egui::CentralPanel::default()
       .frame(crate::theme::body_frame())
-      .show_inside(ui, |ui| {
+      .show(ui, |ui| {
         let commands = self
           .commands
           .lock()

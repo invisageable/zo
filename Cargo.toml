@@ -131,24 +131,24 @@ fret-tokens = { path = "crates/packager/fret-tokens", version = "0.5.0" }
 fret-types = { path = "crates/packager/fret-types", version = "0.5.0" }
 
 # external:crates.
-ammonia = "4.1.2"
-anyhow = "1.0.102"
+ammonia = "4.1.4"
+anyhow = "1.0.104"
 ariadne = "0.6.0"
-base64 = "0.22.1"
-brotli = "8.0.2"
-calamine = "0.32.0"
-chrono = "0.4.44"
-clap = { version = "4.5.49", features = ["derive"] }
-console_error_panic_hook = { version = "0.1.7" }
-cranelift = "0.130.1"
-cranelift-codegen = { version = "0.130.1", features = ["x86", "arm64"] }
-cranelift-module = "0.130.1"
-cranelift-jit = "0.130.1"
-cranelift-native = "0.130.1"
-cranelift-object = "0.130.1"
-criterion = { version = "0.7.0", features = ["html_reports"] }
-crossbeam = "0.8.4"
-eframe = { version = "0.34.1", features = [
+base64 = "0.23.1"
+# brotli = "9.0.0"
+calamine = "0.36.1"
+# chrono = "0.4.45"
+clap = { version = "4.6.7", features = ["derive"] }
+# console_error_panic_hook = { version = "0.1.7" }
+cranelift = "0.135.2"
+cranelift-codegen = { version = "0.135.2", features = ["x86", "arm64"] }
+cranelift-module = "0.135.2"
+# cranelift-jit = "0.135.2"
+cranelift-native = "0.135.2"
+cranelift-object = "0.135.2"
+criterion = { version = "0.8.2", features = ["html_reports"] }
+# crossbeam = "0.8.5"
+eframe = { version = "0.36.2", features = [
   "accesskit",
   "default_fonts",
   "persistence",
@@ -156,31 +156,26 @@ eframe = { version = "0.34.1", features = [
   "wayland",   # Linux
   "x11",       # Linux
 ] }
-egui_extras = { version = "0.34.1", default-features = false, features = [
+egui_extras = { version = "0.36.2", default-features = false, features = [
   "file",
   "image",
   "svg",
 ] }
-egui_kittest = { version = "0.34.1", default-features = false, features = [
+egui_kittest = { version = "0.36.2", default-features = false, features = [
   "snapshot",
   # "wgpu",
 ]}
-env_logger = "0.11.5"
-fastrand = "2.3.0"
-flume = { version = "0.11.1", default-features = true, features = ["async"] }
-futures = "0.3.31"
-gif = "0.14.0"
-gilrs = "0.11.1"
-glyphon = "0.9.0"
-hashbrown = { version = "0.16.0",  default-features = true, features = [
+env_logger = "0.11.11"
+fastrand = "2.5.0"
+flume = { version = "0.12.0", default-features = true, features = ["async"] }
+# futures = "0.3.34"
+# gif = "0.14.2"
+# gilrs = "0.11.2"
+glyphon = "0.12.0"
+hashbrown = { version = "0.17.1",  default-features = true, features = [
   "rayon",
   "serde",
 ] }
-js-sys = "0.3.81"
-kanal = "0.1.1"
-libm = "0.2.15"
-libzstd-rs-sys = "0.0.0"
-lyon_geom = "1.0.17"
 image = { version = "0.25.10", default-features = false, features = [
   "jpeg",
   "png",
@@ -190,17 +185,22 @@ image = { version = "0.25.10", default-features = false, features = [
 indoc = "2.0.7"
 itoa = "1.0.18"
 Inflector = "0.11.4"
-insta = { version = "1.47.2", features = ["yaml"] }
-lightningcss = { version = "1.0.0-alpha.71", features = ["visitor"] }
-libc = "0.2.176"
+insta = { version = "1.48.0", features = ["yaml"] }
+# js-sys = "0.3.105"
+# kanal = "0.1.1"
+libm = "0.2.16"
+# libzstd-rs-sys = "0.0.0"
+# lightningcss = { version = "1.0.0-alpha.72", features = ["visitor"] }
+libc = "0.2.189"
 libloading = "0.9.0"
-log = "0.4.29"
-noise = "0.9.0"
-notify = "8.2.0"
+log = "0.4.34"
+# lyon_geom = "1.0.19"
+# noise = "0.9.0"
+# notify = "8.2.0"
 notify-debouncer-mini = "0.7.0"
-objc2 = "0.6"
-objc2-core-foundation = { version = "0.3", features = ["objc2", "CFCGTypes"] }
-objc2-foundation = { version = "0.3", features = [
+objc2 = "0.6.4"
+objc2-core-foundation = { version = "0.3.2", features = ["objc2", "CFCGTypes"] }
+objc2-foundation = { version = "0.3.2", features = [
   "NSString",
   "NSArray",
   "NSObject",
@@ -212,7 +212,7 @@ objc2-foundation = { version = "0.3", features = [
   "NSBundle",
   "NSRunLoop",
 ] }
-objc2-ui-kit = { version = "0.3", features = [
+objc2-ui-kit = { version = "0.3.2", features = [
   "UIApplication",
   "UIResponder",
   "UIWindow",
@@ -245,42 +245,42 @@ objc2-ui-kit = { version = "0.3", features = [
   "objc2-quartz-core",
   "objc2-core-graphics",
 ] }
-objc2-quartz-core = { version = "0.3", features = [
+objc2-quartz-core = { version = "0.3.2", features = [
   "CADisplayLink",
   "CALayer",
   "objc2-core-graphics",
 ] }
 num_cpus = "1.17.0"
-parking_lot = { version = "0.12.5", features = ["nightly"] }
-pdfium-render = "0.9.0"
+# parking_lot = { version = "0.12.5", features = ["nightly"] }
+pdfium-render = "0.9.4"
 postcard = { version = "1.1.3", default-features = false, features = ["use-std"] }
-posthog-rs = "0.6.0"
-profiling = "1.0.17"
+# posthog-rs = "0.25.5"
+# profiling = "1.0.18"
 proptest = "1.11.0"
 pulldown-cmark = "0.13.3"
-quote = "1.0.45"
+quote = "1.0.47"
 raw-window-handle = "0.6.2"
-raylib = "5.5.1"
+raylib = "6.0.0"
 rayon = { version = "1.12.0" }
-regex = "1.12.2"
-reqwest = { version = "0.13.3", default-features = false, features = [
-  "json",
-  "multipart",
-  "native-tls",
-  "stream",
-] }
-resvg = "0.47.0"
-rfd = "0.17.2"
-rusqlite = { version = "0.32", features = ["bundled"] }
-rustc-hash = "2.1.2"
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = { version = "1.0.149", features = ["preserve_order"] }
-sha1 = "0.10.6"
-sha2 = { version = "0.10.9" }
-smallvec = { version = "1.15.1", features = ["const_new", "serde"] }
+regex = "1.13.1"
+# reqwest = { version = "0.13.5", default-features = false, features = [
+#   "json",
+#   "multipart",
+#   "native-tls",
+#   "stream",
+# ] }
+# resvg = "0.48.1"
+# rfd = "0.17.2"
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+rustc-hash = "2.1.3"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.151", features = ["preserve_order"] }
+sha1 = "0.11.0"
+sha2 = "0.11.0"
+smallvec = { version = "1.16.1", features = ["const_new", "serde"] }
 smol_str = { version = "0.3.6", features = ["serde"] }
-syn = { version = "2.0", features = ["full"] }
-taffy = { version = "0.8", default-features = false, features = [
+syn = { version = "3.0.5", features = ["full"] }
+taffy = { version = "0.14.0", default-features = false, features = [
   "std",
   "taffy_tree",
   "flexbox",
@@ -288,8 +288,8 @@ taffy = { version = "0.8", default-features = false, features = [
 ] }
 target-lexicon = "0.13.5"
 tempfile = "3.27.0"
-thin-vec = "0.2.18"
-tokio = { version = "1.52.1", default-features = true , features = [
+thin-vec = "0.2.19"
+tokio = { version = "1.53.1", default-features = true , features = [
   "fs",
   "io-std",
   "macros",
@@ -297,44 +297,44 @@ tokio = { version = "1.52.1", default-features = true , features = [
   "sync",
   "time",
 ] }
-toml = "1.1.2+spec-1.1.0"
+# toml = "1.1.6+spec-1.1.0"
 tower-lsp = "0.20.0"
-tree-sitter = "0.26.8"
-tree-sitter-language = "0.1.7"
-ureq = "3.3.0"
-usvg = "0.45.1"
-uuid = { version = "1.23.1", features = ["serde", "v4", "v7"] }
-walkdir = "2.5.0"
-wasm-bindgen = "0.2.120"
-wasm-bindgen-futures = "0.4.70"
-wasmi = "1.0.9"
-web-sys = { version = "0.3.97", features = [
-  "Comment",
-  "console",
-  "CssStyleDeclaration",
-  "Document",
-  "Element",
-  "Event",
-  "EventListener",
-  "EventTarget",
-  "HtmlCollection",
-  "HtmlElement",
-  "HtmlHeadElement",
-  "HtmlInputElement",
-  "InputEvent",
-  "KeyboardEvent",
-  "MouseEvent",
-  "Node",
-  "NodeList",
-  "Performance",
-  "Response",
-  "Text",
-  "Window",
-] }
-wide = { version = "1.4.0", features = ["serde"] }
+tree-sitter = "0.27.0"
+tree-sitter-language = "0.1.8"
+ureq = "3.4.2"
+# usvg = "0.48.1"
+# uuid = { version = "1.26.1", features = ["serde", "v4", "v7"] }
+# walkdir = "2.5.0"
+# wasm-bindgen = "0.2.128"
+# wasm-bindgen-futures = "0.4.78"
+# wasmi = "2.0.0"
+# web-sys = { version = "0.3.105", features = [
+#   "Comment",
+#   "console",
+#   "CssStyleDeclaration",
+#   "Document",
+#   "Element",
+#   "Event",
+#   "EventListener",
+#   "EventTarget",
+#   "HtmlCollection",
+#   "HtmlElement",
+#   "HtmlHeadElement",
+#   "HtmlInputElement",
+#   "InputEvent",
+#   "KeyboardEvent",
+#   "MouseEvent",
+#   "Node",
+#   "NodeList",
+#   "Performance",
+#   "Response",
+#   "Text",
+#   "Window",
+# ] }
+wide = { version = "1.7.1", features = ["serde"] }
 winit = "0.30.13"
-wry = "0.55.0"
-zmij = "1.0.21"
+wry = "0.57.0"
+zmij = "1.0.23"
 
 [profile.release]
 codegen-units = 1

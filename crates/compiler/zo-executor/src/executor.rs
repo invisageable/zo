@@ -10494,8 +10494,8 @@ impl<'a> Executor<'a> {
             let mut lt_pos: Option<usize> = None;
             let mut gt_pos: Option<usize> = None;
 
-            for j in (cursor + 1)..children_end {
-              let t = self.tree.nodes[j].token;
+            for (j, node) in self.tree.nodes_in((cursor + 1)..children_end) {
+              let t = node.token;
 
               if t == Token::Lt && lt_pos.is_none() {
                 lt_pos = Some(j);
@@ -16062,8 +16062,8 @@ impl<'a> Executor<'a> {
     let mut commas = 0;
     let mut depth = 0i32;
 
-    for i in (lparen_idx + 1)..rparen_idx {
-      match self.tree.nodes[i].token {
+    for node in &self.tree.nodes[(lparen_idx + 1)..rparen_idx] {
+      match node.token {
         Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
         Token::RParen | Token::RBracket | Token::RBrace => depth -= 1,
         Token::Comma if depth == 0 => commas += 1,
@@ -17531,8 +17531,8 @@ impl<'a> Executor<'a> {
     let mut depth = 1_i32;
     let mut close_idx = arrow_idx;
 
-    for j in (pat_idx + 2)..arrow_idx {
-      match self.tree.nodes[j].token {
+    for (j, node) in self.tree.nodes_in((pat_idx + 2)..arrow_idx) {
+      match node.token {
         Token::LBrace => depth += 1,
         Token::RBrace => {
           depth -= 1;
@@ -17820,8 +17820,8 @@ impl<'a> Executor<'a> {
     let mut depth = 1_i32;
     let mut rbrace_idx = end_idx;
 
-    for j in (lbrace_idx + 1)..end_idx {
-      match self.tree.nodes[j].token {
+    for (j, node) in self.tree.nodes_in((lbrace_idx + 1)..end_idx) {
+      match node.token {
         Token::LBrace => depth += 1,
         Token::RBrace => {
           depth -= 1;
@@ -18100,8 +18100,8 @@ impl<'a> Executor<'a> {
       let pat_idx = arm_idx;
       let mut arrow_idx = None;
 
-      for j in pat_idx..rbrace_idx {
-        if self.tree.nodes[j].token == Token::FatArrow {
+      for (j, node) in self.tree.nodes_in(pat_idx..rbrace_idx) {
+        if node.token == Token::FatArrow {
           arrow_idx = Some(j);
           break;
         }
@@ -18127,8 +18127,8 @@ impl<'a> Executor<'a> {
       let mut body_end = rbrace_idx;
 
       if body_starts_with_brace {
-        for j in (arrow_idx + 1)..rbrace_idx {
-          match self.tree.nodes[j].token {
+        for (j, node) in self.tree.nodes_in((arrow_idx + 1)..rbrace_idx) {
+          match node.token {
             Token::LBrace => body_depth += 1,
             Token::RBrace => {
               body_depth -= 1;
@@ -18143,8 +18143,8 @@ impl<'a> Executor<'a> {
           }
         }
       } else {
-        for j in (arrow_idx + 1)..rbrace_idx {
-          let tok = self.tree.nodes[j].token;
+        for (j, node) in self.tree.nodes_in((arrow_idx + 1)..rbrace_idx) {
+          let tok = node.token;
 
           match tok {
             Token::LParen | Token::LBrace | Token::LBracket => body_depth += 1,
@@ -18718,8 +18718,8 @@ impl<'a> Executor<'a> {
         let mut tp_depth = 1_i32;
         let mut tp_end = arrow_idx;
 
-        for j in (pat_idx + 1)..arrow_idx {
-          match self.tree.nodes[j].token {
+        for (j, node) in self.tree.nodes_in((pat_idx + 1)..arrow_idx) {
+          match node.token {
             Token::LParen | Token::LBracket => tp_depth += 1,
             Token::RParen | Token::RBracket => {
               tp_depth -= 1;
@@ -18742,8 +18742,8 @@ impl<'a> Executor<'a> {
         let mut field_idxs: Vec<usize> = Vec::new();
         let mut f_depth = 0_i32;
 
-        for j in (pat_idx + 1)..tp_end {
-          let tok = self.tree.nodes[j].token;
+        for (j, node) in self.tree.nodes_in((pat_idx + 1)..tp_end) {
+          let tok = node.token;
 
           match tok {
             Token::LParen | Token::LBracket => {
@@ -19407,8 +19407,8 @@ impl<'a> Executor<'a> {
     let mut paren_depth: i32 = 0;
     let mut fat_arrow_idx: Option<usize> = None;
 
-    for j in (start_idx + 1)..end_idx {
-      match self.tree.nodes[j].token {
+    for (j, node) in self.tree.nodes_in((start_idx + 1)..end_idx) {
+      match node.token {
         Token::LParen | Token::LBracket => paren_depth += 1,
         Token::RParen | Token::RBracket => paren_depth -= 1,
         _ => {}
@@ -19418,7 +19418,7 @@ impl<'a> Executor<'a> {
         continue;
       }
 
-      match self.tree.nodes[j].token {
+      match node.token {
         Token::LBrace => return None,
         Token::FatArrow => {
           fat_arrow_idx = Some(j);
@@ -22953,9 +22953,9 @@ impl<'a> Executor<'a> {
           })
           .unwrap_or_default();
 
-        for i in 0..capture_count as usize {
-          let (cap_name, cap_ty) = func.params[i];
-
+        for (i, &(cap_name, cap_ty)) in
+          func.params.iter().enumerate().take(capture_count as usize)
+        {
           // Use stored SIR value if available (by-copy).
           // Fall back to Load (by-reference) if not stored.
           let sv = closure_captures

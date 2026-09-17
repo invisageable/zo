@@ -158,9 +158,7 @@ fn splice_round_trip_keeps_parent_child_edges_in_range() {
   // strictly inside the spliced range — if any survived
   // from the origin tree (no rebase), they'd point at the
   // host's filler nodes (0..3).
-  for idx in start..end {
-    let node = &host.nodes[idx];
-
+  for (idx, node) in host.nodes_in(start..end) {
     if node.child_count() > 0 {
       let cs = node.child_start as usize;
       let ce = cs + node.child_count() as usize;

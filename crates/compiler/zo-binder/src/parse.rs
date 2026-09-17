@@ -10,7 +10,7 @@ use crate::model::{BindError, FfiItem, Param, RustTy};
 use quote::ToTokens;
 use syn::{
   Attribute, Expr, ExprLit, File, FnArg, Item, ItemFn, Lit, Meta, Pat,
-  ReturnType, Type,
+  PointerMutability, ReturnType, Type,
 };
 
 use std::collections::HashMap;
@@ -134,7 +134,7 @@ fn rust_ty(ty: &Type) -> RustTy {
       None => RustTy::Other(ty.to_token_stream().to_string()),
     },
     Type::Ptr(ptr) => RustTy::Ptr {
-      mutable: ptr.mutability.is_some(),
+      mutable: matches!(ptr.mutability, PointerMutability::Mut(_)),
       inner: Box::new(rust_ty(&ptr.elem)),
     },
     Type::Tuple(tuple) if tuple.elems.is_empty() => RustTy::Unit,

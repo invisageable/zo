@@ -28,7 +28,7 @@ use taffy::{
   FlexDirection as TaffyFlexDirection, FlexWrap as TaffyFlexWrap,
   JustifyContent, LengthPercentage, LengthPercentageAuto, NodeId,
   Overflow as TaffyOverflow, Point as TaffyPoint, Rect as TaffyRect,
-  Size as TaffySize, Style as TaffyStyle, TaffyTree,
+  Size as TaffySize, Style as TaffyStyle, TaffyTree, compute_leaf_layout,
 };
 
 /// Default image side when an `<img>` declares no dimensions, matching
@@ -121,8 +121,9 @@ pub struct LayoutTree {
   /// descendants in placement order, so renderers fold offset and
   /// clip chains in one forward pass.
   scroll_ancestors: Vec<Option<usize>>,
-  /// Solved content size per placement (Taffy's `content_size`),
-  /// refreshed by every `solve`. A scroll container's overhang is
+  /// Solved content extent per placement — Taffy's scrollable
+  /// overflow rect re-based to the border-box origin — refreshed
+  /// by every `solve`. A scroll container's overhang is
   /// `content − box`; everything else reads as its box.
   content_sizes: Vec<(f32, f32)>,
   /// Last text per placed leaf, diffed against the next stream.
@@ -825,9 +826,26 @@ impl LayoutTree {
       height: AvailableSpace::Definite(available.1),
     };
 
+    // Taffy hands leaves the raw layout request; `compute_leaf_layout`
+    // applies the leaf's own size / padding / border styles around
+    // our text measure. zo styles carry no `calc()`, so the calc
+    // resolver is a constant zero.
     self
       .tree
-      .compute_layout_with_measure(self.root, space, measure_leaf)
+      .compute_layout_with_measure(
+        self.root,
+        space,
+        |input, node, leaf, style| {
+          compute_leaf_layout(
+            input,
+            style,
+            |_, _| 0.0,
+            |known, available| {
+              measure_leaf(known, available, node, leaf, style)
+            },
+          )
+        },
+      )
       .expect("taffy solve");
 
     let mut absolute: HashMap<NodeId, Rect> = HashMap::default();
@@ -838,8 +856,15 @@ impl LayoutTree {
       .iter()
       .map(|node| {
         let layout = self.tree.layout(*node).expect("taffy layout");
+        let overflow = layout.scrollable_overflow_rect;
 
-        (layout.content_size.width, layout.content_size.height)
+        // Taffy measures the reachable extent from the padding-box
+        // corner; renderers subtract the border box to get the
+        // scroll overhang, so re-base onto the border-box origin.
+        (
+          overflow.right + layout.border.left,
+          overflow.bottom + layout.border.top,
+        )
       })
       .collect();
 
@@ -1115,13 +1140,7 @@ impl Builder {
       // Padding is folded into the text measure, so the leaf's own box
       // padding stays zero — setting both would double-count it.
       margin: edges_to_margin(&style),
-      align_self: match style.align_self {
-        AlignSelf::Auto => None,
-        AlignSelf::Stretch => Some(AlignItems::Stretch),
-        AlignSelf::Start => Some(AlignItems::Start),
-        AlignSelf::Center => Some(AlignItems::Center),
-        AlignSelf::End => Some(AlignItems::End),
-      },
+      align_self: to_align_self(style.align_self),
       size: size.unwrap_or(TaffySize {
         width: Dimension::auto(),
         height: Dimension::auto(),
@@ -1355,23 +1374,17 @@ fn to_taffy(
       to_align(style.align_items)
     } else {
       match direction {
-        TaffyFlexDirection::Row => AlignItems::Start,
-        _ => AlignItems::Stretch,
+        TaffyFlexDirection::Row => AlignItems::START,
+        _ => AlignItems::STRETCH,
       }
     }),
     gap: TaffySize {
       width: length(style.column_gap),
       height: length(style.row_gap),
     },
-    align_self: match style.align_self {
-      AlignSelf::Auto => None,
-      AlignSelf::Stretch => Some(AlignItems::Stretch),
-      AlignSelf::Start => Some(AlignItems::Start),
-      AlignSelf::Center => Some(AlignItems::Center),
-      AlignSelf::End => Some(AlignItems::End),
-    },
+    align_self: to_align_self(style.align_self),
     size: to_size(style.width, style.height),
-    max_size: to_size(style.max_width, style.max_height),
+    max_size: to_bound_size(style.max_width, style.max_height),
     // `Auto` scrolls like `Scroll` in the solve (min-size 0, no
     // reserved gutter — scrollbar_width stays 0); `Hidden` clips.
     overflow: TaffyPoint {
@@ -1619,6 +1632,36 @@ fn to_dimension(size: Size) -> Dimension {
   }
 }
 
+/// `zo::Size` width/height → `taffy::Size<LengthPercentageAuto>`,
+/// the type taffy uses for the `min_size` / `max_size` bounds.
+fn to_bound_size(width: Size, height: Size) -> TaffySize<LengthPercentageAuto> {
+  TaffySize {
+    width: to_length_percentage_auto(width),
+    height: to_length_percentage_auto(height),
+  }
+}
+
+fn to_length_percentage_auto(size: Size) -> LengthPercentageAuto {
+  match size {
+    Size::Auto => LengthPercentageAuto::auto(),
+    Size::Px(value) => LengthPercentageAuto::length(value),
+    // zo stores percent as 0–100; taffy wants a 0–1 fraction.
+    Size::Percent(value) => LengthPercentageAuto::percent(value / 100.0),
+  }
+}
+
+/// `auto` defers to the container's `align-items`, which taffy
+/// models as `None`.
+fn to_align_self(align_self: AlignSelf) -> Option<AlignItems> {
+  match align_self {
+    AlignSelf::Auto => None,
+    AlignSelf::Stretch => Some(AlignItems::STRETCH),
+    AlignSelf::Start => Some(AlignItems::START),
+    AlignSelf::Center => Some(AlignItems::CENTER),
+    AlignSelf::End => Some(AlignItems::END),
+  }
+}
+
 fn edges_to_padding(style: &ComputedStyle) -> TaffyRect<LengthPercentage> {
   let edges = style.padding;
 
@@ -1651,21 +1694,21 @@ fn to_overflow(overflow: Overflow) -> TaffyOverflow {
 
 fn to_justify(justify: Justify) -> JustifyContent {
   match justify {
-    Justify::Start => JustifyContent::Start,
-    Justify::Center => JustifyContent::Center,
-    Justify::End => JustifyContent::End,
-    Justify::SpaceBetween => JustifyContent::SpaceBetween,
-    Justify::SpaceAround => JustifyContent::SpaceAround,
-    Justify::SpaceEvenly => JustifyContent::SpaceEvenly,
+    Justify::Start => JustifyContent::START,
+    Justify::Center => JustifyContent::CENTER,
+    Justify::End => JustifyContent::END,
+    Justify::SpaceBetween => JustifyContent::SPACE_BETWEEN,
+    Justify::SpaceAround => JustifyContent::SPACE_AROUND,
+    Justify::SpaceEvenly => JustifyContent::SPACE_EVENLY,
   }
 }
 
 fn to_align(align: Align) -> AlignItems {
   match align {
-    Align::Stretch => AlignItems::Stretch,
-    Align::Start => AlignItems::Start,
-    Align::Center => AlignItems::Center,
-    Align::End => AlignItems::End,
+    Align::Stretch => AlignItems::STRETCH,
+    Align::Start => AlignItems::START,
+    Align::Center => AlignItems::CENTER,
+    Align::End => AlignItems::END,
   }
 }
 

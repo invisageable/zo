@@ -8,7 +8,7 @@
 
 use crate::easing::Curve;
 
-use wide::{CmpLt, f32x8};
+use wide::f32x8;
 
 /// ### The [`InCubic`] Easing Function.
 ///
@@ -112,5 +112,5 @@ pub fn in_out_cubic_simd(p: f32x8) -> f32x8 {
 
   let mask = t.simd_lt(one);
 
-  mask.blend(t_branch, m_branch)
+  mask.select(t_branch, m_branch)
 }

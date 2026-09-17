@@ -61,6 +61,21 @@ const RUNTIME_CORE_DYLIB: &str = "libzo_runtime_core.so";
 #[cfg(not(target_os = "macos"))]
 const RUNTIME_UI_DYLIB: &str = "libzo_runtime_ui.so";
 
+/// Packages whose cdylib the compiler stages next to any program
+/// importing them: the providers (`libzo_provider_<name>`) and the
+/// misato 3D runtime (`libzo_misato`).
+const STAGED_DYLIB_PACKAGES: [&str; 4] = [
+  "zo-provider-json",
+  "zo-provider-sqlite",
+  "zo-provider-raylib",
+  "zo-misato",
+];
+
+#[cfg(target_os = "macos")]
+const DYLIB_EXTENSION: &str = "dylib";
+#[cfg(not(target_os = "macos"))]
+const DYLIB_EXTENSION: &str = "so";
+
 /// How long a windowed program must stay alive before the
 /// runner SIGKILLs it. "Still running at this point" is the
 /// success signal — every windowed program is an infinite
@@ -127,6 +142,7 @@ fn main() {
   let zo = find_zo_binary(&root);
 
   ensure_runtime_flavors(&root, &zo);
+  ensure_staged_dylibs(&root, &zo);
 
   let tests_dir = root.join("crates/compiler/zo-tests");
   let howto_dir = root.join("crates/compiler/zo-how-to");
@@ -1512,13 +1528,7 @@ fn find_workspace_root() -> PathBuf {
 /// `libzo_runtime.dylib` output name, so each cargo build
 /// overwrites it — build, copy aside, repeat.
 fn ensure_runtime_flavors(root: &Path, zo: &Path) {
-  let profile = zo
-    .parent()
-    .and_then(|dir| dir.file_name())
-    .and_then(|name| name.to_str())
-    .unwrap_or("debug")
-    .to_owned();
-
+  let profile = profile_of(zo);
   let profile_dir = root.join("target").join(&profile);
   let core = profile_dir.join(RUNTIME_CORE_DYLIB);
   let ui = profile_dir.join(RUNTIME_UI_DYLIB);
@@ -1546,6 +1556,73 @@ fn ensure_runtime_flavors(root: &Path, zo: &Path) {
 /// Run one `cargo build -p zo-runtime` for a single flavor.
 /// `lean` toggles `--no-default-features`. Returns whether
 /// the build succeeded.
+/// The cargo profile (`debug` / `release`) a `zo` binary was
+/// built under — the directory it sits in.
+fn profile_of(zo: &Path) -> String {
+  zo.parent()
+    .and_then(|dir| dir.file_name())
+    .and_then(|name| name.to_str())
+    .unwrap_or("debug")
+    .to_owned()
+}
+
+/// Build every staged cdylib (providers, misato) missing from the
+/// chosen `zo` binary's profile.
+///
+/// Like the runtime flavors, `cargo build --bin zo` never links
+/// them (a bin only pulls its dependencies' rlibs), and the
+/// compiler stages a missing one silently — the program then
+/// dies at launch with dyld's "Library not loaded:
+/// @loader_path/deps/libzo_*", which the runner only reports as
+/// "runtime crash". One cargo invocation covers every missing
+/// package; a failed build is reported and the run goes on, so
+/// the affected tests fail with their real error instead of
+/// hiding the rest of the suite.
+fn ensure_staged_dylibs(root: &Path, zo: &Path) {
+  let profile = profile_of(zo);
+  let profile_dir = root.join("target").join(&profile);
+
+  let missing: Vec<&str> = STAGED_DYLIB_PACKAGES
+    .iter()
+    .copied()
+    .filter(|package| {
+      let file = format!("lib{}.{DYLIB_EXTENSION}", package.replace('-', "_"));
+
+      !profile_dir.join(file).exists()
+    })
+    .collect();
+
+  if missing.is_empty() {
+    return;
+  }
+
+  eprintln!(
+    "building staged dylibs ({profile}): {}...",
+    missing.join(", ")
+  );
+
+  let mut cmd = Command::new("cargo");
+
+  cmd.args(["build", "--keep-going"]).current_dir(root);
+
+  for package in &missing {
+    cmd.args(["-p", package]);
+  }
+
+  if profile == "release" {
+    cmd.arg("--release");
+  }
+
+  let built = cmd.status().map(|status| status.success()).unwrap_or(false);
+
+  if !built {
+    eprintln!(
+      "warning: staged dylib build failed; the affected tests will \
+       report the missing library"
+    );
+  }
+}
+
 fn build_runtime_flavor(root: &Path, release: bool, lean: bool) -> bool {
   let mut cmd = Command::new("cargo");
 

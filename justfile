@@ -131,14 +131,19 @@ zo_install:
 zo_build_compiler:
   cargo build --bin zo
 
+# zo: Build the provider + misato dylibs the compiler stages next to a program
+[group("zo")]
+build_providers:
+  cargo build -p zo-provider-json -p zo-provider-sqlite -p zo-provider-raylib -p zo-misato
+
 # Build a zo program
 [group("zo")]
-zo_build program:
+zo_build program: build_providers
   cargo run --bin zo -- build {{program}}
 
 # Run a zo program
 [group("zo")]
-zo_run program:
+zo_run program: build_providers
   cargo run --bin zo -- run {{program}}
 
 # zo: Cross-build the iOS Simulator runtime (in-repo dev prerequisite)

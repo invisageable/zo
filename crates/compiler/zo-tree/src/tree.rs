@@ -282,6 +282,24 @@ impl Tree {
       .filter(move |(_, n)| n.token == token)
   }
 
+  /// Iterate `(index, node)` pairs for the nodes inside
+  /// `range`. Replaces the executor's `for j in a..b {
+  /// tree.nodes[j] … }` token scans with a borrow that names
+  /// the node once. An inverted range yields nothing, like
+  /// the empty `Range` it replaces; `skip` positions in O(1)
+  /// because the slice iterator implements `nth` directly.
+  pub fn nodes_in(
+    &self,
+    range: Range<usize>,
+  ) -> impl Iterator<Item = (usize, &NodeHeader)> + '_ {
+    self
+      .nodes
+      .iter()
+      .enumerate()
+      .take(range.end)
+      .skip(range.start)
+  }
+
   /// `true` when the first non-`Token::Pub` node at the top
   /// of the tree has token kind `token`. Used by the
   /// executor's implicit-pack synthesis to detect whether

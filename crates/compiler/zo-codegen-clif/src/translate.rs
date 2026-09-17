@@ -31,7 +31,7 @@ use zo_value::ValueId;
 
 use cranelift::codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift::codegen::ir::{
-  AbiParam, Function, InstBuilder, MemFlags, StackSlotData, StackSlotKind,
+  AbiParam, Function, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind,
   UserFuncName,
 };
 use cranelift::codegen::isa::CallConv;
@@ -56,7 +56,8 @@ pub(crate) fn translate_module(
   insns: &[Insn],
   int_bases: &std::collections::HashMap<u32, Base>,
 ) -> String {
-  let call_conv = module.target_config().default_call_conv;
+  let frontend_config = module.target_config();
+  let call_conv = frontend_config.default_call_conv;
   let ptr_ty = pointer_ty(module);
 
   // First pass: declare every function so forward calls
@@ -280,7 +281,7 @@ pub(crate) fn translate_module(
     // Seal every block — tells cranelift all predecessors are
     // now known, finalizes any pending SSA phi nodes.
     builder.seal_all_blocks();
-    builder.finalize();
+    builder.finalize(frontend_config);
 
     // Capture the formatted function before `define_function`
     // consumes the context. Cranelift's `ir::Function` has a
@@ -464,7 +465,7 @@ fn materialize_const_literal(
 
       let gv = tctx.module.declare_data_in_func(data_id, builder.func);
 
-      builder.ins().global_value(tctx.ptr_ty, gv)
+      builder.ins().symbol_value(tctx.ptr_ty, gv)
     }
   }
 }
@@ -606,7 +607,7 @@ fn emit_aggregate_literal(
 
     let offset = ((i as u32) * AGG_SLOT_SIZE) as i32;
 
-    builder.ins().stack_store(v, slot, offset);
+    builder.ins().stack_store(tctx.ptr_ty, v, slot, offset);
   }
 
   Some(builder.ins().stack_addr(tctx.ptr_ty, slot, 0))
@@ -765,7 +766,7 @@ fn translate_body(
         };
 
         let gv = tctx.module.declare_data_in_func(data_id, builder.func);
-        let v = builder.ins().global_value(tctx.ptr_ty, gv);
+        let v = builder.ins().symbol_value(tctx.ptr_ty, gv);
 
         ctx.values.insert(*dst, v);
       }
@@ -815,7 +816,7 @@ fn translate_body(
 
         let tag = builder.ins().iconst(tctx.ptr_ty, *variant as i64);
 
-        builder.ins().stack_store(tag, slot, 0);
+        builder.ins().stack_store(tctx.ptr_ty, tag, slot, 0);
 
         for (i, fid) in fields.iter().enumerate() {
           let Some(v) = ctx.values.get(fid).copied() else {
@@ -828,7 +829,7 @@ fn translate_body(
 
           let offset = (((i + 1) as u32) * AGG_SLOT_SIZE) as i32;
 
-          builder.ins().stack_store(v, slot, offset);
+          builder.ins().stack_store(tctx.ptr_ty, v, slot, offset);
         }
 
         let addr = builder.ins().stack_addr(tctx.ptr_ty, slot, 0);
@@ -859,7 +860,7 @@ fn translate_body(
         // Length prefix at offset 0.
         let len_v = builder.ins().iconst(tctx.ptr_ty, n as i64);
 
-        builder.ins().stack_store(len_v, slot, 0);
+        builder.ins().stack_store(tctx.ptr_ty, len_v, slot, 0);
 
         // Elements at `8 + i * 8`.
         for (i, eid) in elements.iter().enumerate() {
@@ -874,7 +875,7 @@ fn translate_body(
           let offset =
             (AGG_SLOT_SIZE as i32) + ((i as u32) * AGG_SLOT_SIZE) as i32;
 
-          builder.ins().stack_store(v, slot, offset);
+          builder.ins().stack_store(tctx.ptr_ty, v, slot, offset);
         }
 
         let addr = builder.ins().stack_addr(tctx.ptr_ty, slot, 0);
@@ -899,7 +900,9 @@ fn translate_body(
 
         let field_ty = ty_id_to_clif(*ty_id, tctx.ptr_ty);
         let offset = (*index * AGG_SLOT_SIZE) as i32;
-        let v = builder.ins().load(field_ty, MemFlags::new(), base, offset);
+        let v = builder
+          .ins()
+          .load(field_ty, MemFlagsData::new(), base, offset);
 
         ctx.values.insert(*dst, v);
       }
@@ -926,7 +929,9 @@ fn translate_body(
 
         let offset = (*index * AGG_SLOT_SIZE) as i32;
 
-        builder.ins().store(MemFlags::new(), v, base_addr, offset);
+        builder
+          .ins()
+          .store(MemFlagsData::new(), v, base_addr, offset);
       }
       Insn::ArrayIndex {
         dst,
@@ -956,12 +961,12 @@ fn translate_body(
         };
 
         let idx_ext = widen_to_ptr(builder, idx_v, tctx.ptr_ty);
-        let byte_off = builder.ins().ishl_imm(idx_ext, 3);
+        let byte_off = builder.ins().ishl_imm_u(idx_ext, 3);
         let addr = builder.ins().iadd(base, byte_off);
         let elem_ty = ty_id_to_clif(*ty_id, tctx.ptr_ty);
         let v = builder.ins().load(
           elem_ty,
-          MemFlags::new(),
+          MemFlagsData::new(),
           addr,
           AGG_SLOT_SIZE as i32,
         );
@@ -1001,12 +1006,12 @@ fn translate_body(
         };
 
         let idx_ext = widen_to_ptr(builder, idx_v, tctx.ptr_ty);
-        let byte_off = builder.ins().ishl_imm(idx_ext, 3);
+        let byte_off = builder.ins().ishl_imm_u(idx_ext, 3);
         let addr = builder.ins().iadd(base, byte_off);
 
         builder
           .ins()
-          .store(MemFlags::new(), v, addr, AGG_SLOT_SIZE as i32);
+          .store(MemFlagsData::new(), v, addr, AGG_SLOT_SIZE as i32);
       }
       Insn::ArrayLen {
         dst, array, ty_id, ..
@@ -1025,7 +1030,7 @@ fn translate_body(
         };
 
         let len_ty = ty_id_to_clif(*ty_id, tctx.ptr_ty);
-        let v = builder.ins().load(len_ty, MemFlags::new(), base, 0);
+        let v = builder.ins().load(len_ty, MemFlagsData::new(), base, 0);
 
         ctx.values.insert(*dst, v);
       }
@@ -1503,7 +1508,7 @@ fn translate_body(
             return;
           };
 
-          builder.ins().stack_store(v, slot, (i as i32) * 8);
+          builder.ins().stack_store(ptr_ty, v, slot, (i as i32) * 8);
         }
 
         let addr = builder.ins().stack_addr(ptr_ty, slot, 0);
@@ -1699,7 +1704,7 @@ fn translate_unop(
     UnOp::Not => {
       // Boolean not: r xor 1. Assumes bool is canonical 0/1
       // in I8 (enforced everywhere CLIF produces bools).
-      builder.ins().bxor_imm(r, 1)
+      builder.ins().bxor_imm_u(r, 1)
     }
     UnOp::BitNot => builder.ins().bnot(r),
   }

@@ -21,7 +21,7 @@ use zo_value::ValueId;
 use cranelift::codegen::ir;
 use cranelift::codegen::ir::condcodes::IntCC;
 use cranelift::codegen::ir::{
-  AbiParam, InstBuilder, MemFlags, StackSlotData, StackSlotKind,
+  AbiParam, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind,
 };
 use cranelift::frontend::FunctionBuilder;
 use cranelift_module::Module;
@@ -60,7 +60,7 @@ fn emit_int_show(
     // Fast path, unchanged: snprintf("%lld", val).
     let fmt_id = ensure_anon_data(tctx, "fmt_int", b"%lld\0");
     let fmt_gv = tctx.module.declare_data_in_func(fmt_id, builder.func);
-    let fmt_ptr = builder.ins().global_value(tctx.ptr_ty, fmt_gv);
+    let fmt_ptr = builder.ins().symbol_value(tctx.ptr_ty, fmt_gv);
 
     let snprintf_fid = ensure_libc_func(tctx, "snprintf", |ptr_ty, cc| {
       let mut sig = ir::Signature::new(cc);
@@ -185,8 +185,8 @@ fn emit_bool_show(
 
   let t_gv = tctx.module.declare_data_in_func(t_id, builder.func);
   let f_gv = tctx.module.declare_data_in_func(f_id, builder.func);
-  let t_ptr = builder.ins().global_value(tctx.ptr_ty, t_gv);
-  let f_ptr = builder.ins().global_value(tctx.ptr_ty, f_gv);
+  let t_ptr = builder.ins().symbol_value(tctx.ptr_ty, t_gv);
+  let f_ptr = builder.ins().symbol_value(tctx.ptr_ty, f_gv);
 
   let ptr = builder.ins().select(val, t_ptr, f_ptr);
   let four = builder.ins().iconst(tctx.ptr_ty, 4);
@@ -230,47 +230,52 @@ fn emit_char_show(
   };
 
   // Range predicates.
-  let lt_80 = builder.ins().icmp_imm(IntCC::UnsignedLessThan, cp32, 0x80);
-  let lt_800 = builder.ins().icmp_imm(IntCC::UnsignedLessThan, cp32, 0x800);
-  let lt_10000 = builder
+  let lt_80 = builder
     .ins()
-    .icmp_imm(IntCC::UnsignedLessThan, cp32, 0x10000);
+    .icmp_imm_u(IntCC::UnsignedLessThan, cp32, 0x80);
+  let lt_800 = builder
+    .ins()
+    .icmp_imm_u(IntCC::UnsignedLessThan, cp32, 0x800);
+  let lt_10000 =
+    builder
+      .ins()
+      .icmp_imm_u(IntCC::UnsignedLessThan, cp32, 0x10000);
 
   // Byte 0 — leading byte per range.
-  let b0_ascii = builder.ins().band_imm(cp32, 0x7F);
+  let b0_ascii = builder.ins().band_imm_u(cp32, 0x7F);
   let b0_2 = {
-    let shifted = builder.ins().ushr_imm(cp32, 6);
-    let masked = builder.ins().band_imm(shifted, 0x1F);
+    let shifted = builder.ins().ushr_imm_u(cp32, 6);
+    let masked = builder.ins().band_imm_u(shifted, 0x1F);
 
-    builder.ins().bor_imm(masked, 0xC0)
+    builder.ins().bor_imm_u(masked, 0xC0)
   };
   let b0_3 = {
-    let shifted = builder.ins().ushr_imm(cp32, 12);
-    let masked = builder.ins().band_imm(shifted, 0x0F);
+    let shifted = builder.ins().ushr_imm_u(cp32, 12);
+    let masked = builder.ins().band_imm_u(shifted, 0x0F);
 
-    builder.ins().bor_imm(masked, 0xE0)
+    builder.ins().bor_imm_u(masked, 0xE0)
   };
   let b0_4 = {
-    let shifted = builder.ins().ushr_imm(cp32, 18);
-    let masked = builder.ins().band_imm(shifted, 0x07);
+    let shifted = builder.ins().ushr_imm_u(cp32, 18);
+    let masked = builder.ins().band_imm_u(shifted, 0x07);
 
-    builder.ins().bor_imm(masked, 0xF0)
+    builder.ins().bor_imm_u(masked, 0xF0)
   };
 
   // Byte 1 — first continuation byte for lengths ≥ 2.
-  let cont_cp_raw = builder.ins().band_imm(cp32, 0x3F);
-  let cont_cp = builder.ins().bor_imm(cont_cp_raw, 0x80);
+  let cont_cp_raw = builder.ins().band_imm_u(cp32, 0x3F);
+  let cont_cp = builder.ins().bor_imm_u(cont_cp_raw, 0x80);
   let cont_shift6 = {
-    let s = builder.ins().ushr_imm(cp32, 6);
-    let m = builder.ins().band_imm(s, 0x3F);
+    let s = builder.ins().ushr_imm_u(cp32, 6);
+    let m = builder.ins().band_imm_u(s, 0x3F);
 
-    builder.ins().bor_imm(m, 0x80)
+    builder.ins().bor_imm_u(m, 0x80)
   };
   let cont_shift12 = {
-    let s = builder.ins().ushr_imm(cp32, 12);
-    let m = builder.ins().band_imm(s, 0x3F);
+    let s = builder.ins().ushr_imm_u(cp32, 12);
+    let m = builder.ins().band_imm_u(s, 0x3F);
 
-    builder.ins().bor_imm(m, 0x80)
+    builder.ins().bor_imm_u(m, 0x80)
   };
 
   let b1_for_2 = cont_cp;
@@ -324,7 +329,7 @@ fn emit_char_show(
   for (i, b) in [b0, b1, b2, b3].iter().enumerate() {
     let b8 = builder.ins().ireduce(ir::types::I8, *b);
 
-    builder.ins().stack_store(b8, slot, i as i32);
+    builder.ins().stack_store(tctx.ptr_ty, b8, slot, i as i32);
   }
 
   emit_write_call(tctx, builder, fd, buf_ptr, len);
@@ -430,8 +435,11 @@ pub(crate) fn emit_io_intrinsic(
   match arg_ty_id.0 {
     // Str — pointer to `[u64 LE len, utf-8 bytes]` header.
     4 => {
-      let len = builder.ins().load(tctx.ptr_ty, MemFlags::new(), arg_val, 0);
-      let data_ptr = builder.ins().iadd_imm(arg_val, 8);
+      let len =
+        builder
+          .ins()
+          .load(tctx.ptr_ty, MemFlagsData::new(), arg_val, 0);
+      let data_ptr = builder.ins().iadd_imm_s(arg_val, 8);
 
       emit_write_call(tctx, builder, fd, data_ptr, len);
     }
@@ -479,7 +487,7 @@ pub(crate) fn emit_io_intrinsic(
   if with_newline {
     let nl_id = ensure_anon_data(tctx, "newline", b"\n");
     let nl_gv = tctx.module.declare_data_in_func(nl_id, builder.func);
-    let nl_ptr = builder.ins().global_value(tctx.ptr_ty, nl_gv);
+    let nl_ptr = builder.ins().symbol_value(tctx.ptr_ty, nl_gv);
     let one = builder.ins().iconst(tctx.ptr_ty, 1);
 
     emit_write_call(tctx, builder, fd, nl_ptr, one);
