@@ -1,0 +1,45 @@
+load core::c::*;
+load provider::raylib::*;
+
+-- raylib — 3D mode: a cube with its outline, a sphere and a
+-- plane on a grid, seen from a fixed camera. Exercises every
+-- `rmodels` binding plus `begin_mode_3d` / `end_mode_3d`.
+-- @cmd — zo build cube.zo && ./cube
+--
+-- Requires `brew install raylib` (macOS). SPACE or close
+-- exits.
+
+fun main() {
+  init_window(800, 600, CStr::new("zo + raylib — cube"));
+  set_target_fps(60);
+
+  imu camera: Camera3D = Camera3D {
+    position = Vector3::new(10.0, 10.0, 10.0),
+    target = Vector3::new(0.0, 0.0, 0.0),
+    fovy = 45.0,
+    projection = CAMERA_PERSPECTIVE,
+  };
+
+  imu cube: Vector3 = Vector3::new(0.0, 1.0, 0.0);
+  imu sphere: Vector3 = Vector3::new(-4.0, 1.0, 0.0);
+  imu floor: Vector3 = Vector3::new(0.0, 0.0, 0.0);
+
+  loop {
+    if window_should_close() { break }
+    if is_key_pressed(32)    { break }   -- SPACE.
+
+    begin_drawing();
+      clear_background(0xFFF5F5F5);                  -- raywhite.
+      begin_mode_3d(camera);
+        draw_plane(floor, 20.0, 20.0, 0xFFC8C8C8);   -- light gray.
+        draw_cube(cube, 2.0, 2.0, 2.0, 0xFF4D4DFF);  -- red.
+        draw_cube_wires(cube, 2.0, 2.0, 2.0, 0xFF000000);
+        draw_sphere(sphere, 1.0, 0xFF3EFDCC);        -- green.
+        draw_grid(10, 1.0);
+      end_mode_3d();
+      draw_fps(10, 10);
+    end_drawing();
+  }
+
+  close_window();
+}

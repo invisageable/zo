@@ -14,6 +14,28 @@ pub struct Vector2 {
   y: f32,
 }
 
+/// raylib `Vector3` — three `f32`. Passed by value as an HFA.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Vector3 {
+  x: f32,
+  y: f32,
+  z: f32,
+}
+
+/// raylib `Camera3D` — 40 bytes, so AAPCS passes it by hidden
+/// pointer, which zo's FFI can't marshal; the shim assembles it
+/// from the parts zo can pass.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Camera3D {
+  position: Vector3,
+  target: Vector3,
+  up: Vector3,
+  fovy: f32,
+  projection: c_int,
+}
+
 /// raylib `Color` — four 8-bit channels.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -110,6 +132,25 @@ unsafe extern "C" {
     color: Color,
   );
   fn DrawFPS(pos_x: c_int, pos_y: c_int);
+  fn BeginMode3D(camera: Camera3D);
+  fn EndMode3D();
+  fn DrawCube(
+    position: Vector3,
+    width: f32,
+    height: f32,
+    length: f32,
+    color: Color,
+  );
+  fn DrawCubeWires(
+    position: Vector3,
+    width: f32,
+    height: f32,
+    length: f32,
+    color: Color,
+  );
+  fn DrawSphere(center: Vector3, radius: f32, color: Color);
+  fn DrawPlane(center: Vector3, size: Vector2, color: Color);
+  fn DrawGrid(slices: c_int, spacing: f32);
   fn LoadTextureFromImage(image: Image) -> Texture2D;
   fn UpdateTexture(texture: Texture2D, pixels: *const c_void);
   fn DrawTexture(texture: Texture2D, pos_x: c_int, pos_y: c_int, tint: Color);
@@ -287,6 +328,96 @@ pub unsafe extern "C" fn zo_raylib_draw_text(
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_raylib_draw_fps(x: i64, y: i64) {
   unsafe { DrawFPS(x as c_int, y as c_int) };
+}
+
+// ===== 3D =====
+//
+// `Vector3` is a three-float HFA zo passes in registers, so the
+// draw calls keep raylib's own shape. `Camera3D` is not: it's 40
+// bytes, hidden-pointer class, so `begin_mode_3d` takes its
+// parts and builds the struct here.
+
+/// Enter 3D mode. The camera's `up` axis is fixed to +Y: passing
+/// it too would need ten float arguments, two past the eight FP
+/// registers zo's FFI marshals today.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_raylib_begin_mode_3d(
+  position: Vector3,
+  target: Vector3,
+  fovy: f32,
+  projection: i64,
+) {
+  let camera = Camera3D {
+    position,
+    target,
+    up: Vector3 {
+      x: 0.0,
+      y: 1.0,
+      z: 0.0,
+    },
+    fovy,
+    projection: projection as c_int,
+  };
+
+  unsafe { BeginMode3D(camera) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_raylib_end_mode_3d() {
+  unsafe { EndMode3D() };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_raylib_draw_cube(
+  position: Vector3,
+  width: f32,
+  height: f32,
+  length: f32,
+  color_packed: i64,
+) {
+  unsafe { DrawCube(position, width, height, length, color(color_packed)) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_raylib_draw_cube_wires(
+  position: Vector3,
+  width: f32,
+  height: f32,
+  length: f32,
+  color_packed: i64,
+) {
+  unsafe {
+    DrawCubeWires(position, width, height, length, color(color_packed))
+  };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_raylib_draw_sphere(
+  center: Vector3,
+  radius: f32,
+  color_packed: i64,
+) {
+  unsafe { DrawSphere(center, radius, color(color_packed)) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_raylib_draw_plane(
+  center: Vector3,
+  width: f32,
+  length: f32,
+  color_packed: i64,
+) {
+  let size = Vector2 {
+    x: width,
+    y: length,
+  };
+
+  unsafe { DrawPlane(center, size, color(color_packed)) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_raylib_draw_grid(slices: i64, spacing: f32) {
+  unsafe { DrawGrid(slices as c_int, spacing) };
 }
 
 // ===== Textures =====

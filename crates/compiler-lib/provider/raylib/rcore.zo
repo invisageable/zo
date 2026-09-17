@@ -59,6 +59,40 @@ pub ffi begin_drawing();
 pub ffi end_drawing();
 
 
+-* Drawing-related functions: 3D mode. *-
+
+-! Raw entry: the shim rebuilds raylib's `Camera3D` from these
+-! parts. `Vector3` crosses as a three-float HFA in `s0`–`s5`,
+-! `fovy` in `s6`, `projection` in `w0`.
+%% link_name = "zo_raylib_begin_mode_3d".
+pub ffi __raylib_begin_mode_3d_raw(
+  position: Vector3,
+  target: Vector3,
+  fovy: f32,
+  projection: int,
+);
+
+-! Begin 3D mode with a custom camera. Every draw call until
+-! `end_mode_3d` is placed in world space and projected through
+-! `camera`.
+-!
+-! @param camera — The camera to look through.
+-!
+-! @note — the camera's `up` axis is fixed to +Y; see `Camera3D`.
+pub fun begin_mode_3d(camera: Camera3D) {
+  __raylib_begin_mode_3d_raw(
+    camera.position,
+    camera.target,
+    camera.fovy,
+    camera.projection,
+  );
+}
+
+-! End 3D mode and return to the default 2D orthographic mode.
+%% link_name = "zo_raylib_end_mode_3d".
+pub ffi end_mode_3d();
+
+
 -* Timing-related functions. *-
 
 -! Set target FPS (maximum).

@@ -1,0 +1,66 @@
+-*
+  from module: rmodels.
+  Basic 3D shapes drawing functions. Every call belongs between
+  `begin_mode_3d` and `end_mode_3d`.
+*-
+
+load provider::raylib::structs::*;
+
+-! Draw a color-filled cube.
+-!
+-! @param position — The cube's center.
+-! @param width — Size along x.
+-! @param height — Size along y.
+-! @param length — Size along z.
+-! @param color — RGBA packed color.
+-!
+-! @note — `Vector3` passes by value as an AAPCS HFA (`s0`–`s2`),
+-! then the three sizes in `s3`–`s5`, `color` in `w0`.
+%% link_name = "zo_raylib_draw_cube".
+pub ffi draw_cube(
+  position: Vector3,
+  width: f32,
+  height: f32,
+  length: f32,
+  color: int,
+);
+
+-! Draw a cube outline.
+-!
+-! @param position — The cube's center.
+-! @param width — Size along x.
+-! @param height — Size along y.
+-! @param length — Size along z.
+-! @param color — RGBA packed color.
+%% link_name = "zo_raylib_draw_cube_wires".
+pub ffi draw_cube_wires(
+  position: Vector3,
+  width: f32,
+  height: f32,
+  length: f32,
+  color: int,
+);
+
+-! Draw a color-filled sphere.
+-!
+-! @param center — The sphere's center.
+-! @param radius — The radius.
+-! @param color — RGBA packed color.
+%% link_name = "zo_raylib_draw_sphere".
+pub ffi draw_sphere(center: Vector3, radius: f32, color: int);
+
+-! Draw a color-filled plane lying on the XZ axes.
+-!
+-! @param center — The plane's center.
+-! @param width — Size along x.
+-! @param length — Size along z.
+-! @param color — RGBA packed color.
+%% link_name = "zo_raylib_draw_plane".
+pub ffi draw_plane(center: Vector3, width: f32, length: f32, color: int);
+
+-! Draw a grid on the XZ plane, centered on the origin.
+-!
+-! @param slices — Lines per side.
+-! @param spacing — Distance between lines.
+%% link_name = "zo_raylib_draw_grid".
+pub ffi draw_grid(slices: int, spacing: f32);

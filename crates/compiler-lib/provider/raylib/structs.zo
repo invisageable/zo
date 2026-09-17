@@ -6,7 +6,15 @@
 pub struct Vector2 { x: f32, y: f32 }
 
 -! Represents a `Vector3` with 3 components.
-pub struct Vector3 { x: f32, y: f32, z: f32 }
+pub struct Vector3 { pub x: f32, pub y: f32, pub z: f32 }
+
+apply Vector3 {
+  -! Builds a `Vector3` from zo `float`s, narrowing to raylib's
+  -! `f32` at this one seam so call sites stay in double.
+  pub fun new(x: float, y: float, z: float) -> Self {
+    Self { x = x as f32, y = y as f32, z = z as f32 }
+  }
+}
 
 -! Represents a `Vector4` with 4 components.
 -!
@@ -15,3 +23,21 @@ pub struct Vector4 { x: f32, y: f32, z: f32, w: f32 }
 
 -! Represents a `Color`, 4 components, R8G8B8A8 (32bit).
 pub struct Color {}
+
+-! Camera projection kinds (`CameraProjection`).
+pub val CAMERA_PERSPECTIVE: int = 0;
+pub val CAMERA_ORTHOGRAPHIC: int = 1;
+
+-! Represents a `Camera3D`: where it sits, what it looks at, its
+-! vertical field of view (degrees in perspective, near-plane
+-! width in orthographic) and the projection kind.
+-!
+-! @note — raylib's `up` axis is fixed to +Y by the shim. The full
+-! struct is 40 bytes and passes by hidden pointer, which zo's FFI
+-! cannot marshal yet, so roll is not exposed.
+pub struct Camera3D {
+  pub position: Vector3,
+  pub target: Vector3,
+  pub fovy: float,
+  pub projection: int,
+}
