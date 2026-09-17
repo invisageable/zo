@@ -1,1 +1,65 @@
-fun main() {}
+load core::c::*;
+load core::math::*;
+load provider::raylib::*;
+
+val WIDTH: int = 800;
+val HEIGHT: int = 600;
+val FPS: int = 60;
+
+-- raylib packs a color as `0xAABBGGRR`.
+val COLOR_RAYWHITE: int = 0xFFF5F5F5;
+val COLOR_DARKGRAY: int = 0xFF505050;
+val COLOR_RED: int = 0xFF4D4DFF;
+
+-- The camera circles the cube at this distance and height,
+-- in radians per second.
+val ORBIT_RADIUS: float = 10.0;
+val ORBIT_HEIGHT: float = 6.0;
+val ORBIT_SPEED: float = 0.6;
+
+fun main() {
+  init_window(WIDTH, HEIGHT, CStr::new("zo + raylib"));
+  set_target_fps(FPS);
+
+  mut camera: Camera3D = Camera3D {
+    position = Vector3::new(ORBIT_RADIUS, ORBIT_HEIGHT, 0.0),
+    target = Vector3::new(0.0, 1.0, 0.0),
+    fovy = 45.0,
+    projection = CAMERA_PERSPECTIVE,
+  };
+
+  imu cube: Vector3 = Vector3::new(0.0, 1.0, 0.0);
+  mut angle: float = 0.0;
+
+  loop {
+    if window_should_close() { break }
+
+    angle += ORBIT_SPEED * get_frame_time();
+    camera.position = Vector3::new(
+      cos(angle) * ORBIT_RADIUS,
+      ORBIT_HEIGHT,
+      sin(angle) * ORBIT_RADIUS,
+    );
+
+    begin_drawing();
+      clear_background(COLOR_RAYWHITE);
+
+      begin_mode_3d(camera);
+        draw_cube(cube, 2.0, 2.0, 2.0, COLOR_RED);
+        draw_cube_wires(cube, 2.0, 2.0, 2.0, COLOR_DARKGRAY);
+        draw_grid(10, 1.0);
+      end_mode_3d();
+
+      draw_text(
+        CStr::new("the camera orbits the cube"),
+        10,
+        10,
+        20,
+        COLOR_DARKGRAY,
+      );
+      draw_fps(10, HEIGHT - 30);
+    end_drawing();
+  }
+
+  close_window();
+}

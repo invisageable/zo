@@ -1,1 +1,33 @@
-fun main() {}
+load core::c::*;
+load provider::raylib;
+
+val WIDTH: int = 800;
+val HEIGHT: int = 600;
+val FPS: int = 60;
+
+-- raylib packs a color as `0xAABBGGRR`.
+val COLOR_RAYWHITE: int = 0xFFF5F5F5;
+val COLOR_DARKGRAY: int = 0xFF505050;
+
+fun main() {
+  raylib::init_window(WIDTH, HEIGHT, CStr::new("zo + raylib"));
+  raylib::set_target_fps(FPS);
+
+  loop {
+    if raylib::window_should_close() { break }
+
+    raylib::begin_drawing();
+      raylib::clear_background(COLOR_RAYWHITE);
+      raylib::draw_text(
+        CStr::new("Congrats! You created your first window!"),
+        190,
+        290,
+        20,
+        COLOR_DARKGRAY,
+      );
+      raylib::draw_fps(10, 10);
+    raylib::end_drawing();
+  }
+
+  raylib::close_window();
+}
