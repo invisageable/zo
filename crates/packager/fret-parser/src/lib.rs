@@ -48,8 +48,7 @@ impl<'src> Parser<'src> {
     }
   }
 
-  /// Parses `@pack = ( key: value, ... )` into a
-  /// [`ProjectConfig`].
+  /// Parses `@pack = ( key: value, ... )` into a [`ProjectConfig`].
   pub fn parse(mut self) -> Result<ProjectConfig, StageError> {
     while self.current.kind != TokenKind::At && !self.is_at_end() {
       self.advance();
@@ -238,9 +237,8 @@ impl<'src> Parser<'src> {
   /// Consume a boolean value (identifier "true" or "false").
   fn consume_bool(&mut self, error_msg: &str) -> Result<bool, StageError> {
     let token = self.consume(TokenKind::Identifier, error_msg)?;
-    let lexeme = token.lexeme(self.source);
 
-    match lexeme {
+    match token.lexeme(self.source) {
       "true" => Ok(true),
       "false" => Ok(false),
       _ => Err(self.error("Expected 'true' or 'false'")),
