@@ -340,6 +340,8 @@ pub enum ErrorKind {
   InvalidContinue,
   CyclicDependency,
   InvalidFieldAccess,
+  MissingStructField, // struct literal leaves a field with no value
+  UnsupportedFieldDefault, // field default that is not a literal
   InvalidMethodCall,
   ArityMismatch,
   InvalidCast,

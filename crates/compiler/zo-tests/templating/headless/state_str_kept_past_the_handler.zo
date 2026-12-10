@@ -1,0 +1,68 @@
+-- tests-headless-pass: a `str` read from a reactive cell is a value
+-- like any other. Kept in a struct cell, it is still the same
+-- string in a later event, after its cell was written again.
+
+load core::zsx::*;
+
+struct Named {
+  name: str,
+  rank: int,
+}
+
+fun main() {
+  mut label: str = "the first label";
+  mut named: Named = Named { name = "nobody", rank = 0 };
+  mut seen: str = "";
+
+  imu relabel: Fn() = fn() => {
+    named = Named { name = label, rank = 7 };
+    label = "a second label, written over the first";
+    label = "a third label, written over the second";
+  };
+
+  imu peek: Fn() = fn() => {
+    seen = named.name;
+  };
+
+  imu app: </> ::= <>
+    <button @click={relabel}>relabel</button>
+    <button @click={peek}>peek</button>
+    {seen}
+  </>;
+
+  #render app;
+}
+
+-- SCRIPT: click:0: ; click:1:
+-- EXPECTED RENDER:
+-- @@ZO_HEADLESS_STEP 0
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT relabel
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT peek
+-- /ELEM
+-- @@ZO_HEADLESS_END 0
+-- @@ZO_HEADLESS_STEP 1
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT relabel
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT peek
+-- /ELEM
+-- @@ZO_HEADLESS_END 1
+-- @@ZO_HEADLESS_STEP 2
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT relabel
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT peek
+-- /ELEM
+-- TEXT the first label
+-- @@ZO_HEADLESS_END 2

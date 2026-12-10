@@ -1,0 +1,44 @@
+-- tests-run-pass: a struct literal may leave out a field that
+-- declares a default. The field takes that default, whether the
+-- literal sits above or below the struct in the file.
+-- @cmd — zo run struct_literal_default_field.zo
+
+fun early() -> Settings {
+  Settings { name = "early" }
+}
+
+struct Settings {
+  name: str,
+  retries: int = 3,
+  ratio: float = 0.5,
+  verbose: bool = true,
+  label: str = "none",
+  offset: int = -7,
+  scale: float = -2.5,
+}
+
+fun main() {
+  imu first: Settings = early();
+  imu second: Settings = Settings { name = "late", retries = 9 };
+
+  showln(first.name);
+  showln(first.retries);
+  showln(first.ratio);
+  showln(first.verbose);
+  showln(first.label);
+  showln(second.retries);
+  showln(second.label);
+  showln(first.offset);
+  showln(first.scale);
+}
+
+-- EXPECTED OUTPUT:
+-- early
+-- 3
+-- 0.5
+-- true
+-- none
+-- 9
+-- none
+-- -7
+-- -2.5

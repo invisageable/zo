@@ -199,7 +199,7 @@ impl Runtime {
           // (`fn(t, i) => … todos[i] …`) reads `i` via `zo_event_row`;
           // `-1` for a top-level control.
           zo_runtime_render::aot::set_event_row(
-            zo_runtime_render::aot::decode_row(widget_id.parse().unwrap_or(0)),
+            zo_runtime_render::aot::event_row_of_widget(widget_id),
           );
 
           self.events.dispatch(&name, &payload);
@@ -440,6 +440,26 @@ fn parse_ipc_event(event: &str) -> Option<(&str, EventKind, EventPayload)> {
   }
 }
 
+/// Whether `count` commands starting at `at` lie inside `cmds`.
+fn block_in(cmds: &[UiCommand], at: usize, count: usize) -> bool {
+  at.checked_add(count).is_some_and(|end| end <= cmds.len())
+}
+
+/// The script that replaces the whole body with `new` rendered.
+fn full_body_js(renderer: &mut WebGen, new: &[UiCommand]) -> String {
+  let html = renderer.render_body_inner(new);
+
+  // The bridge.js click/input handlers were registered
+  // on `document` (event delegation), so they survive
+  // the innerHTML replacement — no need to re-attach.
+  //
+  // KNOWN: a full innerHTML replacement loses input
+  // focus, scroll position, and IME composition state.
+  // Still the path for inserts / reorders / multi-edits until
+  // their keyed view ops land.
+  format!("document.body.innerHTML={};", escape_js_string(&html),)
+}
+
 /// Build the JS patch string that brings the webview's DOM in
 /// sync with `new` given the previously-rendered `old`
 /// commands. Emits one `querySelector` + `textContent`
@@ -477,6 +497,18 @@ fn build_patch_js(
   // insert finds a live anchor (a full clear-then-refill reports
   // `Rebuild` instead).
   if let ViewDelta::MultiEdit(list_ops) = delta {
+    // An insert reads its block from `new`. A hint that names
+    // commands past the stream would slice out of range, so the
+    // whole body is rendered in its place.
+    let in_range = list_ops.iter().all(|op| match *op {
+      ListViewOp::Insert { at, count, .. } => block_in(new, at, count),
+      ListViewOp::Remove { .. } => true,
+    });
+
+    if !in_range {
+      return full_body_js(renderer, new);
+    }
+
     let mut js = String::new();
 
     for op in list_ops {
@@ -575,6 +607,7 @@ fn build_patch_js(
     // focus / scroll / IME state) stays put.
     if let ViewDelta::Inserted(block) = delta
       && new.len() == old.len() + block.count
+      && block_in(new, block.at, block.count)
       && matches!(new.get(block.at), Some(UiCommand::Element { .. }))
     {
       let at = block.at;
@@ -592,17 +625,7 @@ fn build_patch_js(
       );
     }
 
-    let html = renderer.render_body_inner(new);
-
-    // The bridge.js click/input handlers were registered
-    // on `document` (event delegation), so they survive
-    // the innerHTML replacement — no need to re-attach.
-    //
-    // KNOWN: a full innerHTML replacement loses input
-    // focus, scroll position, and IME composition state.
-    // Still the path for inserts / reorders / multi-edits until
-    // their keyed view ops land.
-    return format!("document.body.innerHTML={};", escape_js_string(&html),);
+    return full_body_js(renderer, new);
   }
 
   let mut js = String::new();
@@ -916,6 +939,34 @@ mod tests {
       attrs,
       self_closing: true,
     }
+  }
+
+  #[test]
+  fn build_patch_js_rebuilds_when_a_hint_is_out_of_range() {
+    let old = vec![text("a")];
+    let new = vec![text("a"), text("b")];
+
+    // Both hints name a block past the end of the stream.
+    let inserted = build_patch_js(
+      &mut WebGen::new(),
+      &old,
+      &new,
+      &ViewDelta::Inserted(InsertedItems { at: 1, count: 5 }),
+    );
+
+    let multi = build_patch_js(
+      &mut WebGen::new(),
+      &old,
+      &new,
+      &ViewDelta::MultiEdit(vec![zo_runtime_render::aot::ListViewOp::Insert {
+        at: 7,
+        count: 3,
+        index: 0,
+      }]),
+    );
+
+    assert!(inserted.contains("innerHTML"), "falls back: {inserted}");
+    assert!(multi.contains("innerHTML"), "falls back: {multi}");
   }
 
   #[test]

@@ -1,0 +1,137 @@
+-- tests-headless-pass: a text binding placed after a list follows
+-- its cell while the list grows and shrinks above it. The binding's
+-- position in the rendered stream moves with the list's length.
+
+load core::zsx::*;
+
+fun main() {
+  mut names: []str = ["a"];
+  mut count: int = 1;
+
+  imu add: Fn() = fn() => {
+    names.push("b");
+    count += 1;
+  };
+
+  imu bump: Fn() = fn() => count += 10;
+
+  imu app: </> ::= <>
+    <ul>{names.map(fn(name) => <li>{name}</li>)}</ul>
+    <p>{count}</p>
+    <button @click={add}>add</button>
+    <button @click={bump}>bump</button>
+  </>;
+
+  #render app;
+}
+
+-- SCRIPT: click:0: ; click:1: ; click:0: ; click:1:
+-- EXPECTED RENDER:
+-- @@ZO_HEADLESS_STEP 0
+-- ELEM Ul
+-- ELEM Li
+-- TEXT a
+-- /ELEM
+-- /ELEM
+-- ELEM P
+-- TEXT 1
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT add
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT bump
+-- /ELEM
+-- @@ZO_HEADLESS_END 0
+-- @@ZO_HEADLESS_STEP 1
+-- ELEM Ul
+-- ELEM Li
+-- TEXT a
+-- /ELEM
+-- ELEM Li
+-- TEXT b
+-- /ELEM
+-- /ELEM
+-- ELEM P
+-- TEXT 2
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT add
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT bump
+-- /ELEM
+-- @@ZO_HEADLESS_END 1
+-- @@ZO_HEADLESS_STEP 2
+-- ELEM Ul
+-- ELEM Li
+-- TEXT a
+-- /ELEM
+-- ELEM Li
+-- TEXT b
+-- /ELEM
+-- /ELEM
+-- ELEM P
+-- TEXT 12
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT add
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT bump
+-- /ELEM
+-- @@ZO_HEADLESS_END 2
+-- @@ZO_HEADLESS_STEP 3
+-- ELEM Ul
+-- ELEM Li
+-- TEXT a
+-- /ELEM
+-- ELEM Li
+-- TEXT b
+-- /ELEM
+-- ELEM Li
+-- TEXT b
+-- /ELEM
+-- /ELEM
+-- ELEM P
+-- TEXT 13
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT add
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT bump
+-- /ELEM
+-- @@ZO_HEADLESS_END 3
+-- @@ZO_HEADLESS_STEP 4
+-- ELEM Ul
+-- ELEM Li
+-- TEXT a
+-- /ELEM
+-- ELEM Li
+-- TEXT b
+-- /ELEM
+-- ELEM Li
+-- TEXT b
+-- /ELEM
+-- /ELEM
+-- ELEM P
+-- TEXT 23
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT add
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT bump
+-- /ELEM
+-- @@ZO_HEADLESS_END 4

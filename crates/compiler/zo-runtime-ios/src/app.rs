@@ -7,7 +7,9 @@
 //! `UIScreen::mainScreen` / `UIWindow::initWithFrame:`). The Info.plist
 //! `UIApplicationSceneManifest` names `ZoSceneDelegate`.
 
-use zo_runtime_render::aot::{ListViewOp, UpdateReport, ViewDelta};
+use zo_runtime_render::aot::{
+  ListViewOp, UpdateReport, ViewDelta, event_row_of_widget, set_event_row,
+};
 use zo_runtime_render::asset::load_image_bytes;
 use zo_runtime_render::layout::{LayoutTree, Rect, collapse_text};
 use zo_runtime_render::render::{EventPayload, EventRegistry, build_event_map};
@@ -724,6 +726,11 @@ impl SceneDelegate {
       };
 
       if let Some(handler) = handler {
+        // A per-row handler reads the firing row through
+        // `zo_event_row`. Unseeded, every row of a list acts on
+        // row -1.
+        set_event_row(event_row_of_widget(&widget_id));
+
         runtime.registry.dispatch(&handler, &payload);
       }
 
@@ -777,6 +784,10 @@ impl SceneDelegate {
       };
 
       let payload = EventPayload::with_value(format!("{dt_ms:.3}"));
+
+      // A tick belongs to no row. Left as it is, the row of the
+      // last tap would reach every tick handler.
+      set_event_row(-1);
 
       for handler in &handlers {
         runtime.registry.dispatch(handler, &payload);

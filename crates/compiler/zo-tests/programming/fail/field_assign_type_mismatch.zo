@@ -1,0 +1,46 @@
+-! # how to errors: field_assign_type_mismatch.zo
+-!
+-! @cmd: `zo build field_assign_type_mismatch.zo`
+-!
+-! A value assigned to a field has the field's type. An integer
+-! assigned to a struct field would be read as the address of a
+-! struct.
+
+struct Inner {
+  a: int,
+  b: int,
+}
+
+struct Outer {
+  inner: Inner,
+  rank: int,
+}
+
+fun main() {
+  mut outer: Outer = Outer { inner = Inner { a = 1, b = 2 }, rank = 3 };
+
+  outer.inner = 5;
+  outer.rank = "three";
+
+  showln(outer.rank);
+}
+
+-- EXPECTED OUTPUT:
+-- [E0304] Error • Type mismatch
+--     ╭─[ field_assign_type_mismatch.zo:22:8 ]
+--     │
+--  22 │   outer.inner = 5;
+--     │        ┬
+--     │        ╰── incompatible type here
+--     │
+--     │ Note • The types of both operands must be compatible
+-- ────╯
+-- [E0304] Error • Type mismatch
+--     ╭─[ field_assign_type_mismatch.zo:23:8 ]
+--     │
+--  23 │   outer.rank = "three";
+--     │        ┬
+--     │        ╰── incompatible type here
+--     │
+--     │ Note • The types of both operands must be compatible
+-- ────╯

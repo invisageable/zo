@@ -11,7 +11,7 @@
 //! and builds the registry through here, then drives its own UI.
 
 use crate::reactive::{
-  BindingGraph, BindingRef, DirtyCommands, DirtySet, ListEdit,
+  BindingGraph, BindingRef, DirtyCommands, DirtySet, ListEdit, RefreshTarget,
   SelectedBindings, reconcile_list, refresh_dirty,
 };
 use crate::render::{EventHandler, EventRegistry};
@@ -25,7 +25,7 @@ use zo_ui_protocol::{
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::slice;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// The global reactive state, one `Vec<i64>` per program.
@@ -34,26 +34,13 @@ static STATE: OnceLock<Mutex<Vec<i64>>> = OnceLock::new();
 /// The string-typed reactive state.
 static STR_STATE: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
 
-/// String buffers a write replaced during the current dispatch.
-/// `zo_state_get_str` hands out a slot's own buffer, so a handler
-/// may still hold a `str` that points into one. They are freed by
-/// `drain_dirty`, which runs once the handler has returned.
-///
-/// This covers a `str` a handler keeps while it runs. One that
-/// outlives the dispatch, in a struct cell or in `main`'s frame,
-/// still dangles after its cell is written again.
-static RETIRED_STR: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-
-/// Whether a handler is running. Only then does a string write
-/// retire the buffer it replaces: outside a dispatch nothing ends
-/// to free it, and a loop in `main` that rewrites a string cell
-/// would keep every old value.
-static DISPATCHING: AtomicBool = AtomicBool::new(false);
-
-/// Mark the start of a handler dispatch. `drain_dirty` ends it.
-fn begin_dispatch() {
-  DISPATCHING.store(true, Ordering::Relaxed);
-}
+/// Per string slot, whether compiled code holds a pointer into the
+/// slot's current buffer. `zo_state_get_str` hands out the buffer
+/// itself, and a zo `str` has no owner: it may sit in a local, a
+/// struct cell or a captured value for as long as the program
+/// runs. So a buffer that was handed out is never freed. One that
+/// only the runtime read is freed when it is replaced.
+static STR_LENT: Mutex<Vec<bool>> = Mutex::new(Vec::new());
 
 /// The array-typed reactive state — one `Vec<String>` per slot,
 /// backing a `mut []str` reactive list. Slots share one id space
@@ -130,15 +117,52 @@ pub const LIST_WIDGET_FLAG: u32 = 0x8000_0000;
 /// list.
 const LIST_ROW_BITS: u32 = 16;
 
+/// Bits for the position of an event among those of one row — 32
+/// controls per row.
+const LIST_EVENT_BITS: u32 = 5;
+
+/// Bits for the position of a list among the lists of the template —
+/// 1 024 lists.
+const LIST_ORDINAL_BITS: u32 = 10;
+
+// The three fields fill every bit below the flag. A width changed
+// on its own would push the list into the flag or leave ids that
+// collide.
+const _: () = assert!(
+  LIST_ROW_BITS + LIST_EVENT_BITS + LIST_ORDINAL_BITS
+    == LIST_WIDGET_FLAG.trailing_zeros()
+);
+
 /// Mask selecting the row out of a per-row widget id.
 const LIST_ROW_MASK: u32 = (1 << LIST_ROW_BITS) - 1;
 
-/// Pack a per-row widget id: `flag | base | row`. `base` (the event's
-/// ordinal in its list) sits above the row, so every `(event, row)`
-/// pair gets a distinct `u32`. Overflowing rows saturate into
-/// aliasing rather than corrupt another control.
-pub fn encode_list_widget(base: u32, row: usize) -> u32 {
-  LIST_WIDGET_FLAG | (base << LIST_ROW_BITS) | (row as u32 & LIST_ROW_MASK)
+/// What a per-row widget id names: one control of one row of one
+/// list.
+#[derive(Clone, Copy)]
+pub struct ListWidget {
+  /// Position of the list among the lists of the template. The
+  /// state slot is not used: two lists over one array share it, and
+  /// slots are not bounded by the field's width.
+  pub list: u32,
+  /// Position of the event among those of the row.
+  pub event: u32,
+  /// Row of the list.
+  pub row: usize,
+}
+
+/// Pack a per-row widget id: `flag | list | event | row`. Every
+/// control of every row of every list gets a distinct `u32`. A
+/// field past its width keeps its low bits, so an id past the
+/// limits aliases another one and never loses the flag.
+pub fn encode_list_widget(widget: ListWidget) -> u32 {
+  let list = widget.list & ((1 << LIST_ORDINAL_BITS) - 1);
+  let event = widget.event & ((1 << LIST_EVENT_BITS) - 1);
+  let row = widget.row as u32 & LIST_ROW_MASK;
+
+  LIST_WIDGET_FLAG
+    | (list << (LIST_EVENT_BITS + LIST_ROW_BITS))
+    | (event << LIST_ROW_BITS)
+    | row
 }
 
 /// The row carried by a per-row widget id, or `-1` for a top-level
@@ -149,6 +173,14 @@ pub fn decode_row(widget_id: u32) -> i64 {
   } else {
     -1
   }
+}
+
+/// The row a widget id written as text carries, or `-1` for a
+/// top-level control and for an id that is not a number. Every
+/// platform reads the id back from its own widget as text, and
+/// seeds [`set_event_row`] with this before it dispatches.
+pub fn event_row_of_widget(widget_id: &str) -> i64 {
+  widget_id.parse::<u32>().map_or(-1, decode_row)
 }
 
 /// The list row currently dispatching, or `-1` outside a per-row
@@ -201,14 +233,6 @@ pub fn drain_dirty(into: &mut Vec<u32>) {
     .lock()
     .unwrap_or_else(|e| e.into_inner())
     .drain_into(into);
-
-  // The handler has returned: the `str` values it read are out of
-  // scope.
-  DISPATCHING.store(false, Ordering::Relaxed);
-  RETIRED_STR
-    .lock()
-    .unwrap_or_else(|e| e.into_inner())
-    .clear();
 }
 
 /// Encode `bytes` into `[len: u64][bytes][null]` layout — mirrors
@@ -536,23 +560,24 @@ pub unsafe extern "C" fn zo_state_set_str(slot: u32, ptr: *const u8) {
     };
 
     let replaced = std::mem::replace(slot_buf, encoded);
+    let mut lent = STR_LENT.lock().unwrap_or_else(|e| e.into_inner());
 
-    if DISPATCHING.load(Ordering::Relaxed) {
-      RETIRED_STR
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(replaced);
+    // Compiled code may still read the replaced buffer: leave it
+    // allocated. The new buffer has not been handed out yet.
+    if lent.get(slot as usize).copied().unwrap_or(false) {
+      std::mem::forget(replaced);
+      lent[slot as usize] = false;
     }
   }
 
   dirty().lock().unwrap_or_else(|e| e.into_inner()).mark(slot);
 }
 
-/// Return a pointer to `slot`'s length-prefixed bytes. It stays
-/// valid until the dispatch that read it ends, even when a later
-/// `zo_state_set_str` overwrites the slot: the replaced buffer is
-/// kept until then. Out-of-range reads return a static empty buffer
-/// (never null) so codegen can dereference unconditionally.
+/// Return a pointer to `slot`'s length-prefixed bytes, valid for
+/// the rest of the program: the slot is recorded as lent, so a
+/// later `zo_state_set_str` leaves this buffer allocated.
+/// Out-of-range reads return a static empty buffer (never null) so
+/// codegen can dereference unconditionally.
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_get_str(slot: u32) -> *const u8 {
   // Matches `encode_length_prefixed(b"")` byte-for-byte;
@@ -561,10 +586,20 @@ pub extern "C" fn zo_state_get_str(slot: u32) -> *const u8 {
 
   let str_state = str_state().lock().unwrap_or_else(|e| e.into_inner());
 
-  match str_state.get(slot as usize) {
-    Some(buf) => buf.as_ptr(),
-    None => EMPTY.as_ptr(),
+  let Some(buf) = str_state.get(slot as usize) else {
+    return EMPTY.as_ptr();
+  };
+
+  let mut lent = STR_LENT.lock().unwrap_or_else(|e| e.into_inner());
+  let index = slot as usize;
+
+  if lent.len() <= index {
+    lent.resize(index + 1, false);
   }
+
+  lent[index] = true;
+
+  buf.as_ptr()
 }
 
 /// The cell of struct slot `slot`, grown to at least `words` zeroed
@@ -1019,7 +1054,7 @@ pub fn arr_slot_rows(slot: u32) -> Vec<Vec<FieldVal>> {
 pub fn render_list(
   items: &[String],
   recipe: &[UiCommand],
-  slot: u32,
+  list: u32,
 ) -> Vec<UiCommand> {
   let mut out = Vec::with_capacity(items.len() * recipe.len());
 
@@ -1038,11 +1073,15 @@ pub fn render_list(
         } => {
           push_per_row_event(
             &mut out,
-            slot,
-            event_ordinal,
-            event_kind,
-            handler,
-            row_idx,
+            ListWidget {
+              list,
+              event: event_ordinal,
+              row: row_idx,
+            },
+            RowEvent {
+              kind: event_kind,
+              handler,
+            },
           );
 
           event_ordinal += 1;
@@ -1055,20 +1094,39 @@ pub fn render_list(
   out
 }
 
+/// The list a recipe's handlers are registered for.
+#[derive(Clone, Copy)]
+struct ListOwner {
+  /// Position of the list among the lists of the template.
+  ordinal: u32,
+  /// State slot holding the list's rows.
+  items_slot: u32,
+}
+
+/// The event of a list recipe, before it is given a row.
+struct RowEvent<'a> {
+  /// Kind of the event.
+  kind: &'a zo_ui_protocol::EventKind,
+  /// Name of the handler it dispatches to.
+  handler: &'a str,
+}
+
 /// Emit a per-row event and tag its control with a `u32`-encoded
-/// `data-id` (`flag | base | row`). `base` (the slot and the event's
-/// ordinal) keeps one list's controls distinct from another's; the
-/// platform decodes the row at dispatch.
+/// `data-id` (see [`encode_list_widget`]). The id keeps one list's
+/// controls distinct from another's; the platform decodes the row
+/// at dispatch.
 fn push_per_row_event(
   out: &mut Vec<UiCommand>,
-  slot: u32,
-  event_ordinal: u32,
-  event_kind: &zo_ui_protocol::EventKind,
-  handler: &str,
-  row_idx: usize,
+  widget: ListWidget,
+  event: RowEvent,
 ) {
-  let base = (slot << 8) | (event_ordinal & 0xFF);
-  let widget = encode_list_widget(base, row_idx).to_string();
+  // An item-closure handler is named after its field only, so
+  // the row carries the name of its own list's handler.
+  let handler =
+    zo_ui_protocol::list_item_closure_handler_in(event.handler, widget.list)
+      .unwrap_or_else(|| event.handler.to_string());
+
+  let widget = encode_list_widget(widget).to_string();
 
   if let Some(UiCommand::Element { attrs, .. }) = out
     .iter_mut()
@@ -1080,8 +1138,8 @@ fn push_per_row_event(
 
   out.push(UiCommand::Event {
     widget_id: widget,
-    event_kind: *event_kind,
-    handler: handler.to_string(),
+    event_kind: *event.kind,
+    handler,
   });
 }
 
@@ -1126,7 +1184,7 @@ pub fn list_item_keys(list: &ListBindingDecoded) -> Vec<String> {
 pub fn render_list_rows(
   rows: &[Vec<FieldVal>],
   recipe: &[UiCommand],
-  slot: u32,
+  list: u32,
 ) -> Vec<UiCommand> {
   let mut out = Vec::with_capacity(rows.len() * recipe.len());
 
@@ -1155,11 +1213,15 @@ pub fn render_list_rows(
         } => {
           push_per_row_event(
             &mut out,
-            slot,
-            event_ordinal,
-            event_kind,
-            handler,
-            row_idx,
+            ListWidget {
+              list,
+              event: event_ordinal,
+              row: row_idx,
+            },
+            RowEvent {
+              kind: event_kind,
+              handler,
+            },
           );
 
           event_ordinal += 1;
@@ -1409,13 +1471,20 @@ pub unsafe fn decode_computed_bindings(
 /// and `set_attr` it on the bound element's attribute. The element
 /// already carries the attr name (`commands[cmd_idx].attrs[attr_idx]`),
 /// so no name blob crosses the ABI.
-fn apply_one_attr(cmds: &mut [UiCommand], attr: &AttrBindingDecoded) {
+/// `at` is the element's position in `cmds`: `attr.cmd_idx` in the
+/// static template, further along once a list or a conditional
+/// before it has been expanded.
+fn apply_one_attr(
+  cmds: &mut [UiCommand],
+  attr: &AttrBindingDecoded,
+  at: usize,
+) {
   let Some(value) = state_slot_text(attr.slot, attr.kind) else {
     return;
   };
 
   // Resolve the attr name (immutable peek), then set it.
-  let name = match cmds.get(attr.cmd_idx) {
+  let name = match cmds.get(at) {
     Some(UiCommand::Element { attrs: a, .. }) => {
       a.get(attr.attr_idx).map(|x| x.name().to_string())
     }
@@ -1423,7 +1492,7 @@ fn apply_one_attr(cmds: &mut [UiCommand], attr: &AttrBindingDecoded) {
   };
 
   if let Some(name) = name
-    && let Some(cmd) = cmds.get_mut(attr.cmd_idx)
+    && let Some(cmd) = cmds.get_mut(at)
   {
     cmd.set_attr(&name, &value);
   }
@@ -1436,7 +1505,7 @@ fn apply_attr_bindings(
 ) {
   for attr in attrs {
     if should_fire(attr.slot) {
-      apply_one_attr(cmds, attr);
+      apply_one_attr(cmds, attr, attr.cmd_idx);
     }
   }
 }
@@ -1449,9 +1518,12 @@ fn apply_attr_bindings(
 /// the returned length-prefixed `str`, and write it into the bound
 /// `Text`. The closure reads its deps from the state cells, so it
 /// takes no arguments.
+/// `at` is the bound `Text`'s position in `cmds` (see
+/// [`apply_one_attr`]).
 fn recompute_computed(
   cmds: &mut [UiCommand],
   binding: &ComputedBindingDecoded,
+  at: usize,
 ) {
   // SAFETY: `code_ptr` is the bare, even code pointer of a
   // no-capture `__interp_N` closure emitted by codegen
@@ -1468,7 +1540,7 @@ fn recompute_computed(
     String::from_utf8_lossy(read_length_prefixed(ptr)).into_owned()
   };
 
-  if let Some(UiCommand::Text(text_cmd)) = cmds.get_mut(binding.cmd_idx) {
+  if let Some(UiCommand::Text(text_cmd)) = cmds.get_mut(at) {
     *text_cmd = text;
   }
 }
@@ -1480,7 +1552,7 @@ fn apply_computed_bindings(
 ) {
   for binding in computed {
     if binding.dep_slots.iter().any(|&slot| should_fire(slot)) {
-      recompute_computed(cmds, binding);
+      recompute_computed(cmds, binding, binding.cmd_idx);
     }
   }
 }
@@ -1588,7 +1660,7 @@ pub unsafe fn rebuild_with_regions(
 
   let mut offset: isize = 0;
 
-  for list in lists {
+  for (ordinal, list) in lists.iter().enumerate() {
     let target = (shift(list.cmd_idx) as isize + offset) as usize;
 
     if target >= cmds.len() {
@@ -1601,13 +1673,13 @@ pub unsafe fn rebuild_with_regions(
       render_list_rows(
         &arr_slot_rows(list.items_slot),
         &list.recipe,
-        list.items_slot,
+        ordinal as u32,
       )
     } else {
       render_list(
         &arr_slot_items(list.items_slot),
         &list.recipe,
-        list.items_slot,
+        ordinal as u32,
       )
     };
     let new_len = rendered.len();
@@ -2138,27 +2210,58 @@ pub fn compute_list_ops(
     .collect()
 }
 
-/// The current first-item command position of list `k` in the live
-/// stream. `lists[k].cmd_idx` is the base anchor — a single
-/// placeholder — so a later list's items sit past every earlier list's
-/// rendered length (`items * stride`, less its one placeholder
-/// command). Positions the fast-path hints when a template holds
-/// several lists; for a single list it returns the base anchor
-/// unchanged.
-fn list_current_cmd_idx(
-  lists: &[ListBindingDecoded],
-  keys: &[Vec<String>],
-  k: usize,
-) -> usize {
-  let earlier: usize = (0..k)
-    .map(|j| {
-      let items = keys.get(j).map_or(0, |items| items.len());
+/// Where the commands of the static template sit in the live
+/// stream. A conditional renders the branch its cell selects and a
+/// list renders one recipe per item, each in place of a fixed span
+/// of the template, so every command after such a span has moved by
+/// the span's growth.
+struct LivePositions {
+  /// Template position of each expanded span, with how much longer
+  /// (or shorter) it is in the live stream.
+  spans: Vec<(usize, isize)>,
+}
 
-      (items * lists[j].recipe.len()).saturating_sub(1)
-    })
-    .sum();
+impl LivePositions {
+  /// The positions for the conditionals and lists as they render
+  /// now. `keys` holds each list's current items.
+  fn of_stream(
+    conditionals: &[ConditionalDecoded],
+    lists: &[ListBindingDecoded],
+    keys: &[Vec<String>],
+  ) -> Self {
+    let conditional_spans = conditionals.iter().map(|cond| {
+      let branch = if zo_state_get(cond.slot) != 0 {
+        &cond.payload.on_true
+      } else {
+        &cond.payload.on_false
+      };
 
-  lists[k].cmd_idx + earlier
+      (cond.cmd_idx, branch.len() as isize - cond.len as isize)
+    });
+
+    // A list stands for one placeholder command in the template.
+    let list_spans = lists.iter().enumerate().map(|(k, list)| {
+      let items = keys.get(k).map_or(0, |items| items.len());
+
+      (list.cmd_idx, (items * list.recipe.len()) as isize - 1)
+    });
+
+    Self {
+      spans: conditional_spans.chain(list_spans).collect(),
+    }
+  }
+
+  /// The live position of the command at template position `base`.
+  fn of(&self, base: usize) -> usize {
+    let growth: isize = self
+      .spans
+      .iter()
+      .filter(|(at, _)| base > *at)
+      .map(|(_, growth)| growth)
+      .sum();
+
+    (base as isize + growth).max(0) as usize
+  }
 }
 
 /// Per-program inputs threaded into [`build_registry`] beyond the
@@ -2248,12 +2351,16 @@ pub fn build_registry(
   // the base, so a base-only scan left it unregistered and its dispatch
   // a silent no-op.
   let base_handlers = base.iter().map(|cmd| (cmd, None));
-  let list_handlers = lists.iter().flat_map(|list| {
-    let slot = list.items_slot;
-    list.recipe.iter().map(move |cmd| (cmd, Some(slot)))
+  let list_handlers = lists.iter().enumerate().flat_map(|(ordinal, list)| {
+    let owner = ListOwner {
+      ordinal: ordinal as u32,
+      items_slot: list.items_slot,
+    };
+
+    list.recipe.iter().map(move |cmd| (cmd, Some(owner)))
   });
 
-  for (cmd, list_slot) in base_handlers.chain(list_handlers) {
+  for (cmd, owner) in base_handlers.chain(list_handlers) {
     let UiCommand::Event {
       handler,
       event_kind,
@@ -2263,14 +2370,22 @@ pub fn build_registry(
       continue;
     };
 
+    // `__zo_item_closure_<field>` handlers invoke the firing row's own
+    // stored closure (boxed at field `N`), not a compiled named handler.
+    // Each list registers its own, under the name its rows carry: the
+    // closure is read from that list's rows.
+    let closure_field = zo_ui_protocol::list_item_closure_field(handler);
+    let closure_slot = owner.map_or(0, |owner| owner.items_slot);
+
+    let handler = owner
+      .and_then(|owner| {
+        zo_ui_protocol::list_item_closure_handler_in(handler, owner.ordinal)
+      })
+      .unwrap_or_else(|| handler.clone());
+
     if !seen.insert(handler.clone()) {
       continue;
     }
-
-    // `__zo_item_closure_<field>` handlers invoke the firing row's own
-    // stored closure (boxed at field `N`), not a compiled named handler.
-    let closure_field = zo_ui_protocol::list_item_closure_field(handler);
-    let closure_slot = list_slot.unwrap_or(0);
 
     let idx = handler_idx;
     let kind_u32 = *event_kind as u32;
@@ -2290,8 +2405,6 @@ pub fn build_registry(
     let conditionals = Arc::clone(&conditionals);
     let computed = Arc::clone(&computed);
     let cb: EventHandler = Box::new(move |payload| {
-      begin_dispatch();
-
       // RFC 2229 disjoint captures would otherwise pull
       // `dispatch_send.0` / `bindings_send.0` directly into the
       // closure type, defeating `SendPtr`'s wrapper-level `Send`.
@@ -2446,7 +2559,12 @@ pub fn build_registry(
         let edited_list = if let [(list_idx, _)] = edits.as_slice() {
           let k = *list_idx;
 
-          Some((k, list_current_cmd_idx(&lists, &keys, k)))
+          // A list's items start where its placeholder now sits:
+          // past every earlier list's items and past the branch each
+          // earlier conditional renders.
+          let live = LivePositions::of_stream(&conditionals, &lists, &keys);
+
+          Some((k, live.of(lists[k].cmd_idx)))
         } else {
           None
         };
@@ -2519,15 +2637,35 @@ pub fn build_registry(
       } else {
         let mut touched = DirtyCommands::with_capacity(cmds.len());
 
-        refresh_dirty(&graph, &written, &[], &mut cmds, &mut touched, |slot| {
-          state_slot_text(
-            slot,
-            slot_kinds
-              .get(slot as usize)
-              .copied()
-              .unwrap_or(SlotKind::Int),
-          )
-        });
+        // The bindings name commands by their position in the static
+        // template. The live stream is longer wherever a list or a
+        // conditional was expanded, so each position is moved past
+        // the growth before it.
+        let live = {
+          let keys = list_keys.lock().unwrap_or_else(|e| e.into_inner());
+
+          LivePositions::of_stream(&conditionals, &lists, &keys)
+        };
+
+        refresh_dirty(
+          &graph,
+          &written,
+          &[],
+          RefreshTarget {
+            cmds: &mut cmds,
+            out: &mut touched,
+            position: &|base| live.of(base as usize) as u32,
+          },
+          |slot| {
+            state_slot_text(
+              slot,
+              slot_kinds
+                .get(slot as usize)
+                .copied()
+                .unwrap_or(SlotKind::Int),
+            )
+          },
+        );
 
         // Re-apply only the attr bindings the write drove (e.g.
         // `value={input_val}` after `input_val = ""`); the view
@@ -2535,8 +2673,10 @@ pub fn build_registry(
         for &attr_id in &selected.attrs {
           let attr = &attrs[attr_id as usize];
 
-          apply_one_attr(&mut cmds, attr);
-          touched.mark(attr.cmd_idx as u32);
+          let at = live.of(attr.cmd_idx);
+
+          apply_one_attr(&mut cmds, attr, at);
+          touched.mark(at as u32);
         }
 
         // Recompute only the computed `{expr}` bindings the write
@@ -2544,8 +2684,10 @@ pub fn build_registry(
         for &computed_id in &selected.computed {
           let binding = &computed[computed_id as usize];
 
-          recompute_computed(&mut cmds, binding);
-          touched.mark(binding.cmd_idx as u32);
+          let at = live.of(binding.cmd_idx);
+
+          recompute_computed(&mut cmds, binding, at);
+          touched.mark(at as u32);
         }
 
         let mut report = report.lock().unwrap_or_else(|e| e.into_inner());
@@ -2557,7 +2699,7 @@ pub fn build_registry(
       }
     });
 
-    registry.register(handler.clone(), cb);
+    registry.register(handler, cb);
     handler_idx += 1;
   }
 
@@ -2831,7 +2973,7 @@ mod tests {
   }
 
   #[test]
-  fn list_current_cmd_idx_offsets_later_lists_by_earlier_sizes() {
+  fn live_positions_offset_later_lists_by_earlier_sizes() {
     let recipe = |n: usize| vec![UiCommand::Text(String::new()); n];
     // List 0: base anchor 1, 2 commands per item. List 1: base anchor
     // 2, 3 commands per item.
@@ -2852,11 +2994,63 @@ mod tests {
       vec!["x".to_string()],
     ];
 
+    let live = LivePositions::of_stream(&[], &lists, &keys);
+
     // The first list stays at its base anchor.
-    assert_eq!(list_current_cmd_idx(&lists, &keys, 0), 1);
+    assert_eq!(live.of(lists[0].cmd_idx), 1);
     // The second shifts by list 0's rendered length (3 items * 2)
     // past its single placeholder command.
-    assert_eq!(list_current_cmd_idx(&lists, &keys, 1), 2 + (3 * 2 - 1));
+    assert_eq!(live.of(lists[1].cmd_idx), 2 + (3 * 2 - 1));
+  }
+
+  #[test]
+  fn live_positions_follow_the_branch_a_conditional_renders() {
+    let _serial = state_lock();
+
+    zo_state_init(322);
+
+    // A conditional of one template command at 1, then a list at 5.
+    let conditional = ConditionalDecoded {
+      cmd_idx: 1,
+      len: 1,
+      slot: 321,
+      payload: zo_ui_protocol::ConditionalPayload {
+        on_true: vec![UiCommand::Text(String::new()); 4],
+        true_text: Vec::new(),
+        on_false: vec![UiCommand::Text(String::new()); 1],
+        false_text: Vec::new(),
+      },
+    };
+
+    let lists = vec![ListBindingDecoded {
+      cmd_idx: 5,
+      items_slot: 0,
+      recipe: vec![UiCommand::Text(String::new()); 2],
+    }];
+    let keys = vec![vec!["a".to_string(), "b".to_string()]];
+
+    zo_state_set(321, 0);
+
+    let closed = LivePositions::of_stream(
+      std::slice::from_ref(&conditional),
+      &lists,
+      &keys,
+    );
+
+    assert_eq!(closed.of(5), 5, "the short branch is the template's length");
+    assert_eq!(closed.of(6), 6 + (2 * 2 - 1), "past the list's two items");
+
+    zo_state_set(321, 1);
+
+    let open = LivePositions::of_stream(
+      std::slice::from_ref(&conditional),
+      &lists,
+      &keys,
+    );
+
+    assert_eq!(open.of(1), 1, "the conditional itself does not move");
+    assert_eq!(open.of(5), 5 + 3, "the long branch pushes the list");
+    assert_eq!(open.of(6), 6 + 3 + 3);
   }
 
   /// Serializes tests that touch the process-global state cells.
@@ -3057,54 +3251,47 @@ mod tests {
   }
 
   #[test]
-  fn a_write_outside_a_dispatch_retires_nothing() {
-    let _serial = state_lock();
-    zo_state_init(214);
-
-    let mut scratch = Vec::new();
-
-    drain_dirty(&mut scratch);
-
-    for value in [&b"one"[..], b"two", b"three"] {
-      let encoded = encode_length_prefixed(value);
-
-      unsafe { zo_state_set_str(213, encoded.as_ptr()) };
-    }
-
-    assert!(RETIRED_STR.lock().unwrap().is_empty());
-  }
-
-  #[test]
-  fn a_str_read_survives_a_write_until_the_drain() {
+  fn a_str_handed_out_survives_every_later_write() {
     let _serial = state_lock();
     zo_state_init(212);
 
     let first = encode_length_prefixed(b"first value");
-    let second = encode_length_prefixed(b"second value");
 
     unsafe { zo_state_set_str(211, first.as_ptr()) };
 
-    let mut scratch = Vec::new();
-
-    drain_dirty(&mut scratch);
-
-    begin_dispatch();
-
     let held = zo_state_get_str(211);
 
-    unsafe { zo_state_set_str(211, second.as_ptr()) };
+    for value in [&b"second"[..], b"third", b"fourth value"] {
+      let encoded = encode_length_prefixed(value);
 
-    // The handler still holds `held`: the replaced buffer is kept.
+      unsafe { zo_state_set_str(211, encoded.as_ptr()) };
+    }
+
     assert_eq!(unsafe { read_length_prefixed(held) }, b"first value");
-    assert_eq!(RETIRED_STR.lock().unwrap().len(), 1);
     assert_eq!(
       unsafe { read_length_prefixed(zo_state_get_str(211)) },
-      b"second value",
+      b"fourth value",
     );
+  }
 
-    drain_dirty(&mut scratch);
+  #[test]
+  fn a_write_lends_nothing_until_the_next_read() {
+    let _serial = state_lock();
+    zo_state_init(214);
 
-    assert!(RETIRED_STR.lock().unwrap().is_empty());
+    let encoded = encode_length_prefixed(b"one");
+
+    unsafe { zo_state_set_str(213, encoded.as_ptr()) };
+
+    assert!(!STR_LENT.lock().unwrap().get(213).copied().unwrap_or(false));
+
+    zo_state_get_str(213);
+
+    assert!(STR_LENT.lock().unwrap()[213]);
+
+    unsafe { zo_state_set_str(213, encoded.as_ptr()) };
+
+    assert!(!STR_LENT.lock().unwrap()[213], "the new buffer is not lent");
   }
 
   #[test]
@@ -3430,10 +3617,34 @@ mod tests {
   }
 
   #[test]
+  fn event_row_of_widget_reads_the_row_from_the_id_text() {
+    let row_seven = encode_list_widget(ListWidget {
+      list: 2,
+      event: 1,
+      row: 7,
+    });
+
+    assert_eq!(event_row_of_widget(&row_seven.to_string()), 7);
+    assert_eq!(event_row_of_widget("12"), -1, "a top-level control");
+    assert_eq!(event_row_of_widget("select_3"), -1, "not a number");
+    assert_eq!(event_row_of_widget(""), -1);
+  }
+
+  #[test]
   fn list_widget_id_encodes_row_and_roundtrips() {
-    let a = encode_list_widget(3, 0);
-    let b = encode_list_widget(3, 7);
-    let c = encode_list_widget(4, 7);
+    let widget = |list: u32, event: u32, row: usize| {
+      encode_list_widget(ListWidget { list, event, row })
+    };
+
+    let a = widget(0, 3, 0);
+    let b = widget(0, 3, 7);
+    let c = widget(0, 4, 7);
+    let d = widget(1, 3, 7);
+
+    assert_ne!(b, d, "the same control of another list");
+    assert_ne!(widget(1023, 31, 65_535), widget(1022, 31, 65_535));
+    assert!(widget(1023, 31, 65_535) & LIST_WIDGET_FLAG != 0);
+    assert_eq!(decode_row(widget(1023, 31, 65_535)), 65_535);
 
     assert_eq!(decode_row(a), 0);
     assert_eq!(decode_row(b), 7);
@@ -3529,6 +3740,40 @@ mod tests {
         UiCommand::EndElement,
       ]
     );
+  }
+
+  #[test]
+  fn two_lists_never_share_a_row_widget() {
+    let recipe = vec![
+      UiCommand::Element {
+        tag: ElementTag::Li,
+        attrs: vec![],
+        self_closing: false,
+      },
+      UiCommand::Event {
+        widget_id: "step".into(),
+        event_kind: zo_ui_protocol::EventKind::Click,
+        handler: "step".into(),
+      },
+      UiCommand::EndElement,
+    ];
+
+    let items = vec!["a".to_string()];
+
+    let widget = |list: u32| -> String {
+      render_list(&items, &recipe, list)
+        .iter()
+        .find_map(|cmd| match cmd {
+          UiCommand::Event { widget_id, .. } => Some(widget_id.clone()),
+          _ => None,
+        })
+        .expect("the row has an event")
+    };
+
+    // 128 apart: the two would share an id if only seven bits of
+    // the list survived.
+    assert_ne!(widget(1), widget(129));
+    assert_ne!(widget(0), widget(1));
   }
 
   #[test]
@@ -4255,7 +4500,11 @@ mod tests {
 
     set_event_row(1);
     let fired = registry.dispatch(
-      &zo_ui_protocol::list_item_closure_handler(2),
+      &zo_ui_protocol::list_item_closure_handler_in(
+        &zo_ui_protocol::list_item_closure_handler(2),
+        0,
+      )
+      .expect("an item-closure handler"),
       &crate::render::EventPayload::with_value(""),
     );
     set_event_row(-1);
@@ -4270,6 +4519,109 @@ mod tests {
       zo_state_arr_row_field_get(slot, 1, 1),
       1,
       "row 1's OWN stored closure ran and toggled its `done`"
+    );
+  }
+
+  #[test]
+  fn item_closures_of_two_lists_run_their_own_row() {
+    extern "C" fn toggle_first() {
+      let done = zo_state_arr_row_field_get(471, 0, 1);
+
+      zo_state_arr_row_field_set_bool(471, 0, 1, (done == 0) as i64);
+    }
+
+    extern "C" fn toggle_second() {
+      let done = zo_state_arr_row_field_get(472, 0, 1);
+
+      zo_state_arr_row_field_set_bool(472, 0, 1, (done == 0) as i64);
+    }
+
+    let _serial = state_lock();
+
+    zo_state_init(480);
+
+    // One row per list: a label, a `done` flag, and the row's own
+    // closure at field 2, the same field in both lists.
+    for (slot, closure) in [
+      (471u32, toggle_first as *const () as i64),
+      (472u32, toggle_second as *const () as i64),
+    ] {
+      let task = encode_length_prefixed(b"x");
+
+      zo_state_arr_row_begin(slot);
+      unsafe { zo_state_arr_row_field(slot, task.as_ptr()) };
+      zo_state_arr_row_field_bool(slot, 0);
+      zo_state_arr_row_field_int(slot, closure);
+      zo_state_arr_row_end(slot);
+    }
+
+    let recipe = vec![
+      li(),
+      UiCommand::Element {
+        tag: ElementTag::Input,
+        attrs: vec![],
+        self_closing: true,
+      },
+      UiCommand::Event {
+        widget_id: "c".into(),
+        event_kind: EventKind::Change,
+        handler: zo_ui_protocol::list_item_closure_handler(2),
+      },
+      UiCommand::EndElement,
+    ];
+
+    let registry = build_registry(
+      SendPtr(noop_dispatch as _),
+      Arc::new(Mutex::new(vec![])),
+      RegistryInputs {
+        base: Vec::new(),
+        lists: vec![
+          ListBindingDecoded {
+            cmd_idx: 0,
+            items_slot: 471,
+            recipe: recipe.clone(),
+          },
+          ListBindingDecoded {
+            cmd_idx: 1,
+            items_slot: 472,
+            recipe: recipe.clone(),
+          },
+        ],
+        attrs: Vec::new(),
+        bindings_ptr: SendPtr(std::ptr::null()),
+        bindings_count: 0,
+        report: Arc::new(Mutex::new(UpdateReport::default())),
+        conditionals: Vec::new(),
+        computed: Vec::new(),
+      },
+    );
+
+    // The handler name the second list's row carries when rendered.
+    let handler = render_list_rows(&arr_slot_rows(472), &recipe, 1)
+      .iter()
+      .find_map(|cmd| match cmd {
+        UiCommand::Event { handler, .. } => Some(handler.clone()),
+        _ => None,
+      })
+      .expect("the row has an event");
+
+    set_event_row(0);
+
+    let fired =
+      registry.dispatch(&handler, &crate::render::EventPayload::with_value(""));
+
+    set_event_row(-1);
+
+    assert!(fired);
+    assert_eq!(
+      zo_state_arr_row_field_get(471, 0, 1),
+      0,
+      "the first list's closure must not run",
+    );
+    assert_eq!(
+      zo_state_arr_row_field_get(472, 0, 1),
+      1,
+      "the second list's row ran its own closure",
     );
   }
 
@@ -4333,7 +4685,11 @@ mod tests {
 
     set_event_row(0);
     let fired = registry.dispatch(
-      &zo_ui_protocol::list_item_closure_handler(2),
+      &zo_ui_protocol::list_item_closure_handler_in(
+        &zo_ui_protocol::list_item_closure_handler(2),
+        0,
+      )
+      .expect("an item-closure handler"),
       &crate::render::EventPayload::with_value(""),
     );
     set_event_row(-1);

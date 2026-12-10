@@ -1,0 +1,168 @@
+-- tests-headless-pass: a list placed after a conditional keeps its
+-- rows in place when the conditional switches to a branch of
+-- another length, and a binding after both still follows its cell.
+
+load core::zsx::*;
+
+fun main() {
+  mut open: bool = false;
+  mut names: []str = ["a", "b"];
+  mut count: int = 0;
+
+  imu toggle: Fn() = fn() => open = !open;
+
+  imu add: Fn() = fn() => {
+    names.push("c");
+    count += 1;
+  };
+
+  imu app: </> ::= <>
+    {when open ? <section><h1>menu</h1><p>items</p></section> : <i>closed</i>}
+    <ul>{names.map(fn(name) => <li>{name}</li>)}</ul>
+    <p>{count}</p>
+    <button @click={toggle}>toggle</button>
+    <button @click={add}>add</button>
+  </>;
+
+  #render app;
+}
+
+-- SCRIPT: click:0: ; click:1: ; click:0: ; click:1:
+-- EXPECTED RENDER:
+-- @@ZO_HEADLESS_STEP 0
+-- TEXT closed
+-- /ELEM
+-- ELEM Ul
+-- ELEM Li
+-- TEXT a
+-- /ELEM
+-- ELEM Li
+-- TEXT b
+-- /ELEM
+-- /ELEM
+-- ELEM P
+-- TEXT 0
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT toggle
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT add
+-- /ELEM
+-- @@ZO_HEADLESS_END 0
+-- @@ZO_HEADLESS_STEP 1
+-- ELEM H1
+-- TEXT menu
+-- /ELEM
+-- ELEM P
+-- TEXT items
+-- /ELEM
+-- /ELEM
+-- ELEM Ul
+-- ELEM Li
+-- TEXT a
+-- /ELEM
+-- ELEM Li
+-- TEXT b
+-- /ELEM
+-- /ELEM
+-- ELEM P
+-- TEXT 0
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT toggle
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT add
+-- /ELEM
+-- @@ZO_HEADLESS_END 1
+-- @@ZO_HEADLESS_STEP 2
+-- ELEM H1
+-- TEXT menu
+-- /ELEM
+-- ELEM P
+-- TEXT items
+-- /ELEM
+-- /ELEM
+-- ELEM Ul
+-- ELEM Li
+-- TEXT a
+-- /ELEM
+-- ELEM Li
+-- TEXT b
+-- /ELEM
+-- ELEM Li
+-- TEXT c
+-- /ELEM
+-- /ELEM
+-- ELEM P
+-- TEXT 1
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT toggle
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT add
+-- /ELEM
+-- @@ZO_HEADLESS_END 2
+-- @@ZO_HEADLESS_STEP 3
+-- TEXT closed
+-- /ELEM
+-- ELEM Ul
+-- ELEM Li
+-- TEXT a
+-- /ELEM
+-- ELEM Li
+-- TEXT b
+-- /ELEM
+-- ELEM Li
+-- TEXT c
+-- /ELEM
+-- /ELEM
+-- ELEM P
+-- TEXT 1
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT toggle
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT add
+-- /ELEM
+-- @@ZO_HEADLESS_END 3
+-- @@ZO_HEADLESS_STEP 4
+-- TEXT closed
+-- /ELEM
+-- ELEM Ul
+-- ELEM Li
+-- TEXT a
+-- /ELEM
+-- ELEM Li
+-- TEXT b
+-- /ELEM
+-- ELEM Li
+-- TEXT c
+-- /ELEM
+-- ELEM Li
+-- TEXT c
+-- /ELEM
+-- /ELEM
+-- ELEM P
+-- TEXT 2
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT toggle
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT add
+-- /ELEM
+-- @@ZO_HEADLESS_END 4

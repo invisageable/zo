@@ -1,0 +1,35 @@
+-! # how to errors: struct_literal_missing_field.zo
+-!
+-! @cmd: `zo build struct_literal_missing_field.zo`
+-!
+-! A struct literal gives every field a value, unless the field
+-! declares a default. A field left out would hold whatever the
+-! stack held before.
+
+struct Inner {
+  x: int,
+  y: int,
+}
+
+struct Outer {
+  tag: int,
+  inner: Inner,
+  retries: int = 3,
+}
+
+fun main() {
+  imu outer: Outer = Outer { tag = 1 };
+
+  showln(outer.tag);
+}
+
+-- EXPECTED OUTPUT:
+-- [E0361] Error • Missing struct field
+--     ╭─[ struct_literal_missing_field.zo:21:22 ]
+--     │
+--  21 │   imu outer: Outer = Outer { tag = 1 };
+--     │                      ──┬──
+--     │                        ╰──── this literal leaves a field without a value
+--     │
+--     │ Help • Give every field a value, or declare a default in the struct: `name: Type = value`
+-- ────╯

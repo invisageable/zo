@@ -1,0 +1,67 @@
+-- tests-run-pass: assigning a struct to a field copies the value
+-- into the field. The field does not point at the frame that built
+-- the value, so it is still whole after that function returns, and
+-- later changes to the source do not reach it.
+-- @cmd — zo run struct_field_assign_struct.zo
+
+struct Inner { x: int, y: int }
+struct Deep { tag: int, inner: Inner }
+
+struct Outer {
+  tag: int,
+  inner: Inner,
+  deep: Deep,
+}
+
+apply Outer {
+  fun replace(mut self, k: int) {
+    self.inner = Inner { x = k + 1, y = k + 2 };
+    self.deep = Deep { tag = k + 8, inner = Inner { x = k + 9, y = k + 10 } };
+  }
+}
+
+-- Overwrites the stack `replace` used.
+fun noise(a: int) -> int {
+  imu one: Inner = Inner { x = a * 7, y = a * 9 };
+  imu two: Inner = Inner { x = a * 11, y = a * 13 };
+  imu three: Deep = Deep { tag = a, inner = Inner { x = a, y = a } };
+
+  one.x + two.y + three.inner.y
+}
+
+fun main() {
+  mut outer: Outer = Outer {
+    tag = 1,
+    inner = Inner { x = 0, y = 0 },
+    deep = Deep { tag = 0, inner = Inner { x = 0, y = 0 } },
+  };
+
+  outer.replace(40);
+
+  imu n: int = noise(5);
+
+  showln(n);
+  showln(outer.inner.x);
+  showln(outer.inner.y);
+  showln(outer.deep.tag);
+  showln(outer.deep.inner.x);
+  showln(outer.deep.inner.y);
+
+  mut source: Inner = Inner { x = 70, y = 80 };
+
+  outer.inner = source;
+  source.x = 99;
+
+  showln(outer.inner.x);
+  showln(outer.tag);
+}
+
+-- EXPECTED OUTPUT:
+-- 105
+-- 41
+-- 42
+-- 48
+-- 49
+-- 50
+-- 70
+-- 1

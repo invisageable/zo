@@ -1,0 +1,54 @@
+-! # how to errors: struct_field_default_unsupported.zo
+-!
+-! @cmd: `zo build struct_field_default_unsupported.zo`
+-!
+-! A field default is a literal. Any other expression is refused:
+-! only its first node would be kept. A literal that names a field
+-! the struct does not declare is refused too.
+
+struct Inner {
+  x: int,
+}
+
+struct Settings {
+  inner: Inner = Inner { x = 1 },
+  total: int = 1 + 2,
+  retries: int = 3,
+}
+
+fun main() {
+  imu settings: Settings = Settings {
+    inner = Inner { x = 4 },
+    total = 5,
+    attempts = 6,
+  };
+
+  showln(settings.retries);
+}
+
+-- EXPECTED OUTPUT:
+-- [E0362] Error • Unsupported field default
+--     ╭─[ struct_field_default_unsupported.zo:14:18 ]
+--     │
+--  14 │   inner: Inner = Inner { x = 1 },
+--     │                  ──┬──
+--     │                    ╰──── this default is not a literal
+--     │
+--     │ Help • A field default is a number, `true`, `false` or a string. Give any other value in the struct literal
+-- ────╯
+-- [E0362] Error • Unsupported field default
+--     ╭─[ struct_field_default_unsupported.zo:15:16 ]
+--     │
+--  15 │   total: int = 1 + 2,
+--     │                ┬
+--     │                ╰── this default is not a literal
+--     │
+--     │ Help • A field default is a number, `true`, `false` or a string. Give any other value in the struct literal
+-- ────╯
+-- [E0315] Error • Invalid field access
+--     ╭─[ struct_field_default_unsupported.zo:23:5 ]
+--     │
+--  23 │     attempts = 6,
+--     │     ────┬───
+--     │         ╰───── field not found on this type
+-- ────╯

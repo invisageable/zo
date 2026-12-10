@@ -47,13 +47,31 @@ pub fn list_item_closure_handler(field: u16) -> String {
   format!("{LIST_ITEM_CLOSURE_HANDLER_PREFIX}{field}")
 }
 
+/// Separates an item-closure handler name from the list it belongs
+/// to.
+const LIST_ITEM_CLOSURE_LIST_SEPARATOR: char = '@';
+
 /// Decode an item-closure handler name back to its field index, or
 /// `None` for an ordinary handler. The dispatcher reads the firing
 /// row's field-`N` value (the closure box pointer) and invokes it.
+/// The name may carry its list (see
+/// [`list_item_closure_handler_in`]).
 pub fn list_item_closure_field(name: &str) -> Option<u16> {
   name
     .strip_prefix(LIST_ITEM_CLOSURE_HANDLER_PREFIX)
+    .and_then(|rest| rest.split(LIST_ITEM_CLOSURE_LIST_SEPARATOR).next())
     .and_then(|n| n.parse().ok())
+}
+
+/// The name an item-closure handler has in the list at position
+/// `list` of the template, or `None` when `name` is an ordinary
+/// handler. The compiler names the handler after the field alone,
+/// so two lists whose rows keep a closure in the same field share a
+/// name; the list tells their rows apart.
+pub fn list_item_closure_handler_in(name: &str, list: u32) -> Option<String> {
+  list_item_closure_field(name)?;
+
+  Some(format!("{name}{LIST_ITEM_CLOSURE_LIST_SEPARATOR}{list}"))
 }
 
 /// Stylesheet scope.

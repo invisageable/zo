@@ -249,6 +249,16 @@ enum StructSource {
   Frame(u32),
 }
 
+/// An aggregate value about to be copied: the register that holds
+/// its address, and its type.
+#[derive(Clone, Copy)]
+struct AggregateSource {
+  /// Register holding the address of the value's words.
+  reg: Register,
+  /// Type of the value.
+  ty_id: TyId,
+}
+
 /// One step of copying a struct into its reactive state cell.
 enum CellCopy {
   /// Copy one word. `path` is the word offset to follow at each
@@ -7392,6 +7402,29 @@ impl<'a> ARM64Gen<'a> {
           return;
         }
 
+        if self.struct_words(*ty_id).is_some() {
+          // The allocator reloads both operands of a field store
+          // into registers, so a missing one is its bug: stop here
+          // in place of storing through a made-up register.
+          let base_reg = self
+            .alloc_reg(*base)
+            .expect("the base of a field store has a register");
+          let source_reg = self
+            .alloc_reg(*value)
+            .expect("the value of a field store has a register");
+
+          self.emit_field_store_aggregate(
+            base_reg,
+            *index,
+            AggregateSource {
+              reg: source_reg,
+              ty_id: *ty_id,
+            },
+          );
+
+          return;
+        }
+
         let base_reg = self.alloc_reg(*base).unwrap_or(X0);
         let offset = field_offset(*index * STACK_SLOT_SIZE);
         let is_flt =
@@ -12299,11 +12332,12 @@ impl<'a> ARM64Gen<'a> {
     budgeted.max(self.struct_cell_layout(ty_id).words)
   }
 
-  /// How a struct of type `ty_id` is laid out in its state cell:
-  /// its own fields first, then the block of each nested struct,
-  /// in depth-first order.
+  /// How an aggregate of type `ty_id` is laid out in a state cell:
+  /// its own words first, then the block of each nested aggregate,
+  /// in depth-first order. The `Leaf` steps alone describe a copy
+  /// between two aggregates that each keep their own blocks.
   fn struct_cell_layout(&self, ty_id: TyId) -> CellLayout {
-    let top_level = self.fields_of_struct(ty_id).map_or(1, |tys| tys.len());
+    let top_level = self.struct_words(ty_id).map_or(1, |words| words.len());
 
     let mut layout = CellLayout {
       steps: Vec::new(),
@@ -12315,15 +12349,15 @@ impl<'a> ARM64Gen<'a> {
     layout
   }
 
-  /// Add to `layout` the steps that copy the struct `ty_id` into
-  /// the cell block `block`.
+  /// Add to `layout` the steps that copy the aggregate `ty_id`
+  /// into the cell block `block`.
   fn plan_struct_cell(
     &self,
     ty_id: TyId,
     block: CellBlock,
     layout: &mut CellLayout,
   ) {
-    let Some(field_tys) = self.fields_of_struct(ty_id) else {
+    let Some(words) = self.struct_words(ty_id) else {
       layout.steps.push(CellCopy::Leaf {
         path: [block.path.as_slice(), &[0]].concat(),
         dst_word: block.word,
@@ -12332,23 +12366,23 @@ impl<'a> ARM64Gen<'a> {
       return;
     };
 
-    for (index, field_ty) in field_tys.iter().enumerate() {
+    for (index, word_ty) in words.iter().enumerate() {
       let index = index as u32;
       let path = [block.path.as_slice(), &[index]].concat();
       let field_word = block.word + index;
 
-      match self.fields_of_struct(*field_ty) {
-        Some(inner) => {
+      match self.struct_words(*word_ty).map(|w| (*word_ty, w)) {
+        Some((inner_ty, inner_words)) => {
           let block_word = layout.words;
 
-          layout.words += inner.len() as u32;
+          layout.words += inner_words.len() as u32;
           layout.steps.push(CellCopy::Nested {
             field_word,
             block_word,
           });
 
           self.plan_struct_cell(
-            *field_ty,
+            inner_ty,
             CellBlock {
               word: block_word,
               path,
@@ -12364,12 +12398,76 @@ impl<'a> ARM64Gen<'a> {
     }
   }
 
-  /// The type of each field of `ty_id` when it is a struct, or
-  /// `None` when it is anything else.
-  fn fields_of_struct(&self, ty_id: TyId) -> Option<Vec<TyId>> {
+  /// The type of each word of the block a value of type `ty_id`
+  /// points to, when the type is a struct. `None` for every other
+  /// type, which is copied as the one word it is.
+  ///
+  /// Tuples, fixed arrays and enums are left out on purpose. A
+  /// struct returned from a call has its struct fields moved into
+  /// the caller's frame, but those three kinds still point into the
+  /// callee's: copying into them would write to a dead frame. An
+  /// array would also be copied one instruction pair per element,
+  /// and an enum built in a frame is sized for its own variant.
+  fn struct_words(&self, ty_id: TyId) -> Option<Vec<TyId>> {
     self
       .is_struct_ty(ty_id)
       .then(|| self.struct_field_tys(ty_id))
+  }
+
+  /// Copy the aggregate `value` points to over the one the field
+  /// `index` of `base` points to, word by word.
+  ///
+  /// An aggregate is the address of its words, and a nested one is
+  /// the address of another block. Storing the address would make
+  /// the field share the value's storage, which is a dead frame as
+  /// soon as the function that built the value returns. So the
+  /// destination keeps its own blocks, reached through its own
+  /// pointers, and only the leaf words move.
+  fn emit_field_store_aggregate(
+    &mut self,
+    base: Register,
+    index: u32,
+    source: AggregateSource,
+  ) {
+    let layout = self.struct_cell_layout(source.ty_id);
+
+    for step in &layout.steps {
+      let CellCopy::Leaf { path, .. } = step else {
+        continue;
+      };
+
+      let Some((leaf, blocks)) = path.split_last() else {
+        continue;
+      };
+
+      // X16 walks the source down to the word, X17 walks the
+      // destination down to the block that receives it.
+      let mut source_base = source.reg;
+
+      for word in path {
+        self.emitter.emit_ldr(
+          X16,
+          source_base,
+          field_offset(word * STACK_SLOT_SIZE),
+        );
+
+        source_base = X16;
+      }
+
+      self
+        .emitter
+        .emit_ldr(X17, base, field_offset(index * STACK_SLOT_SIZE));
+
+      for word in blocks {
+        self
+          .emitter
+          .emit_ldr(X17, X17, field_offset(word * STACK_SLOT_SIZE));
+      }
+
+      self
+        .emitter
+        .emit_str(X16, X17, field_offset(leaf * STACK_SLOT_SIZE));
+    }
   }
 
   /// Emit `mov x1, value; mov w0, slot; bl _zo_state_arr_push` —

@@ -785,6 +785,32 @@ fn attr_value(cmd: &UiCommand, name: &str) -> Option<String> {
   })
 }
 
+/// The command stream a refresh patches.
+pub struct RefreshTarget<'a> {
+  /// The live commands.
+  pub cmds: &'a mut [UiCommand],
+  /// Receives every command the refresh changed.
+  pub out: &'a mut DirtyCommands,
+  /// Maps a binding's command index, which names a command of the
+  /// static template, to that command's index in `cmds`. The two
+  /// differ once a list or a conditional has been expanded.
+  pub position: &'a dyn Fn(u32) -> u32,
+}
+
+impl<'a> RefreshTarget<'a> {
+  /// A target whose stream is the static template itself.
+  pub fn template(
+    cmds: &'a mut [UiCommand],
+    out: &'a mut DirtyCommands,
+  ) -> Self {
+    Self {
+      cmds,
+      out,
+      position: &|cmd_idx| cmd_idx,
+    }
+  }
+}
+
 /// Fine-grained refresh: walk only the dirtied slots' `Text` /
 /// `Attr` targets, patch each command in place from
 /// `value(slot)`, and record every command that actually changed
@@ -800,10 +826,15 @@ pub fn refresh_dirty(
   graph: &BindingGraph,
   dirty: &[u32],
   attr_names: &[String],
-  cmds: &mut [UiCommand],
-  out: &mut DirtyCommands,
+  target: RefreshTarget,
   value: impl Fn(u32) -> Option<String>,
 ) {
+  let RefreshTarget {
+    cmds,
+    out,
+    position,
+  } = target;
+
   out.clear();
 
   for &slot in dirty {
@@ -814,6 +845,8 @@ pub fn refresh_dirty(
     for target in graph.targets(slot) {
       match *target {
         BindingRef::Text { cmd_idx } => {
+          let cmd_idx = position(cmd_idx);
+
           if let Some(cmd) = cmds.get_mut(cmd_idx as usize)
             && apply_text(cmd, &text)
           {
@@ -822,6 +855,7 @@ pub fn refresh_dirty(
         }
         BindingRef::Attr { cmd_idx, attr_idx } => {
           let name = attr_names.get(attr_idx as usize);
+          let cmd_idx = position(cmd_idx);
 
           if let Some(cmd) = cmds.get_mut(cmd_idx as usize)
             && let Some(name) = name
@@ -1302,9 +1336,13 @@ mod tests {
     let new_values = ["new0", "new1"];
     let mut out = DirtyCommands::with_capacity(2);
 
-    refresh_dirty(&graph, &[0], &[], &mut cmds, &mut out, |slot| {
-      Some(new_values[slot as usize].to_string())
-    });
+    refresh_dirty(
+      &graph,
+      &[0],
+      &[],
+      RefreshTarget::template(&mut cmds, &mut out),
+      |slot| Some(new_values[slot as usize].to_string()),
+    );
 
     assert_eq!(cmds[0], UiCommand::Text("new0".into()), "slot 0 updated");
     assert_eq!(
@@ -1322,9 +1360,13 @@ mod tests {
     let mut cmds = vec![UiCommand::Text("same".into())];
     let mut out = DirtyCommands::with_capacity(1);
 
-    refresh_dirty(&graph, &[0], &[], &mut cmds, &mut out, |_| {
-      Some("same".to_string())
-    });
+    refresh_dirty(
+      &graph,
+      &[0],
+      &[],
+      RefreshTarget::template(&mut cmds, &mut out),
+      |_| Some("same".to_string()),
+    );
 
     assert_eq!(cmds[0], UiCommand::Text("same".into()));
     assert!(out.is_empty(), "no-op write leaves the view quiet");
@@ -1352,9 +1394,13 @@ mod tests {
     let attr_names = vec!["width".to_string()];
     let mut out = DirtyCommands::with_capacity(1);
 
-    refresh_dirty(&graph, &[0], &attr_names, &mut cmds, &mut out, |_| {
-      Some("128".to_string())
-    });
+    refresh_dirty(
+      &graph,
+      &[0],
+      &attr_names,
+      RefreshTarget::template(&mut cmds, &mut out),
+      |_| Some("128".to_string()),
+    );
 
     if let UiCommand::Element { attrs, .. } = &cmds[0] {
       assert_eq!(attrs[0].as_num(), Some(128), "width attr repatched");
@@ -1380,9 +1426,13 @@ mod tests {
     ];
     let mut out = DirtyCommands::with_capacity(3);
 
-    refresh_dirty(&graph, &[0], &[], &mut cmds, &mut out, |_| {
-      Some("X".to_string())
-    });
+    refresh_dirty(
+      &graph,
+      &[0],
+      &[],
+      RefreshTarget::template(&mut cmds, &mut out),
+      |_| Some("X".to_string()),
+    );
 
     assert_eq!(cmds[0], UiCommand::Text("X".into()));
     assert_eq!(cmds[1], UiCommand::Text("untouched".into()));

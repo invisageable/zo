@@ -10876,7 +10876,7 @@ impl<'a> Executor<'a> {
         None => return,
       };
 
-    if let (Some(_value), Some(_value_ty)) =
+    if let (Some(_value), Some(value_ty)) =
       (self.value_stack.pop(), self.ty_stack.pop())
     {
       let value_sir = self.sir_values.pop();
@@ -10894,14 +10894,53 @@ impl<'a> Executor<'a> {
         return;
       }
 
-      if let Some(sv) = value_sir {
-        self.sir.emit(Insn::FieldStore {
-          base: recv_sir,
-          index: field_idx,
-          value: sv,
-          ty_id: field_ty,
-        });
+      let Some(value_sir) = value_sir else {
+        return;
+      };
+
+      // A literal takes the field's type and an `f32` widens, as
+      // at a declaration.
+      let value_ty = if self.narrow_literal(value_sir, value_ty, field_ty) {
+        field_ty
+      } else {
+        value_ty
+      };
+
+      let (value_sir, value_ty) =
+        self.try_widen_f32_to_f64(value_sir, value_ty, field_ty);
+
+      // The value has to be of the field's type. The backend copies
+      // a struct value into the field word by word, so anything
+      // else would be read as the address of a struct. A field
+      // typed by a type variable is left alone: the variable is
+      // shared by every instantiation of the struct.
+      let field_is_plain = matches!(
+        self.ty_checker.kind_of(field_ty),
+        Ty::Int { .. }
+          | Ty::Float(_)
+          | Ty::Bool
+          | Ty::Char
+          | Ty::Str
+          | Ty::Bytes
+          | Ty::Struct(_)
+          | Ty::Enum(_)
+      );
+
+      if field_is_plain
+        && self.ty_checker.unify(field_ty, value_ty, span).is_none()
+      {
+        return;
       }
+
+      // The store carries the type of the value: for a generic
+      // field that is the concrete type, which tells the backend
+      // whether it is a struct to copy.
+      self.sir.emit(Insn::FieldStore {
+        base: recv_sir,
+        index: field_idx,
+        value: value_sir,
+        ty_id: self.ty_checker.resolve_id(value_ty),
+      });
     }
   }
 
@@ -12406,6 +12445,256 @@ impl<'a> Executor<'a> {
     self.skip_until = end_idx;
   }
 
+  /// The name of the function that returns the declared default of
+  /// the field `field` of the struct `struct_name`.
+  fn field_default_fn(&mut self, struct_name: Symbol, field: Symbol) -> Symbol {
+    let name = format!(
+      "{}::__default_{}",
+      self.interner.get(struct_name),
+      self.interner.get(field),
+    );
+
+    self.interner.intern(&name)
+  }
+
+  /// Emit a call to the default of the field `field` of the struct
+  /// `struct_name` and return its value, or `None` when the field
+  /// declares no default. A call, not the constant: the struct may
+  /// come from another module, which exports the function but not
+  /// the expression.
+  fn emit_field_default(
+    &mut self,
+    struct_name: Symbol,
+    field: Symbol,
+    field_ty: TyId,
+  ) -> Option<ValueId> {
+    let name = self.field_default_fn(struct_name, field);
+
+    if !self.has_fun(name) {
+      return None;
+    }
+
+    let dst = self.next_sir_value();
+
+    Some(self.sir.emit(Insn::Call {
+      dst,
+      name,
+      callee_pack: self.callee_pack_of(name),
+      args: Vec::new(),
+      ty_id: field_ty,
+    }))
+  }
+
+  /// Register the function that returns a field's default, with
+  /// its body at `body_start`.
+  fn declare_field_default(
+    &mut self,
+    defaults: &StructDefaults,
+    default: FieldDefault,
+  ) {
+    let name = self.field_default_fn(defaults.struct_name, default.field);
+
+    self.push_or_replace_fun(FunDef {
+      name,
+      params: vec![],
+      return_ty: default.ty_id,
+      body_start: default.body_start,
+      kind: FunctionKind::UserDefined,
+      pubness: defaults.pubness,
+      type_params: vec![],
+      type_param_bounds: Vec::new(),
+      bare_fn_param_mask: 0,
+      return_type_args: vec![],
+      self_kind: SelfKind::None,
+      owning_pack: self.top_pack,
+      span: defaults.fun_span,
+      is_test: false,
+    });
+  }
+
+  /// Emit the function that returns the default of the field
+  /// `field`, and register it.
+  fn emit_field_default_fn(
+    &mut self,
+    defaults: &StructDefaults,
+    field: Symbol,
+    default: DefaultNode,
+  ) {
+    let name = self.field_default_fn(defaults.struct_name, field);
+    let body_start = (self.sir.instructions.len() + 1) as u32;
+
+    self.sir.emit(Insn::FunDef {
+      name,
+      params: vec![],
+      return_ty: default.ty_id,
+      body_start,
+      kind: FunctionKind::UserDefined,
+      pubness: defaults.pubness,
+      self_kind: SelfKind::None,
+      link_name: None,
+      owning_pack: self.top_pack,
+      span: defaults.fun_span,
+      is_test: false,
+    });
+
+    let value = self.emit_default_const(default);
+
+    self.sir.emit(Insn::Return {
+      value: Some(value),
+      ty_id: default.ty_id,
+    });
+
+    self.declare_field_default(
+      defaults,
+      FieldDefault {
+        field,
+        ty_id: default.ty_id,
+        body_start,
+      },
+    );
+  }
+
+  /// Read the default expression that starts at `idx`, inside a
+  /// struct declaration that ends at `end_idx`. Returns the default
+  /// and the index of the node after the expression.
+  ///
+  /// A default is a literal, a number with or without a minus
+  /// sign. Anything else is reported: the declaration keeps one
+  /// node of the expression, so `Inner { … }` or `1 + 2` would
+  /// quietly become that first node.
+  fn field_default_at(
+    &mut self,
+    idx: usize,
+    end_idx: usize,
+    ty_id: TyId,
+  ) -> (Option<DefaultNode>, usize) {
+    if idx >= end_idx {
+      return (None, idx);
+    }
+
+    let token = self.tree.nodes[idx].token;
+    let mut next = idx + 1;
+
+    // The tree is postorder: the sign of `-1` follows its `1`.
+    let negated =
+      next < end_idx && self.tree.nodes[next].token == Token::UnaryMinus;
+
+    if negated {
+      next += 1;
+    }
+
+    let is_literal = match token {
+      Token::Int | Token::Float => true,
+      Token::True | Token::False | Token::String => !negated,
+      _ => false,
+    };
+
+    let ends_here = next >= end_idx
+      || matches!(self.tree.nodes[next].token, Token::Comma | Token::RBrace);
+
+    if is_literal && ends_here {
+      let default = DefaultNode {
+        token,
+        node_idx: idx,
+        ty_id,
+        negated,
+      };
+
+      return (Some(default), next);
+    }
+
+    self.report(ErrorKind::UnsupportedFieldDefault, self.tree.spans[idx]);
+
+    // Skip the rest of the expression, to the `,` or `}` that ends
+    // the field at this nesting level.
+    let mut depth = 0i32;
+
+    while next < end_idx {
+      match self.tree.nodes[next].token {
+        Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+        Token::RParen | Token::RBracket => depth -= 1,
+        Token::RBrace if depth > 0 => depth -= 1,
+        Token::Comma | Token::RBrace if depth == 0 => break,
+        _ => {}
+      }
+
+      next += 1;
+    }
+
+    (None, next)
+  }
+
+  /// Emit the constant a field's default denotes.
+  fn emit_default_const(&mut self, default: DefaultNode) -> ValueId {
+    let DefaultNode {
+      token,
+      node_idx,
+      ty_id,
+      negated,
+    } = default;
+
+    let dst = self.next_sir_value();
+
+    match token {
+      Token::Int => {
+        let value = match self.node_value(node_idx) {
+          Some(NodeValue::Literal(lit)) => {
+            self.literals.int_literals[lit as usize]
+          }
+          _ => 0,
+        };
+
+        // A signed constant is held sign-extended to 64 bits.
+        let value = if negated {
+          (value as i64).wrapping_neg() as u64
+        } else {
+          value
+        };
+
+        self.sir.emit(Insn::ConstInt { dst, value, ty_id })
+      }
+      Token::Float => {
+        let value = match self.node_value(node_idx) {
+          Some(NodeValue::Literal(lit)) => {
+            self.literals.float_literals[lit as usize]
+          }
+          _ => 0.0,
+        };
+
+        let value = if negated { -value } else { value };
+        let value = self.float_literal_value(value, ty_id);
+
+        self.sir.emit(Insn::ConstFloat { dst, value, ty_id })
+      }
+      Token::True => self.sir.emit(Insn::ConstBool {
+        dst,
+        value: true,
+        ty_id,
+      }),
+      Token::False => self.sir.emit(Insn::ConstBool {
+        dst,
+        value: false,
+        ty_id,
+      }),
+      Token::String => {
+        let symbol = match self.node_value(node_idx) {
+          Some(NodeValue::Literal(lit)) => {
+            self.literals.identifiers[lit as usize]
+          }
+          Some(NodeValue::Symbol(sym)) => sym,
+          _ => self.interner.intern(""),
+        };
+
+        self.sir.emit(Insn::ConstString { dst, symbol, ty_id })
+      }
+      _ => self.sir.emit(Insn::ConstInt {
+        dst,
+        value: 0,
+        ty_id,
+      }),
+    }
+  }
+
   /// Tries to handle `LBrace` as struct construction.
   /// Returns true if it was a struct construct, false
   /// if it should be handled as a normal scope block.
@@ -12531,8 +12820,14 @@ impl<'a> Executor<'a> {
               self.current_file_id,
             );
 
-            // Find field index.
+            // Find field index. A name the struct does not declare
+            // is reported here: its value would be dropped, and the
+            // field it was meant for reported missing with no hint.
             let field_idx = field_defs.iter().position(|f| f.name == fname);
+
+            if field_idx.is_none() {
+              self.report(ErrorKind::InvalidFieldAccess, self.tree.spans[idx]);
+            }
 
             idx += 1;
 
@@ -12673,11 +12968,37 @@ impl<'a> Executor<'a> {
       }
     }
 
-    // Collect field ValueIds (use default placeholder
-    // for missing fields).
+    // A field the literal leaves out takes its declared default.
+    // Without one the literal is refused: the field would hold
+    // whatever the stack held before, and a nested struct field
+    // would point anywhere.
+    let mut reported_missing = false;
+
     let fields = field_values
       .into_iter()
-      .map(|v| v.unwrap_or(ValueId(u32::MAX)))
+      .zip(&field_defs)
+      .map(|(value, field)| {
+        if let Some(value) = value {
+          return value;
+        }
+
+        // Only a field that declares a default has the function
+        // looked up: its name is built and interned on each use.
+        if field.has_default
+          && let Some(default) =
+            self.emit_field_default(struct_name, field.name, field.ty_id)
+        {
+          return default;
+        }
+
+        if !reported_missing {
+          reported_missing = true;
+
+          self.report(ErrorKind::MissingStructField, self.tree.spans[prev]);
+        }
+
+        ValueId(u32::MAX)
+      })
       .collect::<Vec<_>>();
 
     let dst = ValueId(self.sir.next_value_id);
@@ -12982,7 +13303,7 @@ impl<'a> Executor<'a> {
     // Parse fields: name: Type, name: Type = default, ...
     let mut fields: Vec<(Symbol, TyId, bool)> = Vec::new();
     // Default value tree indices: (token, node_index, field_ty).
-    let mut default_nodes: Vec<Option<(Token, usize, TyId)>> = Vec::new();
+    let mut default_nodes: Vec<Option<DefaultNode>> = Vec::new();
     // Per-field source spans, parallel to `fields` — the
     // `%% serialize, deserialize.` synth reads these to
     // anchor `DeriveUnsupportedField` diagnostics at the
@@ -13035,22 +13356,22 @@ impl<'a> Executor<'a> {
             let has_default =
               idx < end_idx && self.tree.nodes[idx].token == Token::Eq;
 
-            if has_default {
+            let default = if has_default {
               idx += 1; // skip =
 
-              // Capture the default value node.
-              if idx < end_idx {
-                let def_tok = self.tree.nodes[idx].token;
+              let (default, next) = self.field_default_at(idx, end_idx, fty);
 
-                default_nodes.push(Some((def_tok, idx, fty)));
-                idx += 1;
-              } else {
-                default_nodes.push(None);
-              }
+              idx = next;
+              default
             } else {
-              default_nodes.push(None);
-            }
+              None
+            };
 
+            // A default the compiler cannot use is no default: a
+            // literal that leaves the field out is then refused.
+            let has_default = default.is_some();
+
+            default_nodes.push(default);
             fields.push((fname, fty, has_default));
             field_spans.push(field_span);
           } else {
@@ -13100,9 +13421,37 @@ impl<'a> Executor<'a> {
         .or_insert(params);
     }
 
+    // A literal above this declaration may leave a defaulted field
+    // out, so the default functions are known from the prescan on.
+    // The main pass replaces these records with the emitted ones.
+    let defaults = StructDefaults {
+      struct_name: name,
+      fun_span,
+      pubness,
+    };
+
     if self.prescan_only {
+      for (field, default) in fields.iter().zip(&default_nodes) {
+        if default.is_some() {
+          self.declare_field_default(
+            &defaults,
+            FieldDefault {
+              field: field.0,
+              ty_id: field.1,
+              body_start: 0,
+            },
+          );
+        }
+      }
+
       self.skip_until = end_idx;
       return;
+    }
+
+    for (field, default) in fields.iter().zip(&default_nodes) {
+      if let Some(default) = default {
+        self.emit_field_default_fn(&defaults, field.0, *default);
+      }
     }
 
     self.sir.emit(Insn::StructDef {
@@ -13170,76 +13519,8 @@ impl<'a> Executor<'a> {
       // Emit default value constants.
       let mut field_sirs = Vec::with_capacity(fields.len());
 
-      for (tok, node_idx, fty) in default_nodes.iter().flatten() {
-        let dst = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
-
-        let sv = match tok {
-          Token::Int => {
-            let value = match self.node_value(*node_idx) {
-              Some(NodeValue::Literal(lit)) => {
-                self.literals.int_literals[lit as usize]
-              }
-              _ => 0,
-            };
-
-            self.sir.emit(Insn::ConstInt {
-              dst,
-              value,
-              ty_id: *fty,
-            })
-          }
-          Token::Float => {
-            let value = match self.node_value(*node_idx) {
-              Some(NodeValue::Literal(lit)) => {
-                self.literals.float_literals[lit as usize]
-              }
-              _ => 0.0,
-            };
-            let value = self.float_literal_value(value, *fty);
-
-            self.sir.emit(Insn::ConstFloat {
-              dst,
-              value,
-              ty_id: *fty,
-            })
-          }
-          Token::True => self.sir.emit(Insn::ConstBool {
-            dst,
-            value: true,
-            ty_id: *fty,
-          }),
-          Token::False => self.sir.emit(Insn::ConstBool {
-            dst,
-            value: false,
-            ty_id: *fty,
-          }),
-          Token::String => {
-            let symbol = match self.node_value(*node_idx) {
-              Some(NodeValue::Literal(lit)) => {
-                self.literals.identifiers[lit as usize]
-              }
-              Some(NodeValue::Symbol(sym)) => sym,
-              _ => self.interner.intern(""),
-            };
-
-            self.sir.emit(Insn::ConstString {
-              dst,
-              symbol,
-              ty_id: *fty,
-            })
-          }
-          _ => {
-            // Unsupported default expression type.
-            self.sir.emit(Insn::ConstInt {
-              dst,
-              value: 0,
-              ty_id: *fty,
-            })
-          }
-        };
-
-        field_sirs.push(sv);
+      for default in default_nodes.iter().flatten() {
+        field_sirs.push(self.emit_default_const(*default));
       }
 
       // Emit StructConstruct + Return.
@@ -28711,6 +28992,39 @@ struct MismatchValue<'a> {
   value: ValueId,
   /// Human display name of the value's type.
   ty_name: &'a str,
+}
+
+/// What the default functions of one struct share.
+struct StructDefaults {
+  /// Name of the struct.
+  struct_name: Symbol,
+  /// Span the synthesized functions report at.
+  fun_span: Span,
+  /// Visibility of the struct, which its defaults follow.
+  pubness: Pubness,
+}
+
+/// The function that returns a struct field's default.
+struct FieldDefault {
+  /// Name of the field.
+  field: Symbol,
+  /// Type of the field, which the function returns.
+  ty_id: TyId,
+  /// First instruction of the function's body.
+  body_start: u32,
+}
+
+/// The default expression of a struct field.
+#[derive(Clone, Copy)]
+struct DefaultNode {
+  /// Token of the expression's node.
+  token: Token,
+  /// Tree index of that node.
+  node_idx: usize,
+  /// Type of the field.
+  ty_id: TyId,
+  /// Whether a minus sign follows the literal.
+  negated: bool,
 }
 
 /// The explicit arguments of a call, in order.

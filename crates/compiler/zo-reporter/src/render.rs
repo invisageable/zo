@@ -382,6 +382,8 @@ pub(crate) fn error_message(kind: ErrorKind) -> &'static str {
     ErrorKind::InfiniteType => "Infinite type (occurs check failed)",
     ErrorKind::ArraySizeMismatch => "Array size mismatch",
     ErrorKind::ArgumentCountMismatch => "Argument count mismatch",
+    ErrorKind::MissingStructField => "Missing struct field",
+    ErrorKind::UnsupportedFieldDefault => "Unsupported field default",
     ErrorKind::InvalidAssignment => "Invalid assignment",
     ErrorKind::ImmutableVariable => "Cannot mutate immutable variable",
     ErrorKind::UseAfterMove => "Use of moved value",
@@ -587,6 +589,10 @@ fn error_label(kind: ErrorKind) -> &'static str {
     ErrorKind::InfiniteType => "type references itself infinitely",
     ErrorKind::ArraySizeMismatch => "array sizes don't match",
     ErrorKind::ArgumentCountMismatch => "wrong number of arguments",
+    ErrorKind::MissingStructField => {
+      "this literal leaves a field without a value"
+    }
+    ErrorKind::UnsupportedFieldDefault => "this default is not a literal",
     ErrorKind::DuplicateDefinition => "already defined",
     ErrorKind::ImmutableVariable => "cannot assign to immutable variable",
     ErrorKind::UseAfterMove => "value used here after it was moved",
@@ -830,6 +836,13 @@ fn error_help(kind: ErrorKind) -> Option<&'static str> {
 
     ErrorKind::MissingMainFunction => Some(
       "Every zo program needs a `fun main() { ... }` to be runnable. Add one as the entry point",
+    ),
+
+    ErrorKind::UnsupportedFieldDefault => Some(
+      "A field default is a number, `true`, `false` or a string. Give any other value in the struct literal",
+    ),
+    ErrorKind::MissingStructField => Some(
+      "Give every field a value, or declare a default in the struct: `name: Type = value`",
     ),
 
     ErrorKind::PrivatePackInLoad => {

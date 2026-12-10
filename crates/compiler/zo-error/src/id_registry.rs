@@ -192,6 +192,8 @@ const fn entry(kind: ErrorKind) -> (&'static str, u16) {
     ErrorKind::StatementInTemplate => ("statement-in-template", 358),
     ErrorKind::PackDotAccess => ("pack-dot-access", 359),
     ErrorKind::UnsupportedListItem => ("unsupported-list-item", 360),
+    ErrorKind::MissingStructField => ("missing-struct-field", 361),
+    ErrorKind::UnsupportedFieldDefault => ("unsupported-field-default", 362),
 
     // --- Constants & arithmetic (E0500 .. E0599) ---
     ErrorKind::DivisionByZero => ("division-by-zero", 500),

@@ -17,7 +17,8 @@ use criterion::{
 
 use zo_runtime_render::aot::ComputedBindingDecoded;
 use zo_runtime_render::reactive::{
-  BindingGraph, BindingRef, DirtyCommands, reconcile_list, refresh_dirty,
+  BindingGraph, BindingRef, DirtyCommands, RefreshTarget, reconcile_list,
+  refresh_dirty,
 };
 use zo_ui_protocol::UiCommand;
 
@@ -47,9 +48,13 @@ fn bench_refresh(c: &mut Criterion) {
       b.iter_batched(
         || (base.clone(), DirtyCommands::with_capacity(n)),
         |(mut cmds, mut out)| {
-          refresh_dirty(&graph, &one, &[], &mut cmds, &mut out, |slot| {
-            Some(format!("v{slot}"))
-          });
+          refresh_dirty(
+            &graph,
+            &one,
+            &[],
+            RefreshTarget::template(&mut cmds, &mut out),
+            |slot| Some(format!("v{slot}")),
+          );
 
           black_box(&out);
         },
@@ -62,9 +67,13 @@ fn bench_refresh(c: &mut Criterion) {
       b.iter_batched(
         || (base.clone(), DirtyCommands::with_capacity(n)),
         |(mut cmds, mut out)| {
-          refresh_dirty(&graph, &all, &[], &mut cmds, &mut out, |slot| {
-            Some(format!("v{slot}"))
-          });
+          refresh_dirty(
+            &graph,
+            &all,
+            &[],
+            RefreshTarget::template(&mut cmds, &mut out),
+            |slot| Some(format!("v{slot}")),
+          );
 
           black_box(&out);
         },

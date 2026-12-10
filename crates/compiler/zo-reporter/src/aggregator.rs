@@ -191,6 +191,8 @@ impl ErrorAggregator {
         | ErrorKind::UndefinedFunction
         | ErrorKind::TypeMismatch
         | ErrorKind::ArgumentCountMismatch
+        | ErrorKind::MissingStructField
+        | ErrorKind::UnsupportedFieldDefault
         | ErrorKind::InvalidAssignment
         | ErrorKind::ImmutableVariable
         | ErrorKind::ValRequiresTypeAnnotation

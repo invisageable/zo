@@ -14,7 +14,7 @@
 //! compiled handler, runtime state FFIs, and the
 //! `rebuild_with_regions` refresh — not a hand-built stand-in.
 
-use zo_runtime_render::aot::{decode_row, set_event_row};
+use zo_runtime_render::aot::{event_row_of_widget, set_event_row};
 use zo_runtime_render::render::{EventPayload, EventRegistry};
 use zo_ui_protocol::{EventKind, UiCommand};
 
@@ -96,9 +96,7 @@ fn fire(
     .nth(ordinal);
 
   if let Some((widget_id, handler)) = target {
-    let row = widget_id.parse::<u32>().map(decode_row).unwrap_or(-1);
-
-    set_event_row(row);
+    set_event_row(event_row_of_widget(&widget_id));
 
     if let Some(events) = events {
       events.dispatch(&handler, &EventPayload::with_value(payload));
