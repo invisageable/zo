@@ -13,5 +13,8 @@ doctest = false
 crate-type = ["lib", "cdylib"]
 
 [dependencies]
+# internal:crates.
+zo-c-abi = { workspace = true }
+
 # external:crates.
 rusqlite = { workspace = true }

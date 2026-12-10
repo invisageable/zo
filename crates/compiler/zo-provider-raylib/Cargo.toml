@@ -6,3 +6,7 @@ edition.workspace = true
 [lib]
 doctest = false
 crate-type = ["lib", "cdylib"]
+
+[dependencies]
+# internal:crates.
+zo-c-abi = { workspace = true }

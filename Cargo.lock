@@ -8417,12 +8417,16 @@ dependencies = [
 [[package]]
 name = "zo-provider-raylib"
 version = "0.5.0"
+dependencies = [
+ "zo-c-abi",
+]
 
 [[package]]
 name = "zo-provider-sqlite"
 version = "0.5.0"
 dependencies = [
  "rusqlite",
+ "zo-c-abi",
 ]
 
 [[package]]

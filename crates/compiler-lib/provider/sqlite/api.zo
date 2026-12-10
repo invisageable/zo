@@ -3,7 +3,10 @@
 -! The shim crate (`crates/compiler/zo-provider-sqlite`) bundles SQLite, so
 -! there is no system `libsqlite3` dependency. Errors are flattened to status
 -! codes — exec returns 0 on success / non-zero on failure; query_int returns
--! 0 on no-rows-or-error. A future API will surface SQL error strings.
+-! 0 on no-rows-or-error.
+-!
+-! Handles are `s64` values the shim gives out. Closing a database or
+-! finalizing a statement retires its handle: a later call with it fails.
 
 load core::c::*;
 
@@ -22,23 +25,23 @@ load core::c::*;
 -!
 -! @param path — The database pathname.
 -! @returns — A positive handle on success, `0` on failure.
-pub ffi zo_sqlite_open(path: CStr) -> int;
+pub ffi zo_sqlite_open(path: CStr) -> s64;
 
--! Close a database connection.
+-! Close a database connection and finalize its statements.
 -!
 -! @param handle — The database instance.
 -!
 -! @note — Idempotent, closing an already-closed handle is a no-op.
-pub ffi zo_sqlite_close(handle: int);
+pub ffi zo_sqlite_close(handle: s64);
 
--! Execute a statement without processing the resulting rows if any.
+-! Execute one statement without processing the resulting rows if any.
 -!
 -! @param handle — The current database instance.
--! @param sql — The SQL query.
+-! @param sql — The SQL statement.
 -! @returns — 0 on success, non-zero on failure.
 -!
--! @note — Runs DDL/DML (CREATE / INSERT / UPDATE / DELETE).
-pub ffi zo_sqlite_exec(handle: int, sql: CStr) -> int;
+-! @note — SQL that holds more than one statement fails and runs nothing.
+pub ffi zo_sqlite_exec(handle: s64, sql: CStr) -> int;
 
 -! Runs an SQL query.
 -!
@@ -47,4 +50,58 @@ pub ffi zo_sqlite_exec(handle: int, sql: CStr) -> int;
 -! @returns — The first column of the first row as int.
 -!
 -! @note — Returns 0 for no-rows or error.
-pub ffi zo_sqlite_query_int(handle: int, sql: CStr) -> int;
+pub ffi zo_sqlite_query_int(handle: s64, sql: CStr) -> int;
+
+-! Compile one statement. `?` marks a parameter to bind.
+-!
+-! @param handle — The current database instance.
+-! @param sql — The SQL statement.
+-! @returns — A positive statement handle on success, `0` on failure.
+pub ffi zo_sqlite_prepare(handle: s64, sql: CStr) -> s64;
+
+-! Bind an integer to the parameter at `index`, from 1.
+-!
+-! @returns — 0 on success, non-zero on failure.
+pub ffi zo_sqlite_bind_int(statement: s64, index: int, value: s64) -> int;
+
+-! Bind a float to the parameter at `index`, from 1.
+-!
+-! @returns — 0 on success, non-zero on failure.
+pub ffi zo_sqlite_bind_float(statement: s64, index: int, value: float) -> int;
+
+-! Bind text to the parameter at `index`, from 1.
+-!
+-! @returns — 0 on success, non-zero on failure.
+pub ffi zo_sqlite_bind_str(statement: s64, index: int, value: CStr) -> int;
+
+-! Bind NULL to the parameter at `index`, from 1.
+-!
+-! @returns — 0 on success, non-zero on failure.
+pub ffi zo_sqlite_bind_null(statement: s64, index: int) -> int;
+
+-! Run the statement to its next row or to its end.
+-!
+-! @returns — 1 when a row is ready, 0 at the end, -1 on failure.
+pub ffi zo_sqlite_step(statement: s64) -> int;
+
+-! Rewind the statement and drop its bindings.
+-!
+-! @returns — 0 on success, non-zero on failure.
+pub ffi zo_sqlite_reset(statement: s64) -> int;
+
+-! The column at `index`, from 0, of the current row as an integer.
+pub ffi zo_sqlite_column_int(statement: s64, index: int) -> s64;
+
+-! The column at `index`, from 0, of the current row as a float.
+pub ffi zo_sqlite_column_float(statement: s64, index: int) -> float;
+
+-! The column at `index`, from 0, of the current row as text.
+pub ffi zo_sqlite_column_str(statement: s64, index: int) -> CBytes;
+
+-! 1 when the column at `index`, from 0, of the current row is NULL.
+pub ffi zo_sqlite_column_is_null(statement: s64, index: int) -> int;
+
+-! Finalize a statement and retire its handle.
+-!
+-! @returns — 0 on success, non-zero for a handle that is not a statement.
+pub ffi zo_sqlite_finalize(statement: s64) -> int;

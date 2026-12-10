@@ -22,7 +22,7 @@ fun main() {
   -- Missing key surfaces as handle 0 — kind() over a freed
   -- / invalid handle returns 0 (KIND_NULL) per the contract.
   imu missing: Json = obj.get("does_not_exist");
-  imu missing_h: int = missing.handle;
+  imu missing_h: s64 = missing.handle;
   check@eq(missing_h, 0);
   showln("missing: {missing_h}");
 
@@ -49,7 +49,7 @@ fun main() {
 
   -- Out-of-range index is handle 0.
   imu past_end: Json = items.get_at(99);
-  imu past_end_h: int = past_end.handle;
+  imu past_end_h: s64 = past_end.handle;
   check@eq(past_end_h, 0);
   showln("past_end: {past_end_h}");
 

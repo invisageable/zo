@@ -1,13 +1,17 @@
 //! Buffered I/O — `core/io.zo` BufferedReader/BufferedWriter
 //! FFI backing.
 //!
-//! Each handle is a leaked `Box` pointer cast to `i64`.
+//! Each handle is a leaked `Box` pointer cast to `i64`, or `0`
+//! when `new` refused its buffer size.
 //! Same opaque-handle pattern as `regex.rs`. The caller
 //! must call `free` to reclaim the allocation.
 
 use crate::str::alloc_str;
 
 const DEFAULT_BUF_SIZE: usize = 8192;
+
+/// `-EINVAL`, returned for the null handle a failed `new` gives.
+const INVALID_ARGUMENT: isize = -(libc::EINVAL as isize);
 
 /// Internal reader state — owns the buffer and tracks
 /// how much has been filled/consumed.
@@ -51,8 +55,9 @@ impl ReaderState {
     n
   }
 
-  /// Read one line (up to `\n`, not included). Returns
-  /// a zo str pointer, or null on EOF/error.
+  /// Read one line (up to `\n`, not included). Returns a zo
+  /// str pointer, empty on EOF/error: zo reads the length of
+  /// what comes back, so the result is never null.
   fn read_line(&mut self) -> *const u8 {
     let mut line = Vec::new();
 
@@ -75,7 +80,7 @@ impl ReaderState {
 
       if n <= 0 {
         if line.is_empty() {
-          return std::ptr::null();
+          return alloc_str(&[]);
         }
 
         return alloc_str(&line);
@@ -83,14 +88,14 @@ impl ReaderState {
     }
   }
 
-  /// Read up to `max` bytes. Returns a zo str pointer,
-  /// or null on EOF/error.
+  /// Read up to `max` bytes. Returns a zo str pointer, empty
+  /// on EOF/error.
   fn read(&mut self, max: usize) -> *const u8 {
     if self.cursor >= self.filled {
       let n = self.refill();
 
       if n <= 0 {
-        return std::ptr::null();
+        return alloc_str(&[]);
       }
     }
 
@@ -184,7 +189,12 @@ pub unsafe extern "C-unwind" fn zo_bufio_reader_new(
   fd: i32,
   buf_size: i32,
 ) -> i64 {
-  let state = Box::new(ReaderState::new(fd, buf_size as usize));
+  // A negative size cast to `usize` asks for exabytes.
+  let Ok(buf_size) = usize::try_from(buf_size) else {
+    return 0;
+  };
+
+  let state = Box::new(ReaderState::new(fd, buf_size));
 
   Box::into_raw(state) as i64
 }
@@ -196,6 +206,10 @@ pub unsafe extern "C-unwind" fn zo_bufio_reader_new(
 pub unsafe extern "C-unwind" fn zo_bufio_reader_read_line(
   handle: i64,
 ) -> *const u8 {
+  if handle == 0 {
+    return alloc_str(&[]);
+  }
+
   let state = unsafe { &mut *(handle as *mut ReaderState) };
 
   state.read_line()
@@ -209,9 +223,17 @@ pub unsafe extern "C-unwind" fn zo_bufio_reader_read(
   handle: i64,
   max: i32,
 ) -> *const u8 {
+  let Ok(max) = usize::try_from(max) else {
+    return alloc_str(&[]);
+  };
+
+  if handle == 0 {
+    return alloc_str(&[]);
+  }
+
   let state = unsafe { &mut *(handle as *mut ReaderState) };
 
-  state.read(max as usize)
+  state.read(max)
 }
 
 /// # Safety
@@ -234,7 +256,11 @@ pub unsafe extern "C-unwind" fn zo_bufio_writer_new(
   fd: i32,
   buf_size: i32,
 ) -> i64 {
-  let state = Box::new(WriterState::new(fd, buf_size as usize));
+  let Ok(buf_size) = usize::try_from(buf_size) else {
+    return 0;
+  };
+
+  let state = Box::new(WriterState::new(fd, buf_size));
 
   Box::into_raw(state) as i64
 }
@@ -249,6 +275,10 @@ pub unsafe extern "C-unwind" fn zo_bufio_writer_write(
   data: *const u8,
   len: usize,
 ) -> isize {
+  if handle == 0 {
+    return INVALID_ARGUMENT;
+  }
+
   let state = unsafe { &mut *(handle as *mut WriterState) };
   let bytes = unsafe { std::slice::from_raw_parts(data, len) };
 
@@ -264,6 +294,10 @@ pub unsafe extern "C-unwind" fn zo_bufio_writer_write_str(
   handle: i64,
   s: *const u8,
 ) -> isize {
+  if handle == 0 {
+    return INVALID_ARGUMENT;
+  }
+
   let state = unsafe { &mut *(handle as *mut WriterState) };
   let bytes = unsafe { crate::str::str_bytes(s) };
 
@@ -275,6 +309,10 @@ pub unsafe extern "C-unwind" fn zo_bufio_writer_write_str(
 /// `handle` must be a live writer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn zo_bufio_writer_flush(handle: i64) -> i32 {
+  if handle == 0 {
+    return INVALID_ARGUMENT as i32;
+  }
+
   let state = unsafe { &mut *(handle as *mut WriterState) };
   let n = state.flush_inner();
 
@@ -341,7 +379,7 @@ mod tests {
       loop {
         let ptr = zo_bufio_reader_read_line(rh);
 
-        if ptr.is_null() {
+        if crate::str::str_len(ptr) == 0 {
           break;
         }
 
@@ -378,8 +416,6 @@ mod tests {
 
       let ptr1 = zo_bufio_reader_read(rh, 5);
 
-      assert!(!ptr1.is_null());
-
       let bytes1 = crate::str::str_bytes(ptr1);
 
       assert_eq!(bytes1, b"abcde");
@@ -392,6 +428,54 @@ mod tests {
       zo_bufio_reader_free(rh);
       libc::close(fd);
       libc::unlink(path.as_ptr());
+    }
+  }
+
+  #[test]
+  fn a_negative_buffer_size_makes_no_handle() {
+    unsafe {
+      assert_eq!(zo_bufio_reader_new(0, -1), 0);
+      assert_eq!(zo_bufio_reader_new(0, i32::MIN), 0);
+      assert_eq!(zo_bufio_writer_new(1, -1), 0);
+    }
+  }
+
+  #[test]
+  fn a_negative_read_length_reads_nothing() {
+    let path = tmp_path("negative_read");
+
+    unsafe {
+      let fd = libc::open(
+        path.as_ptr(),
+        libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC,
+        0o644u32 as libc::c_uint,
+      );
+
+      assert!(fd >= 0);
+      assert_eq!(libc::write(fd, b"hello".as_ptr().cast(), 5), 5);
+      assert_eq!(libc::lseek(fd, 0, libc::SEEK_SET), 0);
+
+      let reader = zo_bufio_reader_new(fd, 16);
+
+      let refused = zo_bufio_reader_read(reader, -1);
+      let read = zo_bufio_reader_read(reader, 5);
+
+      assert_eq!(crate::str::str_len(refused), 0);
+      assert_eq!(crate::str::str_bytes(read), b"hello");
+
+      zo_bufio_reader_free(reader);
+      libc::close(fd);
+      libc::unlink(path.as_ptr());
+    }
+  }
+
+  #[test]
+  fn the_null_handle_is_refused() {
+    unsafe {
+      assert_eq!(crate::str::str_len(zo_bufio_reader_read_line(0)), 0);
+      assert_eq!(crate::str::str_len(zo_bufio_reader_read(0, 8)), 0);
+      assert!(zo_bufio_writer_write(0, b"x".as_ptr(), 1) < 0);
+      assert!(zo_bufio_writer_flush(0) < 0);
     }
   }
 }

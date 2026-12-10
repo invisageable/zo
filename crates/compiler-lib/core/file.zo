@@ -29,9 +29,9 @@ pub ffi zo_file_read_str(fd: int, max_len: int) -> str;
 
 pub ffi zo_file_write_str(fd: int, content: str) -> int;
 
-pub ffi zo_file_seek(fd: int, offset: int, whence: int) -> int;
+pub ffi zo_file_seek(fd: int, offset: s64, whence: int) -> s64;
 
-pub ffi zo_file_stat_size(path: CStr) -> int;
+pub ffi zo_file_stat_size(path: CStr) -> s64;
 
 pub ffi zo_file_stat_mtime(path: CStr) -> int;
 
@@ -43,10 +43,10 @@ pub ffi zo_file_rename(old_path: CStr, new_path: CStr) -> int;
 -! Stat a file by path.
 pub fun stat(path: str) -> Result<FileStat, int> {
   imu cs: CStr = CStr::new(path);
-  imu size: int = zo_file_stat_size(cs);
+  imu size: s64 = zo_file_stat_size(cs);
 
   if size < 0 {
-    return Result::Fail(-size);
+    return Result::Fail((-size) as int);
   }
 
   imu mtime: int = zo_file_stat_mtime(cs);
@@ -80,7 +80,7 @@ pub fun rename(old_path: str, new_path: str) -> Result<int, int> {
 }
 
 -! File metadata.
-pub struct FileStat { size: int, mtime: int }
+pub struct FileStat { size: s64, mtime: int }
 
 -! A file handle wrapping an OS file descriptor.
 pub struct File { fd: int }
@@ -144,12 +144,13 @@ apply File {
     Result::Pass(n)
   }
 
-  -! Seek to a position.
-  pub fun seek(self, offset: int, whence: int) -> Result<int, int> {
-    imu pos: int = zo_file_seek(self.fd, offset, whence);
+  -! Seek to a position. Offsets are 64-bit: a file may be
+  -! larger than an `int` can count.
+  pub fun seek(self, offset: s64, whence: int) -> Result<s64, int> {
+    imu pos: s64 = zo_file_seek(self.fd, offset, whence);
 
     if pos < 0 {
-      return Result::Fail(-pos);
+      return Result::Fail((-pos) as int);
     }
 
     Result::Pass(pos)

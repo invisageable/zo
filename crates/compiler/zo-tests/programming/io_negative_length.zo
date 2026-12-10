@@ -1,0 +1,50 @@
+-- tests-run-pass: a negative size or length is refused. It used
+-- to be read as a size of many exabytes, which stopped the
+-- program inside the allocator.
+
+load core::file;
+load core::io;
+
+fun main() {
+  imu path: str = "samples/io_negative_length_test.txt";
+
+  match file::File::open(path, "w") {
+    Result::Pass(f) => {
+      f.write("hello");
+      f.close();
+    }
+    Result::Fail(_) => { showln("open-w failed"); }
+  }
+
+  match file::File::open(path, "r") {
+    Result::Pass(f) => {
+      match f.read(-1) {
+        Result::Pass(_) => { showln("negative read accepted"); }
+        Result::Fail(_) => { showln("negative read refused"); }
+      }
+
+      match f.read(5) {
+        Result::Pass(data) => { showln(data); }
+        Result::Fail(_) => { showln("read failed"); }
+      }
+
+      imu reader := io::BufferedReader::with_capacity(f.fd, -1);
+
+      showln(reader.handle);
+      showln(reader.read(4).len);
+      f.close();
+    }
+    Result::Fail(_) => { showln("open-r failed"); }
+  }
+
+  remove_file(path);
+
+  showln("DONE");
+}
+
+-- EXPECTED OUTPUT:
+-- negative read refused
+-- hello
+-- 0
+-- 0
+-- DONE

@@ -48,7 +48,7 @@ fun main() {
   -- Parse error surfaces as handle 0; kind() over an
   -- invalid handle returns 0 (KIND_NULL fallback).
   imu bad: Json = Json::parse("{not json");
-  imu bad_h: int = bad.handle;
+  imu bad_h: s64 = bad.handle;
   check@eq(bad_h, 0);
   showln("bad: {bad_h}");
 

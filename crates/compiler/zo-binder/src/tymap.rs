@@ -34,6 +34,9 @@ fn map_named(name: &str) -> Option<ZoTy> {
     "f32" => "float",
     "f64" => "f64",
     "bool" => "bool",
+    // The `(ptr, len)` byte slice of `zo-c-abi`, mirrored by
+    // `CBytes` in `core/c.zo`.
+    "CBytes" => "CBytes",
     _ => return None,
   }))
 }

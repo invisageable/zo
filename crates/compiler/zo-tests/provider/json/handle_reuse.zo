@@ -1,0 +1,50 @@
+-- tests-run-pass: a freed handle is retired. Its slot goes to
+-- the next document, and the old handle reads nothing from it.
+-- A number past 32 bits reads whole through `as_s64`.
+-- @cmd — zo run handle_reuse.zo
+
+load core::json::*;
+
+fun main() {
+  imu old: Json = Json::parse("41");
+  imu old_handle: s64 = old.handle;
+
+  old.free();
+
+  imu fresh: Json = Json::parse("42");
+  imu stale: Json = Json { handle = old_handle };
+
+  check(fresh.handle != old_handle);
+  check@eq(stale.as_int(), 0);
+  check@eq(fresh.as_int(), 42);
+
+  fresh.free();
+
+  mut last: s64 = 0;
+
+  for round := 0..1000 {
+    imu doc: Json = Json::parse("[1, 2, 3]");
+
+    last = doc.handle;
+    doc.free();
+  }
+
+  check(last > 0);
+
+  imu wide: Json = Json::parse("5000000000");
+
+  showln(wide.as_s64());
+
+  imu built: Json = Json::from_s64(wide.as_s64());
+
+  showln(built.to_str());
+
+  wide.free();
+  built.free();
+  showln("DONE");
+}
+
+-- EXPECTED OUTPUT:
+-- 5000000000
+-- 5000000000
+-- DONE

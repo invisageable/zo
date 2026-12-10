@@ -1,6 +1,6 @@
 -! JSON support via libzo_provider_json (serde_json shim).
 -!
--! @note — `Json` holds an opaque `int` handle into the
+-! @note — `Json` holds an opaque `s64` handle into the
 -! Rust shim. `0` is the failure sentinel — check via
 -! `is_valid` before calling any other method.
 
@@ -15,75 +15,75 @@ load core::c::(CBytes, CStr);
 -* ffi surface — bridge to libzo_provider_json. *-
 
 -! Parse a NUL-terminated C string into a fresh JSON root.
-pub ffi zo_json_parse_str(ptr: CStr) -> int;
+pub ffi zo_json_parse_str(ptr: CStr) -> s64;
 
 -! Drop a handle and its underlying root.
-pub ffi zo_json_free(handle: int);
+pub ffi zo_json_free(handle: s64);
 
 -! Kind discriminator (0..5: null, bool, number, string,
 -! array, object).
-pub ffi zo_json_kind(handle: int) -> int;
+pub ffi zo_json_kind(handle: s64) -> int;
 
 -! Read a JSON boolean as 1/0; `0` for non-bool kinds.
-pub ffi zo_json_as_bool(handle: int) -> int;
+pub ffi zo_json_as_bool(handle: s64) -> int;
 
--! Read a JSON number as int.
-pub ffi zo_json_as_i64(handle: int) -> int;
+-! Read a JSON number as a 64-bit integer.
+pub ffi zo_json_as_i64(handle: s64) -> s64;
 
 -! Read a JSON number as float.
-pub ffi zo_json_as_f64(handle: int) -> float;
+pub ffi zo_json_as_f64(handle: s64) -> float;
 
 -! `1` if the underlying number's serde representation is
 -! integral; `0` otherwise.
-pub ffi zo_json_is_int(handle: int) -> int;
+pub ffi zo_json_is_int(handle: s64) -> int;
 
 -! Array length or object key count.
-pub ffi zo_json_len(handle: int) -> int;
+pub ffi zo_json_len(handle: s64) -> int;
 
 -! Object field lookup.
-pub ffi zo_json_get(handle: int, key: CStr) -> int;
+pub ffi zo_json_get(handle: s64, key: CStr) -> s64;
 
 -! Array index lookup.
-pub ffi zo_json_get_at(handle: int, idx: int) -> int;
+pub ffi zo_json_get_at(handle: s64, idx: int) -> s64;
 
 -! Serialize as compact JSON; bytes staged in scratch.
-pub ffi zo_json_to_str(handle: int) -> CBytes;
+pub ffi zo_json_to_str(handle: s64) -> CBytes;
 
 -! Read a JSON string's content (unquoted).
-pub ffi zo_json_as_str(handle: int) -> CBytes;
+pub ffi zo_json_as_str(handle: s64) -> CBytes;
 
 -! Object key count.
-pub ffi zo_json_keys_len(handle: int) -> int;
+pub ffi zo_json_keys_len(handle: s64) -> int;
 
 -! i-th object key (insertion order).
-pub ffi zo_json_key_at(handle: int, index: int) -> CBytes;
+pub ffi zo_json_key_at(handle: s64, index: int) -> CBytes;
 
 -! Most recent parse error message on this thread.
 pub ffi zo_json_last_error() -> CBytes;
 
 -- Builders.
 
-pub ffi zo_json_null() -> int;
-pub ffi zo_json_from_bool(value: int) -> int;
-pub ffi zo_json_from_int(value: int) -> int;
-pub ffi zo_json_from_f64(value: float) -> int;
-pub ffi zo_json_from_str(ptr: CStr) -> int;
-pub ffi zo_json_array() -> int;
-pub ffi zo_json_object() -> int;
+pub ffi zo_json_null() -> s64;
+pub ffi zo_json_from_bool(value: int) -> s64;
+pub ffi zo_json_from_int(value: s64) -> s64;
+pub ffi zo_json_from_f64(value: float) -> s64;
+pub ffi zo_json_from_str(ptr: CStr) -> s64;
+pub ffi zo_json_array() -> s64;
+pub ffi zo_json_object() -> s64;
 
 -! Append `clone(val)` to `self` (must be an array).
-pub ffi zo_json_push(self_h: int, value_h: int) -> int;
+pub ffi zo_json_push(self_h: s64, value_h: s64) -> int;
 
 -! Insert (or overwrite) `key → clone(val)` in `self`.
-pub ffi zo_json_set(self_h: int, key: CStr, value_h: int) -> int;
+pub ffi zo_json_set(self_h: s64, key: CStr, value_h: s64) -> int;
 
 -! Serialize as compact JSON and write to `path`.
-pub ffi zo_json_write(handle: int, path: CStr) -> int;
+pub ffi zo_json_write(handle: s64, path: CStr) -> int;
 
 
 -* user-facing API. *-
 
-pub struct Json { handle: int }
+pub struct Json { handle: s64 }
 
 apply Json {
   -! Parse `source` as JSON.
@@ -114,7 +114,14 @@ apply Json {
     zo_json_as_bool(self.handle) != 0
   }
 
+  -! Read a number as an `int`. A number past 32 bits wraps;
+  -! read it with `as_s64`.
   pub fun as_int(self) -> int {
+    zo_json_as_i64(self.handle) as int
+  }
+
+  -! Read a number as an `s64`.
+  pub fun as_s64(self) -> s64 {
     zo_json_as_i64(self.handle)
   }
 
@@ -197,6 +204,11 @@ apply Json {
 
   -! Fresh integer-number value.
   pub fun from_int(value: int) -> Self {
+    Self { handle = zo_json_from_int(value as s64) }
+  }
+
+  -! Fresh integer-number value from an `s64`.
+  pub fun from_s64(value: s64) -> Self {
     Self { handle = zo_json_from_int(value) }
   }
 

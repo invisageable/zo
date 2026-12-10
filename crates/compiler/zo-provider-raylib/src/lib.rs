@@ -2,7 +2,13 @@
 //! `Texture2D` / `Image` by value, and zo can't build
 //! C-packed structs. This shim builds them and forwards.
 
+#[cfg(test)]
+mod tests;
+
+use zo_c_abi::HandleTable;
+
 use std::os::raw::{c_char, c_int, c_void};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 // ===== raylib C structs (native, packed) =====
 
@@ -58,13 +64,18 @@ struct Image {
 
 /// raylib `Texture2D` — GPU texture handle + geometry.
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct Texture2D {
-  id: u32,
-  width: c_int,
-  height: c_int,
-  mipmaps: c_int,
-  format: c_int,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Texture2D {
+  /// OpenGL texture id.
+  pub(crate) id: u32,
+  /// Width in pixels.
+  pub(crate) width: c_int,
+  /// Height in pixels.
+  pub(crate) height: c_int,
+  /// Mipmap levels.
+  pub(crate) mipmaps: c_int,
+  /// Pixel format.
+  pub(crate) format: c_int,
 }
 
 /// `PixelFormat::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8`.
@@ -423,91 +434,177 @@ pub extern "C" fn zo_raylib_draw_grid(slices: i64, spacing: f32) {
 // ===== Textures =====
 //
 // `Texture2D` / `Image` are packed C structs zo can't pass by
-// value, so the shim builds them and hands zo an opaque `i64`
-// handle (a boxed `Texture2D`). `0` is never a valid handle.
+// value, so the shim builds them and hands zo a handle from
+// `TEXTURES`. A raw pointer in its place made a second unload a
+// double free and let any integer be read as a texture.
+
+/// Bytes per RGBA pixel.
+const RGBA_BYTES: usize = 4;
+/// Status returned to zo when a call did its work.
+const STATUS_OK: i64 = 0;
+/// Status returned to zo when a handle or a buffer is refused.
+const STATUS_ERROR: i64 = 1;
+
+/// Every texture a zo program has loaded and not unloaded.
+static TEXTURES: Mutex<HandleTable<Texture2D>> = Mutex::new(HandleTable::new());
+
+/// The registry, usable after a panic in another thread: the
+/// table holds plain values and no operation leaves it half
+/// written.
+fn textures() -> MutexGuard<'static, HandleTable<Texture2D>> {
+  TEXTURES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Size of a texture as raylib takes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TextureSize {
+  /// Width in pixels.
+  pub(crate) width: c_int,
+  /// Height in pixels.
+  pub(crate) height: c_int,
+}
+
+impl TextureSize {
+  /// The size for a `width` by `height` image, or `None` when a
+  /// side is not positive or does not fit raylib's `int`.
+  pub(crate) fn new(width: i64, height: i64) -> Option<Self> {
+    let width = c_int::try_from(width).ok().filter(|side| *side > 0)?;
+    let height = c_int::try_from(height).ok().filter(|side| *side > 0)?;
+
+    Some(Self { width, height })
+  }
+
+  /// Bytes of an RGBA buffer of this size, or `None` when the
+  /// count overflows.
+  pub(crate) fn rgba_len(self) -> Option<usize> {
+    usize::try_from(self.width)
+      .ok()?
+      .checked_mul(usize::try_from(self.height).ok()?)?
+      .checked_mul(RGBA_BYTES)
+  }
+
+  /// Whether a buffer of `len` bytes holds every pixel. raylib
+  /// reads the whole image, so a shorter buffer would be read
+  /// past its end.
+  pub(crate) fn fits_in(self, len: i64) -> bool {
+    let Ok(len) = usize::try_from(len) else {
+      return false;
+    };
+
+    self.rgba_len().is_some_and(|needed| needed <= len)
+  }
+}
+
+/// Store a loaded texture and return its handle.
+pub(crate) fn register_texture(texture: Texture2D) -> i64 {
+  textures().insert(texture)
+}
+
+/// The texture `handle` names, if it is loaded.
+pub(crate) fn texture_of(handle: i64) -> Option<Texture2D> {
+  textures().get(handle).copied()
+}
+
+/// Take the texture `handle` names out of the registry. `None`
+/// for a handle that was never given or is already unloaded.
+pub(crate) fn take_texture(handle: i64) -> Option<Texture2D> {
+  textures().remove(handle)
+}
 
 /// Upload a `width * height` RGBA buffer (R,G,B,A) to the GPU
-/// and return a texture handle.
+/// and return a texture handle. `0` when the size is not
+/// positive or `len` is shorter than the image.
 ///
 /// # Safety
 ///
-/// `pixels` must be a live buffer of `width * height * 4`
-/// bytes.
+/// `pixels` must be a live buffer of `len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zo_raylib_load_texture(
   pixels: *const c_void,
+  len: i64,
   width: i64,
   height: i64,
 ) -> i64 {
+  let Some(size) = TextureSize::new(width, height) else {
+    return 0;
+  };
+
+  if pixels.is_null() || !size.fits_in(len) {
+    return 0;
+  }
+
   let image = Image {
     data: pixels as *mut c_void,
-    width: width as c_int,
-    height: height as c_int,
+    width: size.width,
+    height: size.height,
     mipmaps: 1,
     format: PIXELFORMAT_UNCOMPRESSED_R8G8B8A8,
   };
 
-  // SAFETY: `image` mirrors raylib's layout; `pixels` is the
-  // caller's live buffer, which raylib copies to the GPU.
+  // SAFETY: `image` mirrors raylib's layout; `pixels` holds the
+  // whole image, which raylib copies to the GPU.
   let texture = unsafe { LoadTextureFromImage(image) };
 
-  Box::into_raw(Box::new(texture)) as i64
+  register_texture(texture)
 }
 
-/// Re-upload fresh pixels into an existing texture.
+/// Re-upload fresh pixels into an existing texture. Returns `0`
+/// on success, `1` when `handle` is not a loaded texture or
+/// `len` is shorter than the texture.
 ///
 /// # Safety
 ///
-/// `handle` must come from `zo_raylib_load_texture` and not be
-/// unloaded; `pixels` must match the texture's dimensions.
+/// `pixels` must be a live buffer of `len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zo_raylib_update_texture(
   handle: i64,
   pixels: *const c_void,
-) {
-  if handle == 0 {
-    return;
+  len: i64,
+) -> i64 {
+  let Some(texture) = texture_of(handle) else {
+    return STATUS_ERROR;
+  };
+
+  let size = TextureSize {
+    width: texture.width,
+    height: texture.height,
+  };
+
+  if pixels.is_null() || !size.fits_in(len) {
+    return STATUS_ERROR;
   }
 
-  // SAFETY: caller contract — a live boxed `Texture2D`.
-  let texture = unsafe { &*(handle as *const Texture2D) };
+  // SAFETY: `texture` is loaded and `pixels` holds every pixel
+  // raylib reads.
+  unsafe { UpdateTexture(texture, pixels) };
 
-  // SAFETY: same; `pixels` is the caller's live buffer.
-  unsafe { UpdateTexture(*texture, pixels) };
+  STATUS_OK
 }
 
-/// Draw the texture with its top-left at `(x, y)`.
-///
-/// # Safety
-///
-/// `handle` must come from `zo_raylib_load_texture` and not be
-/// unloaded.
+/// Draw the texture with its top-left at `(x, y)`. A handle that
+/// is not a loaded texture draws nothing.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn zo_raylib_draw_texture(handle: i64, x: i64, y: i64) {
-  if handle == 0 {
+pub extern "C" fn zo_raylib_draw_texture(handle: i64, x: i64, y: i64) {
+  let Some(texture) = texture_of(handle) else {
     return;
-  }
+  };
 
-  // SAFETY: caller contract — a live boxed `Texture2D`.
-  let texture = unsafe { &*(handle as *const Texture2D) };
-
-  unsafe { DrawTexture(*texture, x as c_int, y as c_int, WHITE) };
+  // SAFETY: `texture` is loaded.
+  unsafe { DrawTexture(texture, x as c_int, y as c_int, WHITE) };
 }
 
-/// Free the GPU texture and reclaim the handle's box.
-///
-/// # Safety
-///
-/// `handle` must come from `zo_raylib_load_texture` and be
-/// unloaded exactly once.
+/// Free the GPU texture and retire its handle. Returns `0` on
+/// success, `1` when `handle` is not a loaded texture, which
+/// includes a second unload.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn zo_raylib_unload_texture(handle: i64) {
-  if handle == 0 {
-    return;
-  }
+pub extern "C" fn zo_raylib_unload_texture(handle: i64) -> i64 {
+  let Some(texture) = take_texture(handle) else {
+    return STATUS_ERROR;
+  };
 
-  // SAFETY: caller contract — reclaim ownership, release GPU.
-  let texture = unsafe { Box::from_raw(handle as *mut Texture2D) };
+  // SAFETY: the registry gave up `texture`, so no other call
+  // can reach it.
+  unsafe { UnloadTexture(texture) };
 
-  unsafe { UnloadTexture(*texture) };
+  STATUS_OK
 }

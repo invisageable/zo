@@ -61,6 +61,11 @@ fn maps_other_pointers_to_s64() {
 }
 
 #[test]
+fn maps_the_shared_byte_slice() {
+  assert_eq!(map_ty(&path("CBytes"), "f").unwrap(), ZoTy::Named("CBytes"),);
+}
+
+#[test]
 fn rejects_unknown_path_with_spelling() {
   let error = map_ty(&path("String"), "do_thing").unwrap_err();
 

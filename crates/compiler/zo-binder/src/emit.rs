@@ -25,7 +25,7 @@ impl Emitter {
   pub fn render(mut self, bindings: &Bindings) -> String {
     self.header(&bindings.lib);
 
-    if uses_cstr(bindings) {
+    if uses_c_types(bindings) {
       self.out.str("load core::c::*;");
       self.out.newline();
       self.out.newline();
@@ -205,21 +205,22 @@ impl Default for Emitter {
   }
 }
 
-/// True when any binding references `CStr` (needs `core::c`).
-fn uses_cstr(bindings: &Bindings) -> bool {
+/// True when any binding references a type of `core::c`.
+fn uses_c_types(bindings: &Bindings) -> bool {
   let in_functions = bindings.functions.iter().any(|function| {
-    is_cstr(&function.ret)
-      || function.params.iter().any(|param| is_cstr(&param.ty))
+    is_c_type(&function.ret)
+      || function.params.iter().any(|param| is_c_type(&param.ty))
   });
   let in_structs = bindings
     .structs
     .iter()
-    .any(|item| item.fields.iter().any(|field| is_cstr(&field.ty)));
+    .any(|item| item.fields.iter().any(|field| is_c_type(&field.ty)));
 
   in_functions || in_structs
 }
 
-/// True when `ty` is the `CStr` C-string type.
-fn is_cstr(ty: &ZoTy) -> bool {
-  matches!(ty, ZoTy::Named("CStr"))
+/// True when `ty` is declared in `core::c`: the `CStr` C string
+/// or the `CBytes` byte slice.
+fn is_c_type(ty: &ZoTy) -> bool {
+  matches!(ty, ZoTy::Named("CStr" | "CBytes"))
 }

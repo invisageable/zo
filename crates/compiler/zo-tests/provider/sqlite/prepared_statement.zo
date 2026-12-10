@@ -1,0 +1,71 @@
+load provider::sqlite::*;
+
+-- sqlite — a value reaches SQL through a bound parameter. A name
+-- that holds a quote and a `DROP TABLE` stays a name, and `exec`
+-- refuses two statements in one call.
+-- @cmd — zo build prepared_statement.zo && ./prepared_statement
+
+fun main() {
+  imu db: Database = Database::open(":memory:");
+
+  db.exec("CREATE TABLE scores (player TEXT, score INTEGER, ratio REAL)");
+
+  imu hostile: str = "x'); DROP TABLE scores; --";
+  imu wide: s64 = 5000000000;
+  imu insert: Statement = db.prepare("INSERT INTO scores VALUES (?, ?, ?)");
+
+  check(insert.is_valid());
+
+  insert.bind_str(1, hostile);
+  insert.bind_int(2, wide);
+  insert.bind_float(3, 0.5);
+  insert.step();
+  insert.reset();
+
+  insert.bind_str(1, "bob");
+  insert.bind_int(2, 17);
+  insert.bind_null(3);
+  insert.step();
+  insert.finalize();
+
+  imu stacked: int = db.exec("DELETE FROM scores; DROP TABLE scores");
+  imu stacked_failed: bool = stacked != 0;
+
+  showln("stacked exec failed: {stacked_failed}");
+
+  imu rows: Statement = db.prepare(
+    "SELECT player, score, ratio FROM scores ORDER BY score DESC",
+  );
+
+  while rows.step() {
+    imu player: str = rows.column_str(0);
+    imu score: s64 = rows.column_int(1);
+
+    if rows.column_is_null(2) {
+      showln("{player} | {score} | null");
+    } else {
+      imu ratio: float = rows.column_float(2);
+
+      showln("{player} | {score} | {ratio}");
+    }
+  }
+
+  rows.finalize();
+
+  imu refused: Statement = db.prepare("SELECT 1; SELECT 2");
+
+  imu refused_valid: bool = refused.is_valid();
+  imu players: int = db.query_int("SELECT COUNT(*) FROM scores");
+
+  showln("stacked prepare valid: {refused_valid}");
+  showln("players: {players}");
+
+  db.close();
+}
+
+-- EXPECTED OUTPUT:
+-- stacked exec failed: true
+-- x'); DROP TABLE scores; -- | 5000000000 | 0.5
+-- bob | 17 | null
+-- stacked prepare valid: false
+-- players: 2

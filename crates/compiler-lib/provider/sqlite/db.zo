@@ -1,14 +1,105 @@
--! sqlite::db — user-facing `Database` type on top of the FFI bridge.
+-! sqlite::db — user-facing `Database` and `Statement` types on top of
+-! the FFI bridge.
 -!
--! `Database` holds an opaque `int` handle into the Rust shim
+-! Both hold an opaque `s64` handle into the Rust shim
 -! (`crates/compiler/zo-provider-sqlite`).
+-!
+-! Put a value in SQL with a parameter, not with string interpolation:
+-!
+-!   imu insert: Statement = db.prepare("INSERT INTO users VALUES (?)");
+-!
+-!   insert.bind_str(1, name);
+-!   insert.step();
+-!   insert.finalize();
+-!
+-! A bound value is never read as SQL, whatever it contains.
 
 load core::c::*;
 load provider::sqlite::api::*;
 
 
+-! Represents a prepared statement.
+pub struct Statement { handle: s64 }
+
+apply Statement {
+  -! True when the statement compiled.
+  pub fun is_valid(self) -> bool {
+    self.handle != 0
+  }
+
+  -! Bind an integer to the parameter at `index`, from 1.
+  -!
+  -! @returns — 0 on success, non-zero on failure.
+  pub fun bind_int(self, index: int, value: s64) -> int {
+    zo_sqlite_bind_int(self.handle, index, value)
+  }
+
+  -! Bind a float to the parameter at `index`, from 1.
+  -!
+  -! @returns — 0 on success, non-zero on failure.
+  pub fun bind_float(self, index: int, value: float) -> int {
+    zo_sqlite_bind_float(self.handle, index, value)
+  }
+
+  -! Bind text to the parameter at `index`, from 1.
+  -!
+  -! @returns — 0 on success, non-zero on failure.
+  pub fun bind_str(self, index: int, value: str) -> int {
+    zo_sqlite_bind_str(self.handle, index, CStr::new(value))
+  }
+
+  -! Bind NULL to the parameter at `index`, from 1.
+  -!
+  -! @returns — 0 on success, non-zero on failure.
+  pub fun bind_null(self, index: int) -> int {
+    zo_sqlite_bind_null(self.handle, index)
+  }
+
+  -! Run the statement to its next row or to its end.
+  -!
+  -! @returns — true when a row is ready to read.
+  pub fun step(self) -> bool {
+    zo_sqlite_step(self.handle) == 1
+  }
+
+  -! Rewind the statement and drop its bindings, ready to bind and step
+  -! again.
+  -!
+  -! @returns — 0 on success, non-zero on failure.
+  pub fun reset(self) -> int {
+    zo_sqlite_reset(self.handle)
+  }
+
+  -! The column at `index`, from 0, of the current row as an integer.
+  pub fun column_int(self, index: int) -> s64 {
+    zo_sqlite_column_int(self.handle, index)
+  }
+
+  -! The column at `index`, from 0, of the current row as a float.
+  pub fun column_float(self, index: int) -> float {
+    zo_sqlite_column_float(self.handle, index)
+  }
+
+  -! The column at `index`, from 0, of the current row as text. Empty
+  -! for NULL.
+  pub fun column_str(self, index: int) -> str {
+    zo_sqlite_column_str(self.handle, index).to_str()
+  }
+
+  -! True when the column at `index`, from 0, of the current row is NULL.
+  pub fun column_is_null(self, index: int) -> bool {
+    zo_sqlite_column_is_null(self.handle, index) != 0
+  }
+
+  -! Finalize the statement.
+  pub fun finalize(own self) {
+    zo_sqlite_finalize(self.handle);
+  }
+}
+
+
 -! Represents a database connection.
-pub struct Database { handle: int }
+pub struct Database { handle: s64 }
 
 apply Database {
   -! Open a read-write connection to a new or existing database.
@@ -19,15 +110,23 @@ apply Database {
     Self { handle = zo_sqlite_open(CStr::new(path)) }
   }
 
-  -! Close the database connection.
+  -! True when the database opened.
+  pub fun is_valid(self) -> bool {
+    self.handle != 0
+  }
+
+  -! Close the database connection and finalize its statements.
   pub fun close(own self) {
     zo_sqlite_close(self.handle);
   }
 
-  -! Execute a statement without processing the resulting rows if any.
+  -! Execute one statement without processing the resulting rows if any.
   -!
-  -! @param sql — The SQL query.
+  -! @param sql — The SQL statement.
   -! @returns — 0 on success, non-zero on failure.
+  -!
+  -! @note — SQL that holds more than one statement fails and runs
+  -! nothing.
   pub fun exec(self, sql: str) -> int {
     zo_sqlite_exec(self.handle, CStr::new(sql))
   }
@@ -37,5 +136,13 @@ apply Database {
   -! query has no rows or fails.
   pub fun query_int(self, sql: str) -> int {
     zo_sqlite_query_int(self.handle, CStr::new(sql))
+  }
+
+  -! Compile one statement. `?` marks a parameter to bind.
+  -!
+  -! @param sql — The SQL statement.
+  -! @returns — The statement; check it with `is_valid`.
+  pub fun prepare(self, sql: str) -> Statement {
+    Statement { handle = zo_sqlite_prepare(self.handle, CStr::new(sql)) }
   }
 }

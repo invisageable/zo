@@ -77,7 +77,12 @@ fun main() {
 
   raylib::set_target_fps(60);
 
-  imu texture := raylib::load_texture(buffer, SCREEN_WIDTH, SCREEN_HEIGHT);
+  imu texture := raylib::load_texture(
+    buffer,
+    SCREEN_WIDTH * SCREEN_HEIGHT * 4,
+    SCREEN_WIDTH,
+    SCREEN_HEIGHT,
+  );
 
   loop {
     if raylib::window_should_close() { break }

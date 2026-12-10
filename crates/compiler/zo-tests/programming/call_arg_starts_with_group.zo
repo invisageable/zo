@@ -1,0 +1,24 @@
+-- tests-run-pass: a parenthesized group may open a call's first
+-- argument. The group is part of the argument, not the call.
+-- @cmd — zo run call_arg_starts_with_group.zo
+
+fun id_int(x: int) -> int { x }
+
+fun add(a: int, b: int) -> int { a + b }
+
+fun main() {
+  imu a: int = id_int(10);
+
+  showln((a / 3) * 3);
+  showln((a + 1));
+  showln(id_int((a + 2) * 2));
+  showln(add((a - 4) * 2, (a + 5)));
+  showln(((a)) + 1);
+}
+
+-- EXPECTED OUTPUT:
+-- 9
+-- 11
+-- 24
+-- 27
+-- 11

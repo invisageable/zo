@@ -6,6 +6,12 @@
 //! string-returning FFI the zo side consumes via
 //! `CBytes::to_str()` on `core/c.zo`.
 
+mod handle;
+#[cfg(test)]
+mod tests;
+
+pub use handle::HandleTable;
+
 use std::cell::RefCell;
 use std::os::raw::c_char;
 use std::thread::LocalKey;

@@ -84,15 +84,15 @@ pub unsafe extern "C-unwind" fn zo_file_write(
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn zo_file_seek(
   fd: i32,
-  offset: i32,
+  offset: i64,
   whence: i32,
-) -> i32 {
-  let pos = unsafe { libc::lseek(fd, offset as libc::off_t, whence) };
+) -> i64 {
+  let pos = unsafe { libc::lseek(fd, offset, whence) };
 
   if pos < 0 {
-    -(last_errno() as i32)
+    -i64::from(last_errno())
   } else {
-    pos as i32
+    pos
   }
 }
 
@@ -103,14 +103,14 @@ pub unsafe extern "C-unwind" fn zo_file_seek(
 ///
 /// `path` must be a NUL-terminated C string pointer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn zo_file_stat_size(path: *const u8) -> i32 {
+pub unsafe extern "C-unwind" fn zo_file_stat_size(path: *const u8) -> i64 {
   let mut st: libc::stat = unsafe { std::mem::zeroed() };
   let result = unsafe { libc::stat(path.cast(), &mut st) };
 
   if result < 0 {
-    -(last_errno() as i32)
+    -i64::from(last_errno())
   } else {
-    st.st_size as i32
+    st.st_size
   }
 }
 
@@ -178,8 +178,8 @@ pub unsafe extern "C-unwind" fn zo_file_rename(
 /// scratch buffer, reads up to `max_len` bytes, then
 /// copies the populated portion into a heap zo `str`.
 ///
-/// Returns the zo `str` pointer in the low 64 bits and
-/// a negative errno as a separate return value on failure.
+/// Returns an empty zo `str` at end of file, on a read error
+/// and for a negative `max_len`.
 ///
 /// # Safety
 ///
@@ -189,15 +189,20 @@ pub unsafe extern "C-unwind" fn zo_file_read_str(
   fd: i32,
   max_len: i32,
 ) -> *const u8 {
-  let max_len = max_len as usize;
+  // A negative length cast to `usize` asks for exabytes.
+  let Ok(max_len) = usize::try_from(max_len) else {
+    return alloc_str(&[]);
+  };
+
   let mut buf = vec![0u8; max_len];
   let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), max_len) };
 
-  if n < 0 {
-    return std::ptr::null();
+  // The zo side reads the length of what comes back, so a
+  // failure is an empty `str`, never null.
+  match usize::try_from(n) {
+    Ok(n) => alloc_str(&buf[..n]),
+    Err(_) => alloc_str(&[]),
   }
-
-  alloc_str(&buf[..n as usize])
 }
 
 /// Write zo `str` payload to `fd`. Skips the 8-byte
@@ -319,7 +324,7 @@ mod tests {
 
       let size = zo_file_stat_size(path.as_ptr().cast());
 
-      assert_eq!(size, data.len() as i32);
+      assert_eq!(size, data.len() as i64);
 
       libc::unlink(path.as_ptr().cast());
     }
@@ -352,6 +357,60 @@ mod tests {
 
       assert!(fd < 0, "expected negative errno, got {fd}");
       assert_eq!(fd, -libc::ENOENT);
+    }
+  }
+
+  #[test]
+  fn a_negative_read_length_reads_nothing() {
+    let path = tmp_path("negative_read");
+
+    unsafe {
+      let fd = zo_file_open(
+        path.as_ptr().cast(),
+        libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC,
+        0o644,
+      );
+
+      assert!(fd >= 0);
+      assert_eq!(zo_file_write(fd, b"hello".as_ptr(), 5), 5);
+      assert_eq!(zo_file_seek(fd, 0, libc::SEEK_SET), 0);
+
+      let refused = zo_file_read_str(fd, -1);
+
+      assert_eq!(refused.cast::<u64>().read_unaligned(), 0, "an empty str");
+
+      let read = zo_file_read_str(fd, 5);
+
+      assert_eq!(read.cast::<u64>().read_unaligned(), 5);
+      assert_eq!(zo_file_close(fd), 0);
+
+      libc::unlink(path.as_ptr().cast());
+    }
+  }
+
+  #[test]
+  fn a_size_past_two_gibibytes_is_not_truncated() {
+    const PAST_INT: i64 = (1 << 31) + 4096;
+
+    let path = tmp_path("sparse");
+
+    unsafe {
+      let fd = zo_file_open(
+        path.as_ptr().cast(),
+        libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC,
+        0o644,
+      );
+
+      assert!(fd >= 0);
+
+      // A sparse file: the size is set, no block is written.
+      assert_eq!(libc::ftruncate(fd, PAST_INT), 0);
+      assert_eq!(zo_file_stat_size(path.as_ptr().cast()), PAST_INT);
+      assert_eq!(zo_file_seek(fd, PAST_INT, libc::SEEK_SET), PAST_INT);
+      assert_eq!(zo_file_seek(fd, 0, libc::SEEK_END), PAST_INT);
+      assert_eq!(zo_file_close(fd), 0);
+
+      libc::unlink(path.as_ptr().cast());
     }
   }
 }

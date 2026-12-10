@@ -16,7 +16,7 @@ fun main() {
   -- Malformed object: `{not json` — serde reports "key
   -- must be a string at line 1 column 2".
   imu bad: Json = Json::parse("{not json");
-  imu bad_h: int = bad.handle;
+  imu bad_h: s64 = bad.handle;
   check@eq(bad_h, 0);
 
   imu err: str = Json::last_error();
@@ -24,7 +24,7 @@ fun main() {
 
   -- A successful parse clears the error slot.
   imu ok: Json = Json::parse("42");
-  imu ok_h: int = ok.handle;
+  imu ok_h: s64 = ok.handle;
   -- Just confirm we got a positive handle without
   -- coupling the test to its exact value.
   check(ok_h > 0);
@@ -35,7 +35,7 @@ fun main() {
 
   -- A second failure overwrites the previous message.
   imu bad2: Json = Json::parse("[1, 2");
-  imu bad2_h: int = bad2.handle;
+  imu bad2_h: s64 = bad2.handle;
   check@eq(bad2_h, 0);
 
   imu err2: str = Json::last_error();

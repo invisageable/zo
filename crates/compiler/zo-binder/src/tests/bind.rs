@@ -87,4 +87,10 @@ fn binds_the_real_sqlite_shim() {
   assert!(
     out.contains("pub ffi zo_sqlite_query_int(handle: s64, sql: CStr) -> s64;")
   );
+  assert!(
+    out.contains("pub ffi zo_sqlite_prepare(handle: s64, sql: CStr) -> s64;")
+  );
+  assert!(out.contains(
+    "pub ffi zo_sqlite_column_str(statement: s64, index: s64) -> CBytes;"
+  ));
 }

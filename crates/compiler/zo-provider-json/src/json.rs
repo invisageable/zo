@@ -4,9 +4,12 @@
 //! and serialize JSON without an in-language sum type or
 //! recursive tree representation.
 //!
-//! Handle protocol (Decision 8 of `PLAN_PROVIDER_JSON.md`):
-//! every user-visible handle is a 1-based `i64` index into
-//! `HANDLES`. Each handle carries `(root, path)` so sub-
+//! Handle protocol: every user-visible handle is an `i64`
+//! from a [`HandleTable`]. Freeing a handle frees its slot for
+//! reuse and retires the handle, so a program that parses in a
+//! loop does not grow the registry and a handle kept after
+//! `free` never reads a later document.
+//! Each handle carries `(root, path)` so sub-
 //! value access appends one `Step` per `.get()` /
 //! `.get_at()` call instead of cloning a `serde_json::Value`
 //! subtree. `0` is the failure sentinel — parse error,
@@ -17,7 +20,7 @@
 //! point at `obj`'s root). The root drops when the last
 //! handle referencing it is freed.
 
-use zo_c_abi::{CBytes, stage_cbytes};
+use zo_c_abi::{CBytes, HandleTable, stage_cbytes};
 
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -93,12 +96,13 @@ enum Step {
   Idx(u32),
 }
 
-/// User-facing handle payload. `root` indexes into `ROOTS`;
-/// `path` is empty for the root handle returned by parse
-/// and grows by one `Step` per traversal call.
+/// User-facing handle payload. `root` is the root's handle in
+/// `Registry::roots`; `path` is empty for the root handle
+/// returned by parse and grows by one `Step` per traversal
+/// call.
 #[derive(Clone, Debug)]
 struct Handle {
-  root: u32,
+  root: i64,
   path: StepPath,
 }
 
@@ -109,12 +113,21 @@ struct Handle {
 /// get wrong.
 #[derive(Default)]
 struct Registry {
-  roots: Vec<Option<RootSlot>>,
-  handles: Vec<Option<Handle>>,
+  roots: HandleTable<RootSlot>,
+  handles: HandleTable<Handle>,
 }
 
 static REGISTRY: LazyLock<Mutex<Registry>> =
   LazyLock::new(|| Mutex::new(Registry::default()));
+
+/// Number of root slots and handle slots the registry has
+/// allocated, in use or free.
+#[cfg(test)]
+pub(crate) fn registry_slot_counts() -> (usize, usize) {
+  let reg = REGISTRY.lock().unwrap();
+
+  (reg.roots.slot_count(), reg.handles.slot_count())
+}
 
 /// zo-side `int` is i64, matching the AAPCS GP register.
 type ZoHandle = i64;
@@ -129,24 +142,22 @@ const KIND_STRING: ZoHandle = 3;
 const KIND_ARRAY: ZoHandle = 4;
 const KIND_OBJECT: ZoHandle = 5;
 
-/// Allocate a fresh handle row pointing at `root` with the
-/// supplied `path`. Increments the root's refcount so the
-/// shared parse tree survives until every handle drops.
-/// Returns the slot index + 1 (zo's 1-based handle).
+/// Allocate a handle pointing at `root` with the supplied
+/// `path`. Increments the root's refcount so the shared parse
+/// tree survives until every handle drops. `0` when the root is
+/// gone.
 fn alloc_handle(
-  roots: &mut [Option<RootSlot>],
-  handles: &mut Vec<Option<Handle>>,
-  root: u32,
+  roots: &mut HandleTable<RootSlot>,
+  handles: &mut HandleTable<Handle>,
+  root: i64,
   path: StepPath,
 ) -> ZoHandle {
-  if let Some(Some(slot)) = roots.get_mut(root as usize) {
-    slot.refcount += 1;
-  } else {
+  let Some(slot) = roots.get_mut(root) else {
     return 0;
-  }
+  };
 
-  handles.push(Some(Handle { root, path }));
-  handles.len() as ZoHandle
+  slot.refcount += 1;
+  handles.insert(Handle { root, path })
 }
 
 /// Read a NUL-terminated UTF-8 C string from `ptr`. zo
@@ -168,11 +179,11 @@ unsafe fn read_c_str<'a>(ptr: *const c_char) -> Option<&'a str> {
 #[inline]
 fn resolve<'a>(
   handle: ZoHandle,
-  roots: &'a [Option<RootSlot>],
-  handles: &[Option<Handle>],
+  roots: &'a HandleTable<RootSlot>,
+  handles: &HandleTable<Handle>,
 ) -> Option<&'a Value> {
-  let h = handles.get((handle - 1) as usize)?.as_ref()?;
-  let slot = roots.get(h.root as usize)?.as_ref()?;
+  let h = handles.get(handle)?;
+  let slot = roots.get(h.root)?;
   let mut cur = &slot.value;
 
   for step in &h.path {
@@ -192,11 +203,11 @@ fn resolve<'a>(
 #[inline]
 fn resolve_mut<'a>(
   handle: ZoHandle,
-  roots: &'a mut [Option<RootSlot>],
-  handles: &[Option<Handle>],
+  roots: &'a mut HandleTable<RootSlot>,
+  handles: &HandleTable<Handle>,
 ) -> Option<&'a mut Value> {
-  let h = handles.get((handle - 1) as usize)?.as_ref()?;
-  let slot = roots.get_mut(h.root as usize)?.as_mut()?;
+  let h = handles.get(handle)?;
+  let slot = roots.get_mut(h.root)?;
   let mut cur = &mut slot.value;
 
   for step in &h.path {
@@ -218,15 +229,13 @@ fn push_new_root(value: Value) -> ZoHandle {
   let mut reg = REGISTRY.lock().unwrap();
   let Registry { roots, handles } = &mut *reg;
 
-  roots.push(Some(RootSlot {
+  let root = roots.insert(RootSlot {
     value,
     refcount: 0,
     generation: 0,
-  }));
+  });
 
-  let root_idx = (roots.len() - 1) as u32;
-
-  alloc_handle(roots, handles, root_idx, StepPath::new())
+  alloc_handle(roots, handles, root, StepPath::new())
 }
 
 /// `zo_json_parse_str(ptr: int) -> int`. Parse a NUL-
@@ -266,32 +275,26 @@ pub unsafe extern "C" fn zo_json_parse_str(ptr: *const c_char) -> ZoHandle {
 /// `zo_json_free(handle: int)`. Idempotent — freeing a
 /// handle that's already gone (or was never valid) is a
 /// no-op. Decrements the root's refcount and drops the
-/// underlying `Value` when the last reference goes.
-///
-/// Locks ROOTS before HANDLES to match every other FFI
-/// entry point — the inverse order is a latent ABBA the
-/// moment a second thread enters the registry.
+/// underlying `Value` when the last reference goes. Both the
+/// handle's slot and, then, the root's slot go back to their
+/// tables for reuse.
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_json_free(handle: ZoHandle) {
   let mut reg = REGISTRY.lock().unwrap();
   let Registry { roots, handles } = &mut *reg;
 
-  let Some(slot) = handles.get_mut((handle - 1) as usize) else {
+  let Some(h) = handles.remove(handle) else {
     return;
   };
 
-  let Some(h) = slot.take() else {
-    return;
-  };
-
-  let Some(Some(rs)) = roots.get_mut(h.root as usize) else {
+  let Some(rs) = roots.get_mut(h.root) else {
     return;
   };
 
   rs.refcount = rs.refcount.saturating_sub(1);
 
   if rs.refcount == 0 {
-    roots[h.root as usize] = None;
+    roots.remove(h.root);
   }
 }
 
@@ -437,7 +440,10 @@ pub unsafe extern "C" fn zo_json_get(
     return 0;
   }
 
-  let parent = handles[(handle - 1) as usize].as_ref().unwrap();
+  let Some(parent) = handles.get(handle) else {
+    return 0;
+  };
+
   let root = parent.root;
   let mut new_path = parent.path.clone();
 
@@ -467,7 +473,10 @@ pub extern "C" fn zo_json_get_at(handle: ZoHandle, idx: ZoHandle) -> ZoHandle {
     return 0;
   }
 
-  let parent = handles[(handle - 1) as usize].as_ref().unwrap();
+  let Some(parent) = handles.get(handle) else {
+    return 0;
+  };
+
   let root = parent.root;
   let mut new_path = parent.path.clone();
 
@@ -529,10 +538,8 @@ fn fill_keys_cache(handle: ZoHandle) -> usize {
   let handles = &reg.handles;
 
   let root_generation = handles
-    .get((handle - 1) as usize)
-    .and_then(|h| h.as_ref())
-    .and_then(|h| roots.get(h.root as usize))
-    .and_then(|r| r.as_ref())
+    .get(handle)
+    .and_then(|h| roots.get(h.root))
     .map(|slot| slot.generation);
 
   if let Some(generation) = root_generation
@@ -693,10 +700,7 @@ pub extern "C" fn zo_json_push(
     return 0;
   };
 
-  let target_root = handles
-    .get((self_handle - 1) as usize)
-    .and_then(|h| h.as_ref())
-    .map(|h| h.root as usize);
+  let target_root = handles.get(self_handle).map(|h| h.root);
 
   let Some(target) = resolve_mut(self_handle, roots, handles) else {
     return 0;
@@ -708,8 +712,8 @@ pub extern "C" fn zo_json_push(
   }
 
   if success
-    && let Some(idx) = target_root
-    && let Some(Some(slot)) = roots.get_mut(idx)
+    && let Some(root) = target_root
+    && let Some(slot) = roots.get_mut(root)
   {
     slot.generation = slot.generation.wrapping_add(1);
   }
@@ -744,10 +748,7 @@ pub unsafe extern "C" fn zo_json_set(
     return 0;
   };
 
-  let target_root = handles
-    .get((self_handle - 1) as usize)
-    .and_then(|h| h.as_ref())
-    .map(|h| h.root as usize);
+  let target_root = handles.get(self_handle).map(|h| h.root);
 
   let Some(target) = resolve_mut(self_handle, roots, handles) else {
     return 0;
@@ -759,8 +760,8 @@ pub unsafe extern "C" fn zo_json_set(
   }
 
   if success
-    && let Some(idx) = target_root
-    && let Some(Some(slot)) = roots.get_mut(idx)
+    && let Some(root) = target_root
+    && let Some(slot) = roots.get_mut(root)
   {
     slot.generation = slot.generation.wrapping_add(1);
   }

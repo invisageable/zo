@@ -22019,8 +22019,10 @@ impl<'a> Executor<'a> {
       return Some(lparen_idx - 1);
     }
 
-    // Operator between: Ident Op LParen.
-    if lparen_idx >= 2 {
+    // Operator between: Ident Op LParen. A `(` in that place is
+    // the call's own parenthesis, which makes this one a group
+    // opening its first argument: `f((a + b) * c)`.
+    if lparen_idx >= 2 && prev != Token::LParen {
       let prev2 = self.tree.nodes[lparen_idx - 2].token;
 
       if prev2 == Token::Ident {

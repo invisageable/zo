@@ -1,22 +1,28 @@
 -! Texture upload + draw, via the `zo-provider-raylib` shim.
--! The handle is an `s64` GPU-texture pointer.
+-! The handle is an `s64` the shim gives out. Unloading retires
+-! it: a later call with it does nothing.
 
 -! Upload a `w * h` RGBA buffer (4 bytes/pixel, R,G,B,A) to
--! the GPU. Returns an opaque texture handle; `0` on failure.
+-! the GPU. Returns an opaque texture handle; `0` on failure,
+-! which includes a buffer shorter than `w * h * 4` bytes.
 -!
 -! @param pixels — Pointer to the pixel buffer.
+-! @param len — Size of the pixel buffer in bytes.
 -! @param w — Image width in pixels.
 -! @param h — Image height in pixels.
 %% link_name = "zo_raylib_load_texture".
-pub ffi load_texture(pixels: s64, w: int, h: int) -> s64;
+pub ffi load_texture(pixels: s64, len: int, w: int, h: int) -> s64;
 
 -! Re-upload fresh pixels into an existing texture (same
 -! dimensions). Lets an animated frame reuse one GPU texture.
+-! Returns `0` on success, `1` when the handle is not a loaded
+-! texture or the buffer is shorter than the texture.
 -!
 -! @param handle — A handle from `load_texture`.
 -! @param pixels — Pointer to the new pixel buffer.
+-! @param len — Size of the pixel buffer in bytes.
 %% link_name = "zo_raylib_update_texture".
-pub ffi update_texture(handle: s64, pixels: s64);
+pub ffi update_texture(handle: s64, pixels: s64, len: int) -> int;
 
 -! Draw the texture with its top-left at (x, y), unmodulated.
 -!
@@ -26,8 +32,10 @@ pub ffi update_texture(handle: s64, pixels: s64);
 %% link_name = "zo_raylib_draw_texture".
 pub ffi draw_texture(handle: s64, x: int, y: int);
 
--! Free the GPU texture and its handle.
+-! Free the GPU texture and retire its handle. Returns `0` on
+-! success, `1` when the handle is not a loaded texture, which
+-! includes a second unload.
 -!
 -! @param handle — A handle from `load_texture`.
 %% link_name = "zo_raylib_unload_texture".
-pub ffi unload_texture(handle: s64);
+pub ffi unload_texture(handle: s64) -> int;

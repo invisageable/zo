@@ -1,151 +1,359 @@
 //! zo-provider-sqlite — runtime backing the user-facing
-//! `compiler-lib/provider/sqlite`. The user opens a database
-//! handle, runs DDL/DML, and reads single-int query
-//! results; this crate forwards each call through
-//! `rusqlite` (which embeds `bundled` SQLite).
+//! `compiler-lib/provider/sqlite`. The user opens a database,
+//! runs statements and reads rows; this crate forwards each
+//! call to the SQLite that `rusqlite` bundles.
 //!
-//! Cross-thread contract: `rusqlite::Connection` is
-//! `!Send`, but the registry is wrapped in `Mutex` so an
-//! occasional cross-thread borrow doesn't panic. Heavy
-//! parallel users should open one DB per worker.
+//! Values reach SQL through bound parameters (`prepare`,
+//! `bind_*`, `step`). Text built into the SQL string is still
+//! SQL, so `exec` and `prepare` take one statement: a value
+//! that smuggles in a `;` cannot start a second one.
 //!
-//! Handle protocol: every `zo_sqlite_open` returns a
-//! 1-based `i64` index into a global `Vec<Option<Connection>>`.
-//! `0` is reserved for "open failed" — match `_open`'s
-//! return against `0` in zo to detect errors. `_close`
-//! drops the slot but doesn't compact, so existing
-//! handles stay stable.
+//! Handle protocol: databases and statements are `i64` handles
+//! from a `HandleTable`. `0` is "the call failed". Closing or
+//! finalizing retires the handle, so a later call with it is
+//! refused instead of reaching another database.
 
-use std::ffi::CStr;
-use std::os::raw::c_char;
-use std::sync::Mutex;
+mod statement;
+#[cfg(test)]
+mod tests;
+
+use statement::{Statement, Step};
+
+use zo_c_abi::{CBytes, HandleTable, stage_cbytes};
 
 use rusqlite::Connection;
 
-/// Global handle registry. `LazyLock` keeps the
-/// initialization branch out of every call site. Vec is
-/// indexed by `(handle - 1)`; index 0 is reserved for the
-/// "open failed" sentinel returned to zo.
-static REGISTRY: Mutex<Vec<Option<Connection>>> = Mutex::new(Vec::new());
+use std::cell::RefCell;
+use std::ffi::CStr;
+use std::os::raw::{c_char, c_int};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-/// zo-side `int` is i64, matching the AAPCS GP register.
-type ZoHandle = i64;
+/// Status returned to zo when a call did its work.
+const STATUS_OK: i64 = 0;
+/// Status returned to zo when a call is refused or fails.
+const STATUS_ERROR: i64 = 1;
+/// `zo_sqlite_step` result: a row is ready to read.
+const STEP_ROW: i64 = 1;
+/// `zo_sqlite_step` result: the statement ran to its end.
+const STEP_DONE: i64 = 0;
+/// `zo_sqlite_step` result: the handle is refused or SQLite
+/// reported an error.
+const STEP_ERROR: i64 = -1;
 
-/// Read a `*const c_char` C string passed from zo's
-/// `c_str(...)` helper. Returns an owned `String` since
-/// `rusqlite` borrows are short and the cost is negligible
-/// for typical SQL strings (< 1 KiB).
-unsafe fn read_c_str(ptr: *const c_char) -> Option<String> {
+thread_local! {
+  // Text of the last column read on this thread. The zo side
+  // copies it before its next call.
+  static OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Open databases and their prepared statements, behind one
+/// lock so a statement is never used while its database closes.
+struct Registry {
+  /// Open databases.
+  databases: HandleTable<Connection>,
+  /// Prepared statements of the open databases.
+  statements: HandleTable<Statement>,
+}
+
+static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
+  databases: HandleTable::new(),
+  statements: HandleTable::new(),
+});
+
+/// The registry, usable after a panic in another thread: each
+/// table operation completes or does nothing.
+fn registry() -> MutexGuard<'static, Registry> {
+  REGISTRY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Borrow the C string zo passed. `None` for null or bytes that
+/// are not UTF-8.
+///
+/// # Safety
+///
+/// `ptr` must be null or a NUL-terminated string that outlives
+/// the returned borrow.
+unsafe fn read_c_str<'a>(ptr: *const c_char) -> Option<&'a str> {
   if ptr.is_null() {
     return None;
   }
 
-  unsafe { CStr::from_ptr(ptr) }
-    .to_str()
-    .ok()
-    .map(str::to_owned)
+  unsafe { CStr::from_ptr(ptr) }.to_str().ok()
 }
 
-/// `zo_sqlite_open(path: int) -> int`.
-/// Returns a positive handle on success, `0` on failure
-/// (file open, permissions, malformed path).
+/// Run `apply` on the statement `handle` names. `None` when the
+/// handle is not a prepared statement.
+fn with_statement<T>(
+  handle: i64,
+  apply: impl FnOnce(&mut Statement) -> T,
+) -> Option<T> {
+  registry().statements.get_mut(handle).map(apply)
+}
+
+/// `0` when a statement call succeeded, `1` when it failed or
+/// its handle was refused.
+fn status(outcome: Option<bool>) -> i64 {
+  match outcome {
+    Some(true) => STATUS_OK,
+    _ => STATUS_ERROR,
+  }
+}
+
+/// A parameter or column index as SQLite takes it. An index
+/// that does not fit becomes one SQLite refuses.
+fn sqlite_index(index: i64) -> c_int {
+  c_int::try_from(index).unwrap_or(-1)
+}
+
+/// Open the database at `path`. Returns a handle, or `0` on
+/// failure.
 ///
 /// # Safety
 ///
-/// `path` must be a valid NUL-terminated UTF-8 C string or
-/// null. Caller passes ownership of the buffer for the
-/// duration of the call.
+/// `path` must be null or a NUL-terminated string live for the
+/// call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn zo_sqlite_open(path: *const c_char) -> ZoHandle {
+pub unsafe extern "C" fn zo_sqlite_open(path: *const c_char) -> i64 {
   let Some(path) = (unsafe { read_c_str(path) }) else {
     return 0;
   };
 
-  let Ok(conn) = Connection::open(&path) else {
+  let Ok(connection) = Connection::open(path) else {
     return 0;
   };
 
-  let mut reg = REGISTRY.lock().unwrap();
-
-  reg.push(Some(conn));
-  reg.len() as ZoHandle
+  registry().databases.insert(connection)
 }
 
-/// `zo_sqlite_close(handle: int)`. Idempotent — a
-/// handle that's already been closed (or was never valid)
-/// is a no-op. The slot is set to `None` so subsequent
-/// `_exec` / `_query_int` calls on the stale handle
-/// return an error code.
+/// Close a database and finalize its statements. A handle that
+/// is not an open database is ignored.
 #[unsafe(no_mangle)]
-pub extern "C" fn zo_sqlite_close(handle: ZoHandle) {
-  let mut reg = REGISTRY.lock().unwrap();
-  let idx = (handle - 1) as usize;
+pub extern "C" fn zo_sqlite_close(handle: i64) {
+  let mut registry = registry();
 
-  if let Some(slot) = reg.get_mut(idx) {
-    *slot = None;
-  }
+  // SQLite refuses to close a database that still has
+  // statements, so they go first.
+  let finalized = registry
+    .statements
+    .retain(|statement| statement.database() != handle);
+
+  drop(finalized);
+  registry.databases.remove(handle);
 }
 
-/// `zo_sqlite_exec(handle: int, sql: int) -> int`.
-/// Runs DDL/DML (`CREATE TABLE`, `INSERT`, `UPDATE`,
-/// `DELETE`). Returns `0` on success, non-zero on
-/// failure. SQL errors are absorbed — for a real client a
-/// future API would surface the error string; today's
-/// scoreboard demo only needs success/fail.
+/// Run one statement and discard its rows. Returns `0` on
+/// success, `1` on failure, which includes SQL that holds more
+/// than one statement.
 ///
 /// # Safety
 ///
-/// `sql` must be a valid NUL-terminated UTF-8 C string or
-/// null. `handle` must be a value previously returned by
-/// `zo_sqlite_open` and not yet closed.
+/// `sql` must be null or a NUL-terminated string live for the
+/// call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zo_sqlite_exec(
-  handle: ZoHandle,
+  handle: i64,
   sql: *const c_char,
-) -> ZoHandle {
+) -> i64 {
   let Some(sql) = (unsafe { read_c_str(sql) }) else {
-    return 1;
-  };
-  let reg = REGISTRY.lock().unwrap();
-  let idx = (handle - 1) as usize;
-  let Some(Some(conn)) = reg.get(idx) else {
-    return 1;
+    return STATUS_ERROR;
   };
 
-  match conn.execute_batch(&sql) {
-    Ok(()) => 0,
-    Err(_) => 1,
-  }
+  let registry = registry();
+
+  let ran = registry
+    .databases
+    .get(handle)
+    .and_then(|connection| Statement::prepare(connection, handle, sql))
+    .map(|mut statement| statement.run());
+
+  status(ran)
 }
 
-/// `zo_sqlite_query_int(handle: int, sql: int) -> int`.
-/// Runs a `SELECT` and returns the first column of the
-/// first row as `int` (i64). Returns `0` when no rows or
-/// on any error — caller can't distinguish a real `0`
-/// from an error today, which is fine for aggregates like
-/// `COUNT(*)` / `MAX(score)` where the demo treats `0` as
-/// "no data".
+/// Run one query and return the first column of its first row.
+/// `0` when there is no row or the call fails.
 ///
 /// # Safety
 ///
-/// `sql` must be a valid NUL-terminated UTF-8 C string or
-/// null. `handle` must be a value previously returned by
-/// `zo_sqlite_open` and not yet closed.
+/// `sql` must be null or a NUL-terminated string live for the
+/// call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zo_sqlite_query_int(
-  handle: ZoHandle,
+  handle: i64,
   sql: *const c_char,
-) -> ZoHandle {
+) -> i64 {
   let Some(sql) = (unsafe { read_c_str(sql) }) else {
     return 0;
   };
-  let reg = REGISTRY.lock().unwrap();
-  let idx = (handle - 1) as usize;
-  let Some(Some(conn)) = reg.get(idx) else {
+
+  let registry = registry();
+
+  let Some(mut statement) = registry
+    .databases
+    .get(handle)
+    .and_then(|connection| Statement::prepare(connection, handle, sql))
+  else {
     return 0;
   };
 
-  conn
-    .query_row(&sql, [], |row| row.get::<_, i64>(0))
-    .unwrap_or(0)
+  match statement.step() {
+    Step::Row => statement.column_int(0),
+    Step::Done | Step::Error => 0,
+  }
+}
+
+/// Compile one statement. `?` marks a parameter to bind.
+/// Returns a statement handle, or `0` on failure, which
+/// includes SQL that holds more than one statement.
+///
+/// # Safety
+///
+/// `sql` must be null or a NUL-terminated string live for the
+/// call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zo_sqlite_prepare(
+  handle: i64,
+  sql: *const c_char,
+) -> i64 {
+  let Some(sql) = (unsafe { read_c_str(sql) }) else {
+    return 0;
+  };
+
+  let mut registry = registry();
+  let Registry {
+    databases,
+    statements,
+  } = &mut *registry;
+
+  databases
+    .get(handle)
+    .and_then(|connection| Statement::prepare(connection, handle, sql))
+    .map_or(0, |statement| statements.insert(statement))
+}
+
+/// Bind an integer to the parameter at `index`, from 1.
+/// Returns `0` on success, `1` on failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_sqlite_bind_int(
+  statement: i64,
+  index: i64,
+  value: i64,
+) -> i64 {
+  status(with_statement(statement, |statement| {
+    statement.bind_int(sqlite_index(index), value)
+  }))
+}
+
+/// Bind a float to the parameter at `index`, from 1. Returns
+/// `0` on success, `1` on failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_sqlite_bind_float(
+  statement: i64,
+  index: i64,
+  value: f64,
+) -> i64 {
+  status(with_statement(statement, |statement| {
+    statement.bind_float(sqlite_index(index), value)
+  }))
+}
+
+/// Bind text to the parameter at `index`, from 1. The text is a
+/// value: SQLite never reads it as SQL. Returns `0` on success,
+/// `1` on failure.
+///
+/// # Safety
+///
+/// `value` must be null or a NUL-terminated string live for the
+/// call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zo_sqlite_bind_str(
+  statement: i64,
+  index: i64,
+  value: *const c_char,
+) -> i64 {
+  let Some(value) = (unsafe { read_c_str(value) }) else {
+    return STATUS_ERROR;
+  };
+
+  status(with_statement(statement, |statement| {
+    statement.bind_text(sqlite_index(index), value)
+  }))
+}
+
+/// Bind NULL to the parameter at `index`, from 1. Returns `0`
+/// on success, `1` on failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_sqlite_bind_null(statement: i64, index: i64) -> i64 {
+  status(with_statement(statement, |statement| {
+    statement.bind_null(sqlite_index(index))
+  }))
+}
+
+/// Run the statement to its next row or to its end. Returns `1`
+/// when a row is ready, `0` at the end, `-1` on failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_sqlite_step(statement: i64) -> i64 {
+  match with_statement(statement, Statement::step) {
+    Some(Step::Row) => STEP_ROW,
+    Some(Step::Done) => STEP_DONE,
+    Some(Step::Error) | None => STEP_ERROR,
+  }
+}
+
+/// Rewind the statement and drop its bindings, ready to bind
+/// and step again. Returns `0` on success, `1` on failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_sqlite_reset(statement: i64) -> i64 {
+  status(with_statement(statement, Statement::reset))
+}
+
+/// The column at `index`, from 0, of the current row as an
+/// integer. `0` without a row.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_sqlite_column_int(statement: i64, index: i64) -> i64 {
+  with_statement(statement, |statement| {
+    statement.column_int(sqlite_index(index))
+  })
+  .unwrap_or(0)
+}
+
+/// The column at `index`, from 0, of the current row as a
+/// float. `0.0` without a row.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_sqlite_column_float(statement: i64, index: i64) -> f64 {
+  with_statement(statement, |statement| {
+    statement.column_float(sqlite_index(index))
+  })
+  .unwrap_or(0.0)
+}
+
+/// The column at `index`, from 0, of the current row as text.
+/// Empty without a row and for NULL. The bytes are valid until
+/// this thread's next `zo_sqlite_column_str`.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_sqlite_column_str(statement: i64, index: i64) -> CBytes {
+  with_statement(statement, |statement| {
+    stage_cbytes(&OUT, statement.column_bytes(sqlite_index(index)))
+  })
+  .unwrap_or_else(CBytes::empty)
+}
+
+/// `1` when the column at `index`, from 0, of the current row
+/// is NULL or there is no such column, `0` otherwise.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_sqlite_column_is_null(statement: i64, index: i64) -> i64 {
+  with_statement(statement, |statement| {
+    statement.column_is_null(sqlite_index(index))
+  })
+  .map_or(1, i64::from)
+}
+
+/// Finalize a statement and retire its handle. Returns `0` on
+/// success, `1` when the handle is not a prepared statement,
+/// which includes a second finalize.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_sqlite_finalize(statement: i64) -> i64 {
+  match registry().statements.remove(statement) {
+    Some(_) => STATUS_OK,
+    None => STATUS_ERROR,
+  }
 }

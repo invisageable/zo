@@ -84,7 +84,7 @@ fun main() {
 
   -- Missing key is signalled by handle == 0.
   imu missing: Json = doc.get("nonexistent");
-  imu missing_h: int = missing.handle;
+  imu missing_h: s64 = missing.handle;
   check@eq(missing_h, 0);
   showln("missing: {missing_h}");
 
