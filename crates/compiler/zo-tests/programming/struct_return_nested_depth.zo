@@ -1,0 +1,65 @@
+-- tests-run-pass: a struct returned from a call keeps every nested
+-- struct, at any depth. The caller owns a copy of each block, so the
+-- values survive later calls that reuse the callee's stack.
+-- @cmd — zo run struct_return_nested_depth.zo
+
+struct Leaf { p: int, q: int }
+struct Mid { tag: int, r: Leaf, s: Leaf }
+struct Top { a: int, m: Mid, tail: Leaf, z: int }
+
+fun make(k: int) -> Top {
+  Top {
+    a = k,
+    m = Mid {
+      tag = k + 1,
+      r = Leaf { p = k + 2, q = k + 3 },
+      s = Leaf { p = k + 4, q = k + 5 },
+    },
+    tail = Leaf { p = k + 6, q = k + 7 },
+    z = k + 8,
+  }
+}
+
+-- Overwrites the stack `make` used.
+fun noise(a: int) -> int {
+  imu one: Top = make(a * 100);
+  imu two: Mid = Mid {
+    tag = a,
+    r = Leaf { p = a, q = a },
+    s = Leaf { p = a, q = a },
+  };
+
+  one.m.s.q + two.r.p
+}
+
+fun main() {
+  imu top: Top = make(10);
+  imu n: int = noise(7);
+
+  showln(n);
+  showln(top.a);
+  showln(top.m.tag);
+  showln(top.m.r.p);
+  showln(top.m.r.q);
+  showln(top.m.s.p);
+  showln(top.m.s.q);
+  showln(top.tail.p);
+  showln(top.tail.q);
+  showln(top.z);
+  showln(make(20).m.r.q);
+  showln(make(30).m.s.p);
+}
+
+-- EXPECTED OUTPUT:
+-- 712
+-- 10
+-- 11
+-- 12
+-- 13
+-- 14
+-- 15
+-- 16
+-- 17
+-- 18
+-- 23
+-- 34

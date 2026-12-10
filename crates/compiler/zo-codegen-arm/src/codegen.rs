@@ -5973,32 +5973,8 @@ impl<'a> ARM64Gen<'a> {
                   });
 
                 match outer_field_tys {
-                  Some(field_tys) => {
-                    let outer_count = field_tys.len() as u32;
-                    // Bump cursor past the outer slots
-                    // so nested copies can use the
-                    // trailing slots within our
-                    // reserved budget.
-                    let mut inner_cursor =
-                      dst_base + outer_count * STACK_SLOT_SIZE;
-
-                    for (i, field_ty) in field_tys.iter().enumerate() {
-                      let src_off = field_offset(i as u32 * STACK_SLOT_SIZE);
-                      let dst_off = dst_base + i as u32 * STACK_SLOT_SIZE;
-
-                      if self.is_struct_ty(*field_ty) {
-                        inner_cursor = self.emit_deep_copy_struct_field(
-                          X0,
-                          src_off,
-                          dst_off,
-                          *field_ty,
-                          inner_cursor,
-                        );
-                      } else {
-                        self.emitter.emit_ldr(X16, X0, src_off);
-                        self.emit_str_sp(X16, dst_off);
-                      }
-                    }
+                  Some(_) => {
+                    self.emit_struct_return_copy(ret_ty, dst_base);
                   }
                   None => {
                     // Flat fallback — caller didn't
@@ -11433,8 +11409,7 @@ impl<'a> ARM64Gen<'a> {
   /// self-contained — subsequent field reads through
   /// the payload pointer land in valid memory.
   ///
-  /// Scratch register convention (mirrors the existing
-  /// `emit_deep_copy_struct_field`): `X16` for value
+  /// Scratch register convention: `X16` for value
   /// transfer / address materialisation, `X17` for the
   /// callee-side struct pointer. Both are AAPCS-IPC
   /// scratches with no live values across the call.
@@ -11532,79 +11507,46 @@ impl<'a> ARM64Gen<'a> {
     }
   }
 
-  fn emit_deep_copy_struct_field(
-    &mut self,
-    src_ptr_reg: Register,
-    src_off: i16,
-    dst_off: u32,
-    field_ty: TyId,
-    inner_cursor: u32,
-  ) -> u32 {
-    // Three preconditions for the deep copy — `type_view`
-    // wired, field resolves to a struct, struct entry
-    // exists in the table. Any failure falls back to a
-    // single pointer-word copy (still dangling at runtime,
-    // but at least the codegen doesn't crash on a partial
-    // type table).
-    let inner_field_tys: Option<Vec<TyId>> = self.type_view.and_then(|view| {
-      let Ty::Struct(sid) = resolve_ty(view.tys, field_ty) else {
-        return None;
-      };
-      let st = view.ty_table.struct_ty(sid)?;
+  /// Copy the struct a call returned, whose address is in `X0`,
+  /// into the caller's frame at `dst_base`, nested structs included.
+  ///
+  /// The callee built the struct in its own frame, which the next
+  /// call reuses. The copy lays the struct out the way a state cell
+  /// does: its own words first, then one block per nested struct,
+  /// each nested field pointing at its block in this frame.
+  ///
+  /// Each word walks down from `X0` again, so the copy needs no
+  /// register to hold an inner block and `X0` stays the callee's
+  /// address until the last word is read.
+  fn emit_struct_return_copy(&mut self, ty_id: TyId, dst_base: u32) {
+    let layout = self.struct_cell_layout(ty_id);
 
-      Some(
-        view
-          .ty_table
-          .struct_fields(st)
-          .iter()
-          .map(|f| f.ty_id)
-          .collect(),
-      )
-    });
+    for step in &layout.steps {
+      match step {
+        CellCopy::Leaf { path, dst_word } => {
+          let mut base = X0;
 
-    let Some(inner_field_tys) = inner_field_tys else {
-      self.emitter.emit_ldr(X16, src_ptr_reg, src_off);
-      self.emit_str_sp(X16, dst_off);
-      return inner_cursor;
-    };
+          for word in path {
+            self.emitter.emit_ldr(
+              X16,
+              base,
+              field_offset(word * STACK_SLOT_SIZE),
+            );
 
-    let inner_outer_count = inner_field_tys.len() as u32;
-    let inner_block_base = inner_cursor;
-    // Bump past the outer inner slots so recursive
-    // inner-inner copies use the trailing slots.
-    let mut next_cursor = inner_cursor + inner_outer_count * STACK_SLOT_SIZE;
+            base = X16;
+          }
 
-    // Stash the inner-src pointer into X9 — it must
-    // survive across our scratch-register usage in the
-    // copy loop. X9 is caller-saved per AAPCS, no
-    // active value lives there at a call return.
-    self.emitter.emit_ldr(X9, src_ptr_reg, src_off);
-
-    for (i, inner_ty) in inner_field_tys.iter().enumerate() {
-      let inner_src_off = field_offset(i as u32 * STACK_SLOT_SIZE);
-      let inner_dst_off = inner_block_base + i as u32 * STACK_SLOT_SIZE;
-
-      if self.is_struct_ty(*inner_ty) {
-        next_cursor = self.emit_deep_copy_struct_field(
-          X9,
-          inner_src_off,
-          inner_dst_off,
-          *inner_ty,
-          next_cursor,
-        );
-      } else {
-        self.emitter.emit_ldr(X16, X9, inner_src_off);
-        self.emit_str_sp(X16, inner_dst_off);
+          self.emit_str_sp(X16, dst_base + dst_word * STACK_SLOT_SIZE);
+        }
+        CellCopy::Nested {
+          field_word,
+          block_word,
+        } => {
+          self.emit_add_sp_offset(X16, dst_base + block_word * STACK_SLOT_SIZE);
+          self.emit_str_sp(X16, dst_base + field_word * STACK_SLOT_SIZE);
+        }
       }
     }
-
-    // Write the pointer-to-caller's-inner-block into the
-    // outer slot so subsequent loads through that slot
-    // land in the caller's frame, not the callee's.
-    self.emit_add_sp_offset(X16, inner_block_base);
-    self.emit_str_sp(X16, dst_off);
-
-    next_cursor
   }
 
   /// SP-relative variant of `emit_array_element_store` for
