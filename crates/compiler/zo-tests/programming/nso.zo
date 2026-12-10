@@ -1,0 +1,40 @@
+-- tests-run-pass: nso — a fizzbuzz cousin. fizzbuzz picks a word
+-- from the divisors of the counter; nso picks it from the position
+-- of the counter, and lays the words out four per line, two lines
+-- per verse.
+-- @cmd — zo run nso.zo
+
+fun word(x: int) -> str {
+  match x {
+    15 => "NSO",
+    16 => "SO",
+    _ => "NS",
+  }
+}
+
+fun nso(n: int) {
+  for x := 1..=n {
+    show(word(x));
+
+    if x % 4 != 0 {
+      show(" ");
+    } else {
+      showln(".");
+
+      if x % 8 == 0 && x != n {
+        showln("");
+      }
+    }
+  }
+}
+
+fun main() {
+  nso(16)
+}
+
+-- EXPECTED OUTPUT:
+-- NS NS NS NS.
+-- NS NS NS NS.
+--
+-- NS NS NS NS.
+-- NS NS NSO SO.

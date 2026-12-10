@@ -1364,8 +1364,9 @@ fn extract_expected(file: &Path) -> String {
 /// Read a `-- <marker>` block from a test source: the lines after the
 /// header marker, each a `-- <line>` continuation, joined by newlines.
 /// A trailing `  (comment)` parenthetical and trailing whitespace are
-/// stripped from each line. Shared by `-- EXPECTED OUTPUT:` and the
-/// reactive-UI `-- EXPECTED RENDER:` block.
+/// stripped from each line. A bare `--` stands for a blank line.
+/// Shared by `-- EXPECTED OUTPUT:` and the reactive-UI
+/// `-- EXPECTED RENDER:` block.
 fn extract_block(file: &Path, marker: &str) -> String {
   let content = fs::read_to_string(file).unwrap_or_default();
   let mut lines = Vec::new();
@@ -1378,7 +1379,19 @@ fn extract_block(file: &Path, marker: &str) -> String {
       continue;
     }
 
-    if in_block && let Some(rest) = line.strip_prefix("-- ") {
+    if !in_block {
+      continue;
+    }
+
+    // Editors strip trailing whitespace, so the `-- ` of a blank
+    // output line reaches the runner as a bare `--`.
+    if line == "--" {
+      lines.push(String::new());
+
+      continue;
+    }
+
+    if let Some(rest) = line.strip_prefix("-- ") {
       let trimmed = if let Some(pos) = rest.find("  (") {
         rest[..pos].trim_end()
       } else {
@@ -1678,7 +1691,7 @@ fn find_zo_binary(root: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-  use super::extract_stdin;
+  use super::{extract_expected, extract_stdin};
 
   use std::io::Write as _;
   use std::path::PathBuf;
@@ -1690,6 +1703,16 @@ mod tests {
     f.write_all(body.as_bytes()).unwrap();
 
     path
+  }
+
+  #[test]
+  fn extract_expected_reads_bare_marker_as_blank_line() {
+    let path = write_tmp(
+      "extract_expected_blank_line.zo",
+      "fun main() {}\n\n-- EXPECTED OUTPUT:\n-- alpha\n--\n-- beta\n",
+    );
+
+    assert_eq!(extract_expected(&path), "alpha\n\nbeta");
   }
 
   #[test]
