@@ -16,6 +16,9 @@ mod error;
 mod linker;
 mod linker_macho;
 
+#[cfg(test)]
+mod tests;
+
 use std::io;
 use std::path::Path;
 
@@ -51,7 +54,7 @@ pub fn link(
 ) -> Result<RuntimeKind, LinkError> {
   match link_obj {
     LinkObject::Macho(m) => {
-      let output = link_macho(*m, target);
+      let output = link_macho(*m, target)?;
 
       write_executable(&output.executable, output_path)
         .map_err(LinkError::Io)?;

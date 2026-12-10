@@ -249,8 +249,8 @@ pub(crate) struct MethodReceiver {
 /// limit while carrying the callee, its resolved signature,
 /// and the source spans needed for arg diagnostics.
 pub(crate) struct IndirectCall {
-  /// The local binding holding the code pointer.
-  pub callee_local: Symbol,
+  /// Where the code pointer comes from.
+  pub callee: IndirectCallee,
   /// Number of call arguments parsed at the call site.
   pub arg_count: usize,
   /// Parameter types from the `Fn` signature.
@@ -261,6 +261,29 @@ pub(crate) struct IndirectCall {
   pub lparen_idx: usize,
   /// Parse-node index of the call's closing paren.
   pub rparen_idx: usize,
+}
+
+/// The source of an indirect call's code pointer.
+#[derive(Clone, Copy)]
+pub(crate) enum IndirectCallee {
+  /// A local binding that holds it.
+  Local(Symbol),
+  /// The value under the call's arguments on the stacks, such as
+  /// the result of another call (`pick()(5)`).
+  Value,
+}
+
+/// An open call whose callee is a value rather than a name.
+struct ValueCall {
+  /// Parse-node index of the call's opening paren.
+  lparen_idx: usize,
+  /// Depth of `sir_values` at the opening paren. The callee sits
+  /// one below, the arguments from here up.
+  depth: usize,
+  /// Parameter types from the callee's `Fn` signature.
+  param_tys: Vec<TyId>,
+  /// Return type from the callee's `Fn` signature.
+  return_ty: TyId,
 }
 
 /// Executor implements compile-time execution of HIR to produce SIR
@@ -830,6 +853,8 @@ pub struct Executor<'a> {
   /// Without this, both cases look identical by stack depth
   /// alone and the SC captures the wrong value.
   direct_call_depth: u32,
+  /// Open calls whose callee is a value, innermost last.
+  value_calls: Vec<ValueCall>,
   /// Pending stylesheet commands collected from `$:` blocks.
   /// Injected into the next `Insn::Template`'s commands.
   pending_styles: Vec<UiCommand>,
@@ -1172,6 +1197,7 @@ impl<'a> Executor<'a> {
       deferred_closure_node_idxs: Vec::new(),
       pending_call_rparen: None,
       direct_call_depth: 0,
+      value_calls: Vec::new(),
       pending_styles: Vec::new(),
       template_bindings: TemplateBindings::default(),
       abstract_defs: HashMap::default(),
@@ -3479,6 +3505,19 @@ impl<'a> Executor<'a> {
         // Also catches pack-dotted calls (`pack.fn()`,
         // `outer.inner.fn()`) which have `Dot` before the
         // LParen rather than an Ident.
+        if let Some((param_tys, return_ty)) = self.value_callee_signature(idx) {
+          self.direct_call_depth += 1;
+
+          self.value_calls.push(ValueCall {
+            lparen_idx: idx,
+            depth: self.sir_values.len(),
+            param_tys,
+            return_ty,
+          });
+
+          return;
+        }
+
         let is_call = self.resolve_call_target(idx).is_some()
           || self.resolve_pack_dotted_call(idx).is_some();
 
@@ -3551,6 +3590,26 @@ impl<'a> Executor<'a> {
         // frame if this RParen closes an active user call.
         // A no-op for tuple / grouping / enum-ctor RParens.
         self.end_call_ctx(idx);
+
+        if let Some(call) = self.take_value_call(idx) {
+          // Same ordering as a direct call, see below.
+          self.apply_deferred_short_circuit();
+          self.direct_call_depth = self.direct_call_depth.saturating_sub(1);
+
+          self.execute_indirect_call(IndirectCall {
+            callee: IndirectCallee::Value,
+            arg_count: self.sir_values.len().saturating_sub(call.depth),
+            param_tys: call.param_tys,
+            return_ty: call.return_ty,
+            lparen_idx: call.lparen_idx,
+            rparen_idx: idx,
+          });
+
+          self.apply_deferred_short_circuit();
+          self.drain_pending_unop();
+
+          return;
+        }
 
         // If this RParen closes something LParen counted as
         // a direct call, decrement here so the counter stays
@@ -4741,8 +4800,7 @@ impl<'a> Executor<'a> {
       }
 
       Token::InterpString => {
-        if let Some(NodeValue::Literal(packed)) = self.node_value(idx) {
-          let interp_id = packed >> 16;
+        if let Some(NodeValue::Literal(interp_id)) = self.node_value(idx) {
           let str_ty = self.ty_checker.str_type();
           let span = self.tree.spans[idx];
           let segments = self.literals.interp_segs(interp_id).to_vec();
@@ -7874,7 +7932,7 @@ impl<'a> Executor<'a> {
 
       if k < end && self.tree.nodes[k].token == Token::Int {
         if let Some(NodeValue::Literal(lit_idx)) = self.node_value(k) {
-          dim_size = Some(self.literals.int_literals[lit_idx as usize] as u32);
+          dim_size = Some(self.int_literal_as_u32(lit_idx, k));
         }
         k += 1;
       }
@@ -9352,25 +9410,14 @@ impl<'a> Executor<'a> {
 
     let closure_ty = self.ty_checker.intern_ty(Ty::Fun(fun_ty_id));
 
-    // Collect capture SIR values for prepending at call sites.
-    // Use the outer scope's SIR values (by-copy semantics:
-    // the value is fixed at closure creation time).
+    // By-copy semantics: each capture holds the value its
+    // variable has when the closure is created.
     let capture_infos = captures
       .iter()
-      .map(|(name, _, is_mutable)| {
-        let sir_val = self
-          .locals
-          .iter()
-          .rev()
-          .find(|l| l.name == *name)
-          .and_then(|l| l.sir_value)
-          .unwrap_or(ValueId(u32::MAX));
-
-        CaptureInfo {
-          name: *name,
-          sir_value: sir_val,
-          is_mutable: *is_mutable,
-        }
+      .map(|(name, _, is_mutable)| CaptureInfo {
+        name: *name,
+        sir_value: self.emit_capture_source(*name),
+        is_mutable: *is_mutable,
       })
       .collect::<Vec<_>>();
 
@@ -9414,6 +9461,53 @@ impl<'a> Executor<'a> {
     };
 
     self.skip_until = skip_end;
+  }
+
+  /// The SIR value a closure copies into its environment for the
+  /// captured variable `name`, read in the enclosing function.
+  ///
+  /// A parameter has no cached SIR value, and the cached value of a
+  /// `mut` local is the last store in source order, which a branch
+  /// or a loop may not have run. Both are loaded at the point the
+  /// closure is created. An immutable local reuses its definition.
+  fn emit_capture_source(&mut self, name: Symbol) -> ValueId {
+    let Some(local) = self.lookup_local(name) else {
+      return ValueId(u32::MAX);
+    };
+
+    let ty_id = local.ty_id;
+    let is_param = local.local_kind == LocalKind::Parameter;
+    let is_mut = local.mutability == Mutability::Yes;
+    let cached = local.sir_value;
+
+    let src =
+      if let Some(&capture_idx) = self.active_closure_captures.get(&name) {
+        if !is_mut {
+          return cached.unwrap_or(ValueId(u32::MAX));
+        }
+
+        LoadSource::Capture(capture_idx)
+      } else if is_param {
+        let Some(param_idx) = self.current_function.as_ref().and_then(|ctx| {
+          self
+            .find_fun(ctx.name)
+            .and_then(|f| f.params.iter().position(|(n, _)| *n == name))
+        }) else {
+          return ValueId(u32::MAX);
+        };
+
+        LoadSource::Param(param_idx as u32)
+      } else if is_mut && self.current_function.is_some() {
+        LoadSource::Local(name)
+      } else {
+        return cached.unwrap_or(ValueId(u32::MAX));
+      };
+
+    let dst = ValueId(self.sir.next_value_id);
+
+    self.sir.next_value_id += 1;
+
+    self.sir.emit(Insn::Load { dst, src, ty_id })
   }
 
   /// Finds the span of the return type token after `->`.
@@ -12232,7 +12326,7 @@ impl<'a> Executor<'a> {
 
               if idx < end_idx {
                 if let Some(NodeValue::Literal(lit)) = self.node_value(idx) {
-                  disc = self.literals.int_literals[lit as usize] as u32;
+                  disc = self.int_literal_as_u32(lit, idx);
                 }
 
                 idx += 1;
@@ -22606,16 +22700,14 @@ impl<'a> Executor<'a> {
     self.sir_values.pop();
 
     // Get pre-parsed segments from LiteralStore.
-    // Tree node stores Literal(packed): low 16 = string
-    // idx, high 16 = interp_ranges idx.
+    // The tree node stores the index of the segment list.
     let arg_idx = lparen_idx + 1;
 
-    let packed = match self.tree.value(arg_idx as u32) {
-      Some(NodeValue::Literal(p)) => p,
+    let interp_id = match self.tree.value(arg_idx as u32) {
+      Some(NodeValue::Literal(interp_id)) => interp_id,
       _ => return,
     };
 
-    let interp_id = packed >> 16;
     let segments = self.literals.interp_segs(interp_id);
 
     let unit_ty = self.ty_checker.unit_type();
@@ -22766,6 +22858,26 @@ impl<'a> Executor<'a> {
     self.sir_values.push(sv);
   }
 
+  /// The integer literal `lit_idx` as a `u32`, for the positions
+  /// that hold one: an array length, an enum discriminant, a
+  /// channel capacity. A larger literal reports `IntegerOverflow`
+  /// at the node `node_idx` and reads as 0. Truncating it would
+  /// build a different, smaller value without a word.
+  fn int_literal_as_u32(&mut self, lit_idx: u32, node_idx: usize) -> u32 {
+    let raw = self.literals.int_literals[lit_idx as usize];
+
+    match u32::try_from(raw) {
+      Ok(value) => value,
+      Err(_) => {
+        let span = self.tree.spans[node_idx];
+
+        self.report(ErrorKind::IntegerOverflow, span);
+
+        0
+      }
+    }
+  }
+
   /// Returns the integer-literal capacity for a `channel(N)`
   /// call, or `Some(0)` if the arg list is empty. Anything
   /// else — variable reference, binop, grouped expression —
@@ -22787,9 +22899,7 @@ impl<'a> Executor<'a> {
       && self.tree.nodes[lparen_idx + 1].token == Token::Int
       && let Some(NodeValue::Literal(lit_idx)) = self.node_value(lparen_idx + 1)
     {
-      let raw = self.literals.int_literals[lit_idx as usize];
-
-      return Some(raw as u32);
+      return Some(self.int_literal_as_u32(lit_idx, lparen_idx + 1));
     }
 
     let span = self.tree.spans[lparen_idx + 1];
@@ -22880,7 +22990,7 @@ impl<'a> Executor<'a> {
         let arg_count = self.count_call_args(lparen_idx, rparen_idx);
 
         self.execute_indirect_call(IndirectCall {
-          callee_local: fun_name,
+          callee: IndirectCallee::Local(fun_name),
           arg_count,
           param_tys,
           return_ty,
@@ -23640,7 +23750,7 @@ impl<'a> Executor<'a> {
 
       if let Some((param_tys, return_ty)) = fn_sig {
         self.execute_indirect_call(IndirectCall {
-          callee_local: fun_name,
+          callee: IndirectCallee::Local(fun_name),
           arg_count,
           param_tys,
           return_ty,
@@ -23701,13 +23811,20 @@ impl<'a> Executor<'a> {
   /// pointer as an SSA value, then pushes the result.
   fn execute_indirect_call(&mut self, call: IndirectCall) {
     let IndirectCall {
-      callee_local,
+      callee,
       arg_count,
       param_tys,
       return_ty,
       lparen_idx,
       rparen_idx,
     } = call;
+
+    let callee_name = match callee {
+      IndirectCallee::Local(name) => self.interner.get(name).to_string(),
+      IndirectCallee::Value => {
+        self.render_fn_ty_signature(&param_tys, return_ty)
+      }
+    };
 
     // Arg-count check mirrors the direct-call path.
     if arg_count != param_tys.len() {
@@ -23722,7 +23839,7 @@ impl<'a> Executor<'a> {
       report_error_with_detail(
         error,
         Detail::ArgCount {
-          callee: self.interner.get(callee_local).into(),
+          callee: callee_name.as_str().into(),
           expected: param_tys.len() as u16,
           given: arg_count as u16,
           signature: self.render_fn_ty_signature(&param_tys, return_ty).into(),
@@ -23772,7 +23889,7 @@ impl<'a> Executor<'a> {
         report_error_with_detail(
           error,
           Detail::ArgType {
-            callee: self.interner.get(callee_local).into(),
+            callee: callee_name.as_str().into(),
             found: self.ty_display_name(arg_ty).into(),
             expected: self.ty_display_name(*param_ty).into(),
             signature: self
@@ -23787,30 +23904,18 @@ impl<'a> Executor<'a> {
 
     let resolved_ret = self.ty_checker.resolve_id(return_ty);
 
-    // Load the local to bring the fn-pointer into an SSA
-    // value — the same Load every other read of a local
-    // emits, so codegen materializes it from the local's
-    // stack slot.
-    let callee_dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let callee = match callee {
+      IndirectCallee::Local(name) => self.emit_callee_load(name, return_ty),
+      IndirectCallee::Value => {
+        self.value_stack.pop();
+        self.ty_stack.pop();
 
-    let callee_ty = self
-      .lookup_local(callee_local)
-      .map(|l| l.ty_id)
-      .unwrap_or(return_ty);
-
-    // The callee may itself be a captured closure (e.g. a closure
-    // calling a closure it closed over) — read it from the env box.
-    let callee_src = match self.active_closure_captures.get(&callee_local) {
-      Some(&cap_idx) => LoadSource::Capture(cap_idx),
-      None => LoadSource::Local(callee_local),
+        match self.sir_values.pop() {
+          Some(callee) => callee,
+          None => return,
+        }
+      }
     };
-
-    let callee = self.sir.emit(Insn::Load {
-      dst: callee_dst,
-      src: callee_src,
-      ty_id: callee_ty,
-    });
 
     let dst = ValueId(self.sir.next_value_id);
     self.sir.next_value_id += 1;
@@ -23829,6 +23934,71 @@ impl<'a> Executor<'a> {
       self.ty_stack.push(resolved_ret);
       self.sir_values.push(result_sir);
     }
+  }
+
+  /// Loads the code pointer held by the local `name`, the same
+  /// `Load` every other read of a local emits.
+  fn emit_callee_load(&mut self, name: Symbol, fallback_ty: TyId) -> ValueId {
+    let dst = ValueId(self.sir.next_value_id);
+
+    self.sir.next_value_id += 1;
+
+    let ty_id = self
+      .lookup_local(name)
+      .map(|l| l.ty_id)
+      .unwrap_or(fallback_ty);
+
+    // A closure may call a closure it captured: that callee lives
+    // in the environment box.
+    let src = match self.active_closure_captures.get(&name) {
+      Some(&capture_idx) => LoadSource::Capture(capture_idx),
+      None => LoadSource::Local(name),
+    };
+
+    self.sir.emit(Insn::Load { dst, src, ty_id })
+  }
+
+  /// The `Fn` signature of the value an opening paren calls, when
+  /// the paren follows a closing paren and the value that paren
+  /// left on the stack is a function: `pick()(5)`, `(f)(5)`.
+  ///
+  /// Operators come after their operands in the tree, so
+  /// `f(a) * (b)` also puts `)` next to `(`. The type tells the
+  /// two apart: no operator takes a function as its left operand.
+  fn value_callee_signature(
+    &self,
+    lparen_idx: usize,
+  ) -> Option<(Vec<TyId>, TyId)> {
+    if lparen_idx == 0
+      || self.tree.nodes[lparen_idx - 1].token != Token::RParen
+      || self.sir_values.is_empty()
+    {
+      return None;
+    }
+
+    let Ty::Fun(fun_id) = self.ty_checker.resolve_ty(*self.ty_stack.last()?)
+    else {
+      return None;
+    };
+
+    let fun_ty = self.ty_checker.ty_table.fun(&fun_id)?;
+
+    Some((
+      self.ty_checker.ty_table.fun_params(fun_ty).to_vec(),
+      fun_ty.return_ty,
+    ))
+  }
+
+  /// Removes and returns the open value call that the closing paren
+  /// at `rparen_idx` ends, if it ends one.
+  fn take_value_call(&mut self, rparen_idx: usize) -> Option<ValueCall> {
+    let lparen_idx = self.value_calls.last()?.lparen_idx;
+
+    if self.find_matching_lparen(rparen_idx) != Some(lparen_idx) {
+      return None;
+    }
+
+    self.value_calls.pop()
   }
 
   /// Executes a modified check call: check@op(lhs, rhs).
@@ -28160,12 +28330,11 @@ impl<'a> Executor<'a> {
   /// `Variable(sym)` segment contributes the stringified
   /// compile-time value of the matching local.
   fn resolve_interp_string_attr(&self, node_idx: usize) -> String {
-    let packed = match self.node_value(node_idx) {
-      Some(NodeValue::Literal(p)) => p,
+    let interp_id = match self.node_value(node_idx) {
+      Some(NodeValue::Literal(interp_id)) => interp_id,
       _ => return String::new(),
     };
 
-    let interp_id = packed >> 16;
     let segments = self.literals.interp_segs(interp_id).to_vec();
 
     let mut out = String::new();

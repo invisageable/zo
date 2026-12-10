@@ -1,0 +1,46 @@
+-- tests-run-pass: the result of a call can be called at once. The
+-- callee is a value, not a name, and an argument that lands in the
+-- register holding it must not overwrite it.
+-- @cmd — zo run call_on_call_result.zo
+
+fun double(x: int) -> int {
+  return x * 2;
+}
+
+fun add(a: int, b: int) -> int {
+  return a + b;
+}
+
+fun pick() -> Fn(int) -> int {
+  return double;
+}
+
+fun pick_binary(flag: bool) -> Fn(int, int) -> int {
+  return add;
+}
+
+fun make_adder(n: int) -> Fn(int) -> int {
+  return fn(x: int) -> int => x + n;
+}
+
+fun main() {
+  showln(pick()(5));
+  showln(1 + pick()(5) * 3);
+  showln(pick_binary(true)(3, 4));
+  showln(make_adder(10)(pick()(6)));
+
+  -- A group after a call stays a group.
+  showln(double(2) * (3 + 4));
+
+  imu direct := pick()(21);
+
+  showln(direct);
+}
+
+-- EXPECTED OUTPUT:
+-- 10
+-- 31
+-- 7
+-- 22
+-- 28
+-- 42

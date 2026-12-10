@@ -1,0 +1,64 @@
+-- tests-run-pass: a closure copies each captured variable when it is
+-- created. A parameter is read from the function's arguments, and a
+-- `mut` local holds its current value, even when the last
+-- assignment in source order sits in a branch that did not run.
+-- @cmd — zo run closure_capture_parameter.zo
+
+fun make_adder(n: int) -> Fn(int) -> int {
+  return fn(x: int) -> int => x + n;
+}
+
+fun make_scaled(n: int, factor: int) -> Fn(int) -> int {
+  mut scale: int = factor;
+
+  scale = scale * 2;
+
+  return fn(x: int) -> int => x * scale + n;
+}
+
+fun make_based(flag: bool) -> Fn(int) -> int {
+  mut base: int = 1;
+
+  if flag {
+    base = 100;
+  }
+
+  return fn(x: int) -> int => x + base;
+}
+
+fun make_nested(n: int) -> Fn(int) -> int {
+  imu outer := fn(x: int) -> int {
+    imu inner := fn(y: int) -> int => y + n;
+
+    return inner(x) + n;
+  };
+
+  return outer;
+}
+
+fun main() {
+  imu add := make_adder(10);
+
+  showln(add(5));
+
+  imu scaled := make_scaled(1, 3);
+
+  showln(scaled(5));
+
+  imu low := make_based(false);
+  imu high := make_based(true);
+
+  showln(low(5));
+  showln(high(5));
+
+  imu nested := make_nested(100);
+
+  showln(nested(7));
+}
+
+-- EXPECTED OUTPUT:
+-- 15
+-- 31
+-- 6
+-- 105
+-- 207

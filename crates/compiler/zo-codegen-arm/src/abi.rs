@@ -145,16 +145,49 @@ pub enum AbiArg {
   Stack { stack_offset: u32, size: u32 },
 }
 
+/// How to widen a narrow general-purpose return value to 64 bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpExtend {
+  /// Width of the returned value in bits.
+  pub bits: u8,
+  /// Whether the bits above it copy its sign bit, or are zero.
+  pub is_signed: bool,
+}
+
+impl GpExtend {
+  /// Width of a C `bool` in bits.
+  const BOOL_BITS: u8 = 8;
+  /// Width of a `char`, a Unicode scalar, in bits.
+  const CHAR_BITS: u8 = 32;
+
+  /// The extension for an integer of the given shape, or `None`
+  /// when it fills the register. `int` is C's 32-bit `int`.
+  fn of_int(signed: bool, width: IntWidth) -> Option<Self> {
+    let bits = match width {
+      IntWidth::S8 | IntWidth::U8 => 8,
+      IntWidth::S16 | IntWidth::U16 => 16,
+      IntWidth::S32 | IntWidth::U32 | IntWidth::Arch => 32,
+      IntWidth::S64 | IntWidth::U64 => return None,
+    };
+
+    Some(Self {
+      bits,
+      is_signed: signed,
+    })
+  }
+}
+
 /// Return-value placement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AbiRet {
   Void,
-  /// `sign_extend`: the C function returns a 32-bit
-  /// signed value in W0; SXTW to X0 so zo's signed
-  /// comparisons see the correct sign bit.
+  /// `extend`: the C function returns a value narrower than
+  /// the register and leaves the bits above it unspecified. zo
+  /// keeps every integer extended over the whole register by
+  /// its own signedness, so the caller extends it here.
   Gp {
     reg: Register,
-    sign_extend: bool,
+    extend: Option<GpExtend>,
   },
 
   /// `widen = true` means the C side of the FFI returned
@@ -350,17 +383,27 @@ fn classify_ret(
 ) -> AbiRet {
   match query.resolve(ret_ty) {
     Ty::Unit | Ty::Error => AbiRet::Void,
-    Ty::Int { signed, width } => {
-      let narrow = signed && !matches!(width, IntWidth::S64 | IntWidth::U64);
-
-      AbiRet::Gp {
-        reg: X0,
-        sign_extend: narrow,
-      }
-    }
-    Ty::Bool | Ty::Char | Ty::Str | Ty::Bytes => AbiRet::Gp {
+    Ty::Int { signed, width } => AbiRet::Gp {
       reg: X0,
-      sign_extend: false,
+      extend: GpExtend::of_int(signed, width),
+    },
+    Ty::Bool => AbiRet::Gp {
+      reg: X0,
+      extend: Some(GpExtend {
+        bits: GpExtend::BOOL_BITS,
+        is_signed: false,
+      }),
+    },
+    Ty::Char => AbiRet::Gp {
+      reg: X0,
+      extend: Some(GpExtend {
+        bits: GpExtend::CHAR_BITS,
+        is_signed: false,
+      }),
+    },
+    Ty::Str | Ty::Bytes => AbiRet::Gp {
+      reg: X0,
+      extend: None,
     },
     Ty::Float(w) => AbiRet::Fp {
       reg: D0,
@@ -369,7 +412,7 @@ fn classify_ret(
     Ty::Struct(sid) => classify_struct_ret(sid, query, state),
     _ => AbiRet::Gp {
       reg: X0,
-      sign_extend: false,
+      extend: None,
     },
   }
 }

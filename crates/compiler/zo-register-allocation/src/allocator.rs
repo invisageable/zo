@@ -1,6 +1,7 @@
 use crate::{
   ALLOCATABLE_FP, ALLOCATABLE_GP, EmitTiming, FnKey, FunctionInfo, RegAlloc,
   RegisterClass, SPAWN_ARGS_SLOTS, SpillKind, SpillOp, flat_struct_slots_of,
+  lowers_to_runtime_call,
 };
 
 use zo_interner::{Interner, Symbol};
@@ -369,6 +370,51 @@ fn reload_spilled_uses(
   });
 }
 
+/// Number of arguments the calling convention passes in registers.
+const REGISTER_ARGUMENTS: usize = 8;
+
+/// Move the callee of an indirect call to its spill slot when an
+/// argument is about to overwrite its register.
+///
+/// Argument `i` goes to `X_i`, and the backend reads the callee
+/// after it has placed the arguments. A callee held in one of
+/// those registers (the result of a call sits in `X0`) would be
+/// gone by then, so it becomes a stack operand of the call.
+fn park_clobbered_callee(
+  state: &mut AllocState,
+  site: &Site<'_>,
+  result: &mut RegAlloc,
+) {
+  let Insn::CallIndirect { callee, args, .. } = site.insn else {
+    return;
+  };
+
+  let Some(reg) = state.gp.get(*callee) else {
+    return;
+  };
+
+  if usize::from(reg) >= args.len().min(REGISTER_ARGUMENTS) {
+    return;
+  }
+
+  let slot = state.spill_slot(callee.0);
+
+  result.spill_ops.push(SpillOp {
+    insn_idx: site.insn_idx,
+    timing: EmitTiming::Before,
+    kind: SpillKind::Store {
+      reg,
+      slot,
+      class: RegisterClass::GP,
+    },
+  });
+
+  result
+    .stack_operands
+    .insert((site.insn_idx, callee.0), slot);
+  state.free_value(*callee);
+}
+
 /// Read-only inputs threaded through `allocate_function`.
 /// Bundled into a context struct so the allocator entry
 /// point stays at two arguments — input + output — rather
@@ -516,69 +562,7 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
       continue;
     }
 
-    // Every `ArrayLiteral` heap-allocates via `_malloc`
-    // (both empty and non-empty paths — `[]T` is dynamic
-    // by type, so stack-allocating non-empty literals
-    // breaks `arr.push`'s `_realloc` on a stack pointer);
-    // `ArrayPush` itself may also call `_realloc` when
-    // capacity is exhausted. Either makes the function
-    // non-leaf and forces FP/LR save in the prologue.
-    if matches!(insn, Insn::ArrayLiteral { .. })
-      || matches!(insn, Insn::ArrayPush { .. })
-    {
-      has_calls = true;
-    }
-
-    // Concurrency insns all lower to `BL` into the
-    // runtime. The function needs a full non-leaf
-    // prologue (FP/LR save + caller-save reserve)
-    // or the emitted caller-save `STR`s land in
-    // garbage memory and the return address gets
-    // clobbered.
-    if matches!(
-      insn,
-      Insn::ChannelCreate { .. }
-        | Insn::ChannelSend { .. }
-        | Insn::ChannelRecv { .. }
-        | Insn::ChannelClose { .. }
-        | Insn::TaskSpawn { .. }
-        | Insn::TaskAwait { .. }
-        | Insn::TaskCancelled { .. }
-        | Insn::TaskCancel { .. }
-        | Insn::NurseryEnd { .. }
-        | Insn::SelectWait { .. }
-        | Insn::StrSlice { .. }
-        | Insn::ToStr { .. }
-        | Insn::StringFormat { .. }
-        // `CoerceToDyn` lowers to `BL zo_dyn_box`;
-        // `DynDispatch` lowers to `BLR x16` through a
-        // vtable slot. Both clobber X30 — the function
-        // must save FP/LR in its prologue or the
-        // surrounding `ret` returns to whatever happened
-        // to land in X30 (often itself → infinite loop).
-        | Insn::CoerceToDyn { .. }
-        | Insn::DynDispatch { .. }
-        | Insn::TestBegin { .. }
-        | Insn::TestRun { .. }
-        | Insn::TestSummary
-    ) {
-      has_calls = true;
-    }
-
-    // `Insn::BinOp` on `Str` operands lowers to runtime
-    // calls — `_memcmp` for `Eq`/`Neq`, `zo_str_concat`
-    // for `Concat` (see arm codegen). Without this gate,
-    // the leaf-frame skips the caller-save reserve and
-    // the emitted spills overwrite the function's own
-    // stack — crashes any function whose body compares
-    // or concatenates `str` values.
-    if let Insn::BinOp { ty_id, op, .. } = insn
-      && ty_id.0 == 4
-      && matches!(
-        op,
-        zo_sir::BinOp::Eq | zo_sir::BinOp::Neq | zo_sir::BinOp::Concat
-      )
-    {
+    if lowers_to_runtime_call(insn) {
       has_calls = true;
     }
 
@@ -590,6 +574,7 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
       // register or, when the call reads more values than the
       // class has registers, as a declared stack operand.
       reload_spilled_uses(&mut state, &site, result);
+      park_clobbered_callee(&mut state, &site, result);
 
       // Snapshot the pre-call register state: where codegen's
       // argument staging finds each operand that has a register.

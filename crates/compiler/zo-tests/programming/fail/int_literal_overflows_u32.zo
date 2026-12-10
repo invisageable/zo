@@ -1,0 +1,39 @@
+-! # how to errors: int_literal_overflows_u32.zo
+-!
+-! @cmd: `zo build int_literal_overflows_u32.zo`
+-!
+-! An enum discriminant and a channel capacity are 32-bit
+-! values. A literal past 4294967295 does not fit, and the
+-! compiler says so instead of keeping its low 32 bits.
+
+enum Level {
+  -- Mistake: 2^32 does not fit a discriminant.
+  Low = 4294967296,
+  High,
+}
+
+fun main() {
+  nursery {
+    -- Mistake: 2^32 + 2 does not fit a capacity.
+    imu (tx, rx) := channel(4294967298);
+
+    tx.send(1);
+    showln(rx.recv());
+  }
+}
+
+-- EXPECTED OUTPUT:
+-- [E0502] Error • Integer overflow
+--     ╭─[ int_literal_overflows_u32.zo:11:9 ]
+--     │
+--  11 │   Low = 4294967296,
+--     │         ─────┬────
+--     │              ╰────── value overflows this type
+-- ────╯
+-- [E0502] Error • Integer overflow
+--     ╭─[ int_literal_overflows_u32.zo:18:29 ]
+--     │
+--  18 │     imu (tx, rx) := channel(4294967298);
+--     │                             ─────┬────
+--     │                                  ╰────── value overflows this type
+-- ────╯

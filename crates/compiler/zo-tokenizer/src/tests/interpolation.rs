@@ -95,8 +95,7 @@ fn segments_for(source: &str) -> Vec<InterpSegment> {
     return Vec::new();
   }
 
-  let packed = result.tokens.literal_indices[0];
-  let interp_id = packed >> 16;
+  let interp_id = result.tokens.literal_indices[0];
 
   result.literals.interp_segs(interp_id).to_vec()
 }
@@ -140,8 +139,7 @@ fn roundtrip(content: &str) -> bool {
     return false;
   }
 
-  let packed = result.tokens.literal_indices[0];
-  let interp_id = packed >> 16;
+  let interp_id = result.tokens.literal_indices[0];
   let segments = result.literals.interp_segs(interp_id);
 
   reconstruct(segments, &interner) == content
@@ -383,6 +381,35 @@ fn backslash_in_braces_not_variable() {
     assert!(
       !matches!(seg, InterpSegment::Variable(_)),
       "backslash in braces should not produce Variable"
+    );
+  }
+}
+
+/// Number of interpolated strings past which a 16-bit segment
+/// index would wrap.
+const MORE_THAN_U16_STRINGS: usize = 70_000;
+
+#[test]
+fn segment_index_is_not_limited_to_16_bits() {
+  let source = (0..MORE_THAN_U16_STRINGS)
+    .map(|i| format!("\"{{name_{i}}}\""))
+    .collect::<Vec<_>>()
+    .join(" ");
+
+  let mut interner = Interner::new();
+  let result = Tokenizer::new(&source, &mut interner).tokenize();
+
+  for i in [0, 65_535, 65_536, MORE_THAN_U16_STRINGS - 1] {
+    assert_eq!(result.tokens.kinds[i], Token::InterpString);
+
+    let segments = result
+      .literals
+      .interp_segs(result.tokens.literal_indices[i]);
+
+    assert_eq!(
+      reconstruct(segments, &interner),
+      format!("{{name_{i}}}"),
+      "string {i} reads another string's segments",
     );
   }
 }

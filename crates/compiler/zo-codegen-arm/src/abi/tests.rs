@@ -501,6 +501,67 @@ fn ret_int_lands_in_x0() {
   assert!(matches!(abi.ret, AbiRet::Gp { reg: X0, .. }));
 }
 
+/// A narrow return is extended from its own width by its own
+/// signedness: the callee leaves the bits above it unspecified.
+#[test]
+fn ret_narrow_int_is_extended_from_its_width() {
+  let cases = [
+    (true, IntWidth::S8, Some((8, true))),
+    (true, IntWidth::S16, Some((16, true))),
+    (true, IntWidth::S32, Some((32, true))),
+    (true, IntWidth::Arch, Some((32, true))),
+    (false, IntWidth::U8, Some((8, false))),
+    (false, IntWidth::U16, Some((16, false))),
+    (false, IntWidth::U32, Some((32, false))),
+    (true, IntWidth::S64, None),
+    (false, IntWidth::U64, None),
+  ];
+
+  for (signed, width, expected) in cases {
+    let mut q = Q::new();
+    let ty = q.ty(Ty::Int { signed, width });
+    let abi = classify(&[], ty, &q.query());
+
+    assert_eq!(
+      abi.ret,
+      AbiRet::Gp {
+        reg: X0,
+        extend: expected.map(|(bits, is_signed)| GpExtend { bits, is_signed }),
+      },
+      "{width:?}",
+    );
+  }
+}
+
+#[test]
+fn ret_bool_and_char_are_zero_extended() {
+  let mut q = Q::new();
+  let boolean = q.ty(Ty::Bool);
+  let character = q.ty(Ty::Char);
+
+  assert_eq!(
+    classify(&[], boolean, &q.query()).ret,
+    AbiRet::Gp {
+      reg: X0,
+      extend: Some(GpExtend {
+        bits: 8,
+        is_signed: false,
+      }),
+    },
+  );
+
+  assert_eq!(
+    classify(&[], character, &q.query()).ret,
+    AbiRet::Gp {
+      reg: X0,
+      extend: Some(GpExtend {
+        bits: 32,
+        is_signed: false,
+      }),
+    },
+  );
+}
+
 #[test]
 fn ret_f64_lands_in_d0_no_widen() {
   let mut q = Q::new();

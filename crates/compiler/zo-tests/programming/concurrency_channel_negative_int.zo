@@ -1,0 +1,53 @@
+-- tests-run-pass: a channel carries an `int` in four bytes. The
+-- receiver, through `recv` or `select`, extends them with the
+-- sign, so a negative value stays negative.
+-- @cmd — zo run concurrency_channel_negative_int.zo
+
+fun producer(tx: Tx<int>) {
+  tx.send(-7);
+  tx.send(0 - 2000000000);
+  tx.close();
+}
+
+fun consumer(rx: Rx<int>) {
+  imu a: int = rx.recv();
+  imu b: int = rx.recv();
+
+  showln(a);
+  showln(b);
+  showln(a + b);
+
+  if a < 0 {
+    showln("negative");
+  }
+}
+
+fun selected(tx: Tx<int>) {
+  tx.send(-42);
+}
+
+fun main() {
+  nursery {
+    imu (tx, rx) := channel(2);
+
+    spawn producer(tx);
+    spawn consumer(rx);
+  }
+
+  nursery {
+    imu (tx, rx) := channel(1);
+
+    spawn selected(tx);
+
+    select {
+      rx => fn(value: int) => showln(value + 1),
+    }
+  }
+}
+
+-- EXPECTED OUTPUT:
+-- -7
+-- -2000000000
+-- -2000000007
+-- negative
+-- -41

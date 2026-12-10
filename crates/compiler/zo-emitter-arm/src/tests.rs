@@ -363,3 +363,170 @@ fn emit_low_bits_extend_encodings() {
   assert_eq!(read_insn(&emitter.code(), 4), 0x9340_3C41);
   assert_eq!(read_insn(&emitter.code(), 8), 0x9340_7C41);
 }
+
+/// An add or subtract immediate holds 12 bits. Past 4095 the value
+/// is split into a shifted high part and a low part. Verified
+/// against the clang assembler for arm64
+/// (`add x1,x2,#4095 = 913ffc41`, `add x1,x2,#1,lsl #12 = 91400441`,
+/// `sub sp,sp,#1,lsl #12 = d14007ff`, `sub sp,sp,#8 = d10023ff`,
+/// `add x1,x2,#15,lsl #12 = 91403c41`, `add x1,x1,#4095 = 913ffc21`).
+#[test]
+fn emit_add_sub_imm_past_twelve_bits() {
+  let mut emitter = ARM64Emitter::new();
+  let x1 = Register::new(1);
+  let x2 = Register::new(2);
+  let sp = Register::new(31);
+
+  emitter.emit_add_imm(x1, x2, 4095);
+  emitter.emit_add_imm(x1, x2, 4096);
+  emitter.emit_sub_imm(sp, sp, 4104);
+  emitter.emit_add_imm(x1, x2, u16::MAX);
+
+  let code = emitter.code();
+
+  assert_eq!(read_insn(&code, 0), 0x913F_FC41);
+  assert_eq!(read_insn(&code, 4), 0x9140_0441);
+  assert_eq!(read_insn(&code, 8), 0xD140_07FF);
+  assert_eq!(read_insn(&code, 12), 0xD100_23FF);
+  assert_eq!(read_insn(&code, 16), 0x9140_3C41);
+  assert_eq!(read_insn(&code, 20), 0x913F_FC21);
+  assert_eq!(code.len(), 24);
+}
+
+/// The last offset a 64-bit store encodes
+/// (`str x1,[x2,#32760] = f93ffc41`).
+#[test]
+fn emit_str_at_the_largest_offset() {
+  let mut emitter = ARM64Emitter::new();
+
+  emitter.emit_str(Register::new(1), Register::new(2), 32760);
+
+  assert_eq!(read_insn(&emitter.code(), 0), 0xF93F_FC41);
+}
+
+#[test]
+#[should_panic(expected = "has no encoding")]
+fn emit_str_refuses_an_unaligned_offset() {
+  ARM64Emitter::new().emit_str(Register::new(1), Register::new(2), 12);
+}
+
+#[test]
+#[should_panic(expected = "has no encoding")]
+fn emit_ldr_refuses_a_negative_offset() {
+  ARM64Emitter::new().emit_ldr(Register::new(1), Register::new(2), -8);
+}
+
+#[test]
+#[should_panic(expected = "has no encoding")]
+fn emit_ldrb_refuses_an_offset_past_twelve_bits() {
+  ARM64Emitter::new().emit_ldrb(Register::new(1), Register::new(2), 4096);
+}
+
+#[test]
+#[should_panic(expected = "has no encoding")]
+fn emit_cmp_imm_refuses_a_value_past_twelve_bits() {
+  ARM64Emitter::new().emit_cmp_imm(Register::new(1), 4096);
+}
+
+/// Offset of the text section inside its page in these tests.
+const TEXT_IN_PAGE: u32 = 0x800;
+
+fn text_address(offset: u32) -> crate::TextAddress {
+  crate::TextAddress {
+    offset,
+    page_offset: TEXT_IN_PAGE,
+  }
+}
+
+/// `ADRP` counts pages from the page of the instruction, with the
+/// section starting 0x800 into its page. A site at offset 0 sits in
+/// page 0 and a target at offset 0x1000 in page 1, 0x800 into it:
+/// `adrp x1, +1` is `b0000001`, `add x1, x1, #0x800` is `91200021`.
+#[test]
+fn patch_page_address_forward_across_a_page() {
+  let mut emitter = ARM64Emitter::new();
+
+  emitter.emit_address_placeholder(Register::new(1));
+
+  let mut code = emitter.code();
+
+  crate::patch_page_address(&mut code, text_address(0), text_address(0x1000));
+
+  assert_eq!(read_insn(&code, 0), 0xB000_0001);
+  assert_eq!(read_insn(&code, 4), 0x9120_0021);
+}
+
+/// A site at offset 0x2000 (page 2) and a target at offset 0x10
+/// (page 0, 0x810 into it): `adrp x1, -2` is `d0ffffe1`,
+/// `add x1, x1, #0x810` is `91204021`.
+#[test]
+fn patch_page_address_backward() {
+  let mut emitter = ARM64Emitter::new();
+
+  for _ in 0..0x800 {
+    emitter.emit_nop();
+  }
+
+  emitter.emit_address_placeholder(Register::new(1));
+
+  let mut code = emitter.code();
+
+  crate::patch_page_address(
+    &mut code,
+    text_address(0x2000),
+    text_address(0x10),
+  );
+
+  assert_eq!(read_insn(&code, 0x2000), 0xD0FF_FFE1);
+  assert_eq!(read_insn(&code, 0x2004), 0x9120_4021);
+}
+
+/// Patching a compare-and-branch keeps which one it is.
+#[test]
+fn patch_cbz_at_keeps_a_cbnz() {
+  let mut emitter = ARM64Emitter::new();
+
+  emitter.emit_cbnz(Register::new(3), 0);
+  emitter.patch_cbz_at(0, 2);
+
+  let mut expected = ARM64Emitter::new();
+
+  expected.emit_cbnz(Register::new(3), 8);
+
+  assert_eq!(
+    read_insn(&emitter.code(), 0),
+    read_insn(&expected.code(), 0)
+  );
+}
+
+/// A conditional branch reaches 1 MiB either way.
+#[test]
+fn emit_bcond_at_the_edge_of_its_reach() {
+  let mut emitter = ARM64Emitter::new();
+
+  emitter.emit_bcond(COND_EQ, (1 << 20) - 4);
+  emitter.emit_bcond(COND_EQ, -(1 << 20));
+
+  assert_eq!(emitter.code().len(), 8);
+}
+
+#[test]
+#[should_panic(expected = "has no encoding")]
+fn emit_bcond_refuses_a_target_past_its_reach() {
+  ARM64Emitter::new().emit_bcond(COND_EQ, 1 << 20);
+}
+
+#[test]
+#[should_panic(expected = "has no encoding")]
+fn patch_b_at_refuses_a_target_past_its_reach() {
+  let mut emitter = ARM64Emitter::new();
+
+  emitter.emit_b(0);
+  emitter.patch_b_at(0, 1 << 27);
+}
+
+#[test]
+#[should_panic(expected = "has no encoding")]
+fn emit_adr_refuses_a_target_past_its_reach() {
+  ARM64Emitter::new().emit_adr(Register::new(1), 1 << 20);
+}

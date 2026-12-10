@@ -1,0 +1,599 @@
+-- tests-run-pass: a program with more than 1 MiB of machine
+-- code. `early` sits that far from the string it prints, and the
+-- `if` in `filler` jumps over a body that long. Both the address
+-- and the branch reach their target.
+-- @cmd — zo run code_past_one_megabyte.zo
+
+struct Big {
+  f0: int,
+  f1: int,
+  f2: int,
+  f3: int,
+  f4: int,
+  f5: int,
+  f6: int,
+  f7: int,
+  f8: int,
+  f9: int,
+  f10: int,
+  f11: int,
+  f12: int,
+  f13: int,
+  f14: int,
+  f15: int,
+  f16: int,
+  f17: int,
+  f18: int,
+  f19: int,
+  f20: int,
+  f21: int,
+  f22: int,
+  f23: int,
+  f24: int,
+  f25: int,
+  f26: int,
+  f27: int,
+  f28: int,
+  f29: int,
+  f30: int,
+  f31: int,
+  f32: int,
+  f33: int,
+  f34: int,
+  f35: int,
+  f36: int,
+  f37: int,
+  f38: int,
+  f39: int,
+}
+
+fun early() {
+  showln("first");
+}
+
+-- Each `showln` of a struct expands to its own printer, about 6 KiB
+-- of code.
+fun filler(big: Big, on: bool) {
+  if on {
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+    showln(big);
+  } else {
+    showln("skipped");
+  }
+}
+
+fun late() {
+  showln("last");
+}
+
+fun main() {
+  imu big := Big {
+    f0 = 0,
+    f1 = 1,
+    f2 = 2,
+    f3 = 3,
+    f4 = 4,
+    f5 = 5,
+    f6 = 6,
+    f7 = 7,
+    f8 = 8,
+    f9 = 9,
+    f10 = 10,
+    f11 = 11,
+    f12 = 12,
+    f13 = 13,
+    f14 = 14,
+    f15 = 15,
+    f16 = 16,
+    f17 = 17,
+    f18 = 18,
+    f19 = 19,
+    f20 = 20,
+    f21 = 21,
+    f22 = 22,
+    f23 = 23,
+    f24 = 24,
+    f25 = 25,
+    f26 = 26,
+    f27 = 27,
+    f28 = 28,
+    f29 = 29,
+    f30 = 30,
+    f31 = 31,
+    f32 = 32,
+    f33 = 33,
+    f34 = 34,
+    f35 = 35,
+    f36 = 36,
+    f37 = 37,
+    f38 = 38,
+    f39 = 39,
+  };
+
+  early();
+  filler(big, false);
+  late();
+}
+
+-- EXPECTED OUTPUT:
+-- first
+-- skipped
+-- last

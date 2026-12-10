@@ -1,0 +1,23 @@
+-- tests-run-pass: a `u64` with its top bit set is a large value.
+-- The printer reads the sign bit only for signed types.
+-- @cmd — zo run show_unsigned_64.zo
+
+fun main() {
+  imu big: u64 = 18446744073709551615;
+  imu half: u64 = 9223372036854775808;
+  imu small: u64 = 42;
+  imu negative: s64 = 0 - 42;
+
+  showln(big);
+  showln(half);
+  showln(small);
+  showln(negative);
+  showln("{big} and {negative}");
+}
+
+-- EXPECTED OUTPUT:
+-- 18446744073709551615
+-- 9223372036854775808
+-- 42
+-- -42
+-- 18446744073709551615 and -42

@@ -2551,11 +2551,8 @@ impl<'a> Parser<'a> {
         Some(NodeValue::Symbol(symbol))
       }
       Token::InterpString => {
-        // Packed: low 16 = string_literals index,
-        // high 16 = interp_ranges index.
-        let packed = self.tokens.literal_indices[self.pos];
-        // Store packed value so executor can unpack both.
-        Some(NodeValue::Literal(packed))
+        // The index of the string's segment list.
+        Some(NodeValue::Literal(self.tokens.literal_indices[self.pos]))
       }
       Token::String | Token::RawString | Token::StyleValue => {
         let lit_index = self.tokens.literal_indices[self.pos];

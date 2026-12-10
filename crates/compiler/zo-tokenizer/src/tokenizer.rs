@@ -1740,31 +1740,15 @@ impl<'a> Tokenizer<'a> {
       let string_content = unescaped.as_str();
 
       if has_interpolation {
-        // Parse segments and store in side table.
+        // The literal is the index of the segment list alone. The
+        // whole string is not kept: nothing reads it back.
         let interp_id = self.parse_interp_segments(string_content);
-        // Also intern the full string for the tree node.
-        let symbol = self.interner.intern(string_content);
-        let str_id = self.literals.push_string_symbol(symbol);
-        // Encode both indices: str_id in literal_indices,
-        // interp_id stored via push_with_literal on a
-        // parallel field. We pack interp_id into the high
-        // 16 bits of the literal index.
-        debug_assert!(
-          str_id <= 0xFFFF,
-          "string_literals overflow: {str_id} > 65535"
-        );
-        debug_assert!(
-          interp_id <= 0xFFFF,
-          "interp_ranges overflow: {interp_id} > 65535"
-        );
-
-        let packed = str_id | ((interp_id as u32) << 16);
 
         self.tokens.push_with_literal(
           Token::InterpString,
           start as u32,
           len,
-          packed,
+          interp_id,
         );
       } else {
         // Intern the string

@@ -101,17 +101,16 @@ pub(crate) const FAT_MAGIC_64: u32 = 0xcafebabf; // 64-bit fat binary magic numb
 
 // Memory layout constants
 pub(crate) const PAGE_SIZE: u32 = 0x1000; // 4KB page size (legacy; segment alignment uses SEGMENT_ALIGN below)
-/// File offset where `__TEXT,__text` begins. The region
-/// `[0, CODE_OFFSET)` holds the mach_header_64 + every
-/// load command. Currently 2 KiB — the prior 1 KiB was
-/// tight enough that adding one more `LC_LOAD_DYLIB`
-/// (e.g. another preloaded provider crate) overflowed
-/// the budget: `sizeofcmds` in the header outgrew this
-/// constant, the writer truncated the LCs to fit, and
-/// dyld then read garbage past the legitimate LCs.
-/// 2 KiB gives ~10-12 extra `LC_LOAD_DYLIB`s of slack;
-/// bump again if it shows up as a hard cap.
+/// Smallest file offset at which `__TEXT,__text` begins. The
+/// region before it holds the `mach_header_64` and every load
+/// command. A binary with more load commands than fit here starts
+/// its code whole pages later: see [`MachO::code_offset_for`].
 pub const CODE_OFFSET: u32 = 0x800;
+
+/// Offset of the start of `__text` inside its 4 KiB page. Code
+/// that forms addresses with `ADRP` counts pages from here, so
+/// every code offset the writer accepts keeps this remainder.
+pub const TEXT_START_IN_PAGE: u32 = CODE_OFFSET % PAGE_SIZE;
 
 /// Page alignment required for mach-o segments on Apple
 /// Silicon (arm64) — 16 KB. dyld rejects segments that are
@@ -125,10 +124,21 @@ pub const SEGMENT_ALIGN: u32 = 0x4000;
 pub const VM_BASE: u64 = 0x100000000; // Base VM address for 64-bit executables
 pub(crate) const TEXT_VM_ADDR: u64 = VM_BASE;
 
-/// Virtual memory address of the start of the code section.
-/// Function offsets within the emitted code add to this to
-/// produce a runnable address.
+/// Virtual memory address of the start of the code section when
+/// the code sits at [`CODE_OFFSET`]. A linked binary asks
+/// [`MachO::text_base`], which follows the offset it was given.
 pub const TEXT_SECTION_BASE: u64 = VM_BASE + CODE_OFFSET as u64;
+
+/// Upper bound, in bytes, of the header plus every load command
+/// that is not an `LC_LOAD_DYLIB`: four segments with their
+/// sections, the dyld info, the dynamic linker, the UUID, the build
+/// and source versions, the entry point, both symbol tables and the
+/// code signature. They add up to 928 bytes at most.
+pub const FIXED_COMMANDS_BUDGET: u32 = 1024;
+
+/// Largest library ordinal a symbol can name. The two values above
+/// it mean "dynamic lookup" and "the executable itself".
+pub const MAX_DYLIB_ORDINAL: usize = 253;
 
 /// Round `size` up to the next `SEGMENT_ALIGN` boundary.
 #[inline]
@@ -422,6 +432,9 @@ pub(crate) const REFERENCE_FLAG_PRIVATE_UNDEFINED_LAZY: u16 = 0x5;
 // Bind opcodes (dyld non-lazy binding)
 pub const BIND_OPCODE_DONE: u8 = 0x00;
 pub const BIND_OPCODE_SET_DYLIB_ORDINAL_IMM: u8 = 0x10;
+pub const BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB: u8 = 0x20;
+/// Largest value the immediate half of a bind opcode holds.
+const BIND_IMMEDIATE_MASK: u8 = 0x0F;
 pub const BIND_OPCODE_SET_SYMBOL_TRAILING: u8 = 0x40;
 pub const BIND_OPCODE_SET_TYPE_IMM: u8 = 0x50;
 pub const BIND_OPCODE_SET_SEGMENT_AND_OFFSET: u8 = 0x70;
@@ -1383,6 +1396,8 @@ pub struct MachO {
   /// `data_vm_addr` and `data_file_offset` (both segments
   /// start at the end of the prior one).
   text_segment_size: u32,
+  /// File offset of `__text`. See [`MachO::code_offset_for`].
+  code_offset: u32,
   /// Page-rounded file/vm size of the `__DATA` segment.
   /// Set by `add_data_segment`. Drives `linkedit_vm_addr`
   /// and `linkedit_file_offset`.
@@ -1464,8 +1479,65 @@ impl MachO {
       bind_data: Vec::new(),
       dyld_info_cmd_offset: None,
       text_segment_size: 0,
+      code_offset: CODE_OFFSET,
       data_segment_size: 0,
     }
+  }
+
+  /// Bytes one `LC_LOAD_DYLIB` command takes for the library at
+  /// `path`: the fixed part, the path with its terminator, padded
+  /// to 8 bytes.
+  pub const fn dylib_command_size(path: &str) -> usize {
+    (std::mem::size_of::<DylibCommand>() + path.len() + 1 + 7)
+      & ALIGNMENT_8BYTE_MASK
+  }
+
+  /// The file offset `__text` needs so that the header and the
+  /// load commands fit before it, for a binary that loads the
+  /// libraries at `dylib_paths`.
+  ///
+  /// The offset grows from [`CODE_OFFSET`] in whole pages, so
+  /// the code keeps its position inside a page and the
+  /// page-relative addresses already in it stay right.
+  pub fn code_offset_for<'a>(
+    dylib_paths: impl IntoIterator<Item = &'a str>,
+  ) -> u32 {
+    let needed = dylib_paths
+      .into_iter()
+      .map(|path| Self::dylib_command_size(path) as u32)
+      .sum::<u32>()
+      + FIXED_COMMANDS_BUDGET;
+
+    let extra_pages = needed.saturating_sub(CODE_OFFSET).div_ceil(PAGE_SIZE);
+
+    CODE_OFFSET + extra_pages * PAGE_SIZE
+  }
+
+  /// Place `__text` at `code_offset`, a value from
+  /// [`MachO::code_offset_for`]. Call it before anything that
+  /// reads an address: segments, symbols, the entry point.
+  pub fn set_code_offset(&mut self, code_offset: u32) {
+    debug_assert_eq!(code_offset % PAGE_SIZE, TEXT_START_IN_PAGE);
+
+    self.code_offset = code_offset;
+  }
+
+  /// File offset of `__text`.
+  #[inline]
+  pub fn code_offset(&self) -> u32 {
+    self.code_offset
+  }
+
+  /// Address where `__text` is mapped at runtime.
+  #[inline]
+  pub fn text_base(&self) -> u64 {
+    VM_BASE + self.code_offset as u64
+  }
+
+  /// Size of the `__TEXT` segment for `code_len` bytes of code.
+  #[inline]
+  pub fn text_segment_size_for(&self, code_len: usize) -> u32 {
+    round_up_segment(self.code_offset + code_len as u32)
   }
 
   /// Address where the `__DATA` segment is mapped at
@@ -1751,8 +1823,8 @@ impl MachO {
   /// the final code size.
   #[inline(always)]
   pub fn add_text_segment(&mut self) {
-    let code_offset = CODE_OFFSET;
-    let segment_size = round_up_segment(code_offset + self.code.len() as u32);
+    let code_offset = self.code_offset;
+    let segment_size = self.text_segment_size_for(self.code.len());
 
     self.text_segment_size = segment_size;
 
@@ -2111,10 +2183,7 @@ impl MachO {
   ///   "/usr/lib/libSystem.B.dylib")
   pub fn add_dylib(&mut self, path: &str) {
     let path_with_null = format!("{path}\0");
-    let path_len = path_with_null.len();
-
-    let cmdsize = (std::mem::size_of::<DylibCommand>() + path_len + 7)
-      & ALIGNMENT_8BYTE_MASK;
+    let cmdsize = Self::dylib_command_size(path);
 
     let cmd = DylibCommand {
       cmd: LC_LOAD_DYLIB,
@@ -2391,7 +2460,7 @@ impl MachO {
       segname: Self::make_cstring("__TEXT"),
       addr: TEXT_VM_ADDR + self.code.len() as u64,
       size: data.len() as u64,
-      offset: (CODE_OFFSET as usize + self.code.len()) as u32,
+      offset: (self.code_offset as usize + self.code.len()) as u32,
       align: 2, // 2^2 = 4 byte alignment
       reloff: 0,
       nreloc: 0,
@@ -2418,7 +2487,7 @@ impl MachO {
       segname: Self::make_cstring("__TEXT"),
       addr: TEXT_VM_ADDR + self.code.len() as u64,
       size: data.len() as u64,
-      offset: (CODE_OFFSET as usize + self.code.len()) as u32,
+      offset: (self.code_offset as usize + self.code.len()) as u32,
       align: 3, // 2^3 = 8 byte alignment
       reloff: 0,
       nreloc: 0,
@@ -2445,7 +2514,7 @@ impl MachO {
       segname: Self::make_cstring("__TEXT"),
       addr: TEXT_VM_ADDR + self.code.len() as u64,
       size: data.len() as u64,
-      offset: (CODE_OFFSET as usize + self.code.len()) as u32,
+      offset: (self.code_offset as usize + self.code.len()) as u32,
       align: 4, // 2^4 = 16 byte alignment
       reloff: 0,
       nreloc: 0,
@@ -5540,7 +5609,7 @@ impl MachO {
       segname: Self::make_cstring("__TEXT"),
       addr: TEXT_VM_ADDR + self.code.len() as u64,
       size: data.len() as u64,
-      offset: (CODE_OFFSET as usize + self.code.len()) as u32,
+      offset: (self.code_offset as usize + self.code.len()) as u32,
       align: 4,
       reloff: 0,
       nreloc: 0,
@@ -5605,7 +5674,7 @@ impl MachO {
       segname: Self::make_cstring("__TEXT"),
       addr: TEXT_VM_ADDR + self.code.len() as u64,
       size: dof_data.len() as u64,
-      offset: (CODE_OFFSET as usize + self.code.len()) as u32,
+      offset: (self.code_offset as usize + self.code.len()) as u32,
       align: 3,
       reloff: 0,
       nreloc: 0,
@@ -5864,7 +5933,7 @@ impl MachO {
       segname: Self::make_cstring("__TEXT"),
       addr: TEXT_VM_ADDR + self.code.len() as u64,
       size: data.len() as u64,
-      offset: (CODE_OFFSET as usize + self.code.len()) as u32,
+      offset: (self.code_offset as usize + self.code.len()) as u32,
       align: 4,
       reloff: 0,
       nreloc: 0,
@@ -5953,8 +6022,7 @@ impl MachO {
     // `output.resize(N, 0)` pad calls below would
     // truncate the buffer instead of zero-padding.
     if self.text_segment_size == 0 {
-      self.text_segment_size =
-        round_up_segment(CODE_OFFSET + self.code.len() as u32);
+      self.text_segment_size = self.text_segment_size_for(self.code.len());
     }
 
     if self.data_segment_size == 0 {
@@ -6293,7 +6361,17 @@ impl MachO {
     // file layout. The page-rounding refactor brings the
     // total padding down to ~one page or less per
     // boundary, but the pattern is still the right shape.
-    output.resize(CODE_OFFSET as usize, 0);
+    //
+    // The commands must end before the code: `resize` would cut
+    // the ones past it and dyld would read code as commands.
+    assert!(
+      output.len() <= self.code_offset as usize,
+      "{} bytes of header and load commands do not fit before the code at {}",
+      output.len(),
+      self.code_offset,
+    );
+
+    output.resize(self.code_offset as usize, 0);
 
     // Write code section in TEXT segment
     output.extend_from_slice(&self.code);
@@ -6481,10 +6559,16 @@ impl MachO {
     let mut data = Vec::new();
 
     for &(name, segment, offset, ordinal) in entries {
-      // SET_DYLIB_ORDINAL_IMM | ordinal — per-entry so a
-      // single opcode stream can resolve symbols from
-      // multiple dylibs (libSystem + libzo_runtime).
-      data.push(BIND_OPCODE_SET_DYLIB_ORDINAL_IMM | ordinal);
+      // The ordinal is set per entry so a single opcode stream
+      // can resolve symbols from several dylibs. The immediate
+      // form holds four bits. A larger ordinal follows its own
+      // opcode as a ULEB128.
+      if ordinal <= BIND_IMMEDIATE_MASK {
+        data.push(BIND_OPCODE_SET_DYLIB_ORDINAL_IMM | ordinal);
+      } else {
+        data.push(BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB);
+        push_uleb128(&mut data, ordinal as u64);
+      }
 
       // SET_SYMBOL_TRAILING_FLAGS_IMM | 0
       data.push(BIND_OPCODE_SET_SYMBOL_TRAILING);

@@ -84,6 +84,7 @@ fn compile_macho_and_inspect<F: FnOnce(&[u8])>(source: &str, check: F) {
     link_obj,
     zo_codegen_backend::Target::Arm64AppleDarwin,
   )
+  .expect("the program links")
   .executable;
 
   check(&binary);
@@ -121,10 +122,13 @@ fn compile_link_output_and_inspect<F: FnOnce(&zo_linker::LinkOutput)>(
   let artifact = codegen.generate(&sir);
   let link_obj = codegen.into_link_object(artifact);
 
-  check(&zo_linker::link_macho(
-    link_obj,
-    zo_codegen_backend::Target::Arm64AppleDarwin,
-  ));
+  check(
+    &zo_linker::link_macho(
+      link_obj,
+      zo_codegen_backend::Target::Arm64AppleDarwin,
+    )
+    .expect("the program links"),
+  );
 }
 
 fn contains_bytes(binary: &[u8], needle: &[u8]) -> bool {

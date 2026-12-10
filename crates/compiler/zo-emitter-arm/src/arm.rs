@@ -115,10 +115,115 @@ const IMM6_MASK: u32 = 0x3F;
 const IMM7_MASK: u32 = 0x7F;
 const IMM9_NEG1: u32 = 0x1FF;
 const IMM12_MASK: u32 = 0xFFF;
+/// Largest value of an unshifted 12-bit immediate.
+const IMM12_MAX: u32 = 0xFFF;
+/// Bit that selects `LSL #12` on an add/sub immediate.
+const IMM12_SHIFT_12: u32 = 1 << 22;
 const IMM19_MASK: u32 = 0x7FFFF;
-const IMM26_MASK: u32 = 0x3FFFFFF;
 const PAGE_MASK: u64 = 0xFFF;
 const PAGE_SHIFT: u32 = 12;
+
+/// Bits of a compare-and-branch word that say which one it is:
+/// register width and CBZ against CBNZ.
+const COMPARE_BRANCH_KIND_MASK: u32 = 0xFF00_0000;
+/// Reach of an `ADR` in bytes, either way.
+const ADR_REACH: i32 = 1 << 20;
+/// Number of bytes `emit_address_placeholder` emits.
+pub const ADDRESS_PLACEHOLDER_SIZE: u32 = 8;
+/// Width of a conditional branch's offset field.
+const IMM19_BITS: u32 = 19;
+/// Width of an unconditional branch's offset field.
+const IMM26_BITS: u32 = 26;
+
+/// The offset field of a branch `bits` wide, from a byte offset.
+///
+/// The field counts instructions and is signed. A target out of
+/// its reach would wrap to another address, so this stops the
+/// compiler.
+fn branch_field(offset: i32, bits: u32) -> u32 {
+  let words = offset >> 2;
+  let limit = 1 << (bits - 1);
+
+  assert!(
+    offset % 4 == 0 && (-limit..limit).contains(&words),
+    "branch offset {offset} has no encoding in {bits} bits",
+  );
+
+  (words as u32) & ((1 << bits) - 1)
+}
+
+/// Where a location of the text section sits for page-relative
+/// addressing.
+#[derive(Clone, Copy)]
+pub struct TextAddress {
+  /// Byte offset of the location from the start of the section.
+  pub offset: u32,
+  /// Offset of the start of the section inside its 4 KiB page.
+  pub page_offset: u32,
+}
+
+impl TextAddress {
+  /// Position counted from the page that holds the section start.
+  fn absolute(self) -> i64 {
+    self.page_offset as i64 + self.offset as i64
+  }
+}
+
+/// Fill the placeholder emitted by `emit_address_placeholder` at
+/// `site` so that its register receives the address of `target`.
+///
+/// `ADRP` counts in 4 KiB pages from the page of the instruction,
+/// so the two positions are taken from the same page origin.
+pub fn patch_page_address(
+  code: &mut [u8],
+  site: TextAddress,
+  target: TextAddress,
+) {
+  let pos = site.offset as usize;
+  let adrp = u32::from_le_bytes(code[pos..pos + 4].try_into().unwrap());
+  let add = u32::from_le_bytes(code[pos + 4..pos + 8].try_into().unwrap());
+
+  debug_assert_eq!(adrp & !0x1F, ADRP, "not an address placeholder");
+
+  let page_delta = (target.absolute() >> PAGE_SHIFT)
+    - (site.absolute() >> PAGE_SHIFT);
+  let limit = 1 << (ADRP_PAGE_BITS - 1);
+
+  assert!(
+    (-limit..limit).contains(&page_delta),
+    "address {page_delta} pages away has no encoding",
+  );
+
+  let page_delta = page_delta as u32;
+  let immlo = page_delta & IMM2_MASK;
+  let immhi = (page_delta >> 2) & IMM19_MASK;
+  let low = (target.absolute() as u64 & PAGE_MASK) as u32;
+
+  let adrp = (adrp & 0x9F00_001F) | (immlo << 29) | (immhi << 5);
+  let add = (add & !(IMM12_MASK << 10)) | (low << 10);
+
+  code[pos..pos + 4].copy_from_slice(&adrp.to_le_bytes());
+  code[pos + 4..pos + 8].copy_from_slice(&add.to_le_bytes());
+}
+
+/// Width of the page count an `ADRP` holds.
+const ADRP_PAGE_BITS: u32 = 21;
+
+/// The 12-bit field of a load or store whose offset is a multiple
+/// of `scale`, the access size in bytes.
+///
+/// Masking an offset that does not fit would address another
+/// location without any sign of it, so this stops the compiler.
+fn scaled_imm12(offset: impl Into<i32>, scale: i32) -> u32 {
+  let offset = offset.into();
+
+  assert!(
+    offset >= 0 && offset % scale == 0 && offset / scale <= IMM12_MAX as i32,
+    "offset {offset} has no encoding for a {scale}-byte access",
+  );
+
+  (offset / scale) as u32
+}
 
 // --- Condition Codes ---
 pub const COND_EQ: u8 = 0x0;
@@ -228,14 +333,28 @@ impl ARM64Emitter {
     self.emit_u32(insn);
   }
 
-  // ADR - form PC-relative address.
+  /// ADR - form PC-relative address, within 1 MiB.
   pub fn emit_adr(&mut self, reg: Register, offset: i32) {
+    assert!(
+      (-ADR_REACH..ADR_REACH).contains(&offset),
+      "ADR offset {offset} has no encoding",
+    );
+
     let imm = offset;
     let immlo = (imm as u32) & IMM2_MASK;
     let immhi = ((imm >> 2) as u32) & IMM19_MASK;
     let insn = ADR | (immlo << 29) | (immhi << 5) | (reg.index() as u32);
 
     self.emit_u32(insn);
+  }
+
+  /// `ADRP reg, 0` then `ADD reg, reg, #0`: room for the address
+  /// of a location in the text section, at any distance.
+  /// `patch_page_address` fills both words once the location is
+  /// known.
+  pub fn emit_address_placeholder(&mut self, reg: Register) {
+    self.emit_adrp(reg, 0);
+    self.emit_add_imm(reg, reg, 0);
   }
 
   // ADRP - form page address (4KB aligned).
@@ -265,7 +384,7 @@ impl ARM64Emitter {
 
   // Store register (64-bit).
   pub fn emit_str(&mut self, reg: Register, base: Register, offset: i16) {
-    let imm12 = ((offset as u32) >> 3) & IMM12_MASK;
+    let imm12 = scaled_imm12(offset, 8);
 
     let insn =
       STR | (imm12 << 10) | ((base.index() as u32) << 5) | (reg.index() as u32);
@@ -275,7 +394,7 @@ impl ARM64Emitter {
 
   // Store register byte.
   pub fn emit_strb(&mut self, reg: Register, base: Register, offset: i16) {
-    let imm12 = (offset as u32) & IMM12_MASK;
+    let imm12 = scaled_imm12(offset, 1);
 
     let insn = STRB
       | (imm12 << 10)
@@ -287,7 +406,7 @@ impl ARM64Emitter {
 
   /// LDRB Wt, [Xn, #offset] — load byte (zero-extend).
   pub fn emit_ldrb(&mut self, reg: Register, base: Register, offset: i16) {
-    let imm12 = (offset as u32) & IMM12_MASK;
+    let imm12 = scaled_imm12(offset, 1);
 
     let insn = LDRB
       | (imm12 << 10)
@@ -299,7 +418,7 @@ impl ARM64Emitter {
 
   /// 32-bit load (zero-extends to 64-bit register).
   pub fn emit_ldr_w(&mut self, reg: Register, base: Register, offset: i16) {
-    let imm12 = ((offset as u32) >> 2) & IMM12_MASK;
+    let imm12 = scaled_imm12(offset, 4);
 
     let insn = LDRW
       | (imm12 << 10)
@@ -311,7 +430,7 @@ impl ARM64Emitter {
 
   /// 32-bit store.
   pub fn emit_str_w(&mut self, reg: Register, base: Register, offset: i16) {
-    let imm12 = ((offset as u32) >> 2) & IMM12_MASK;
+    let imm12 = scaled_imm12(offset, 4);
 
     let insn = STRW
       | (imm12 << 10)
@@ -323,7 +442,7 @@ impl ARM64Emitter {
 
   // Loads register (64-bit).
   pub fn emit_ldr(&mut self, reg: Register, base: Register, offset: i16) {
-    let imm12 = ((offset as u32) >> 3) & IMM12_MASK;
+    let imm12 = scaled_imm12(offset, 8);
 
     let insn =
       LDR | (imm12 << 10) | ((base.index() as u32) << 5) | (reg.index() as u32);
@@ -331,33 +450,51 @@ impl ARM64Emitter {
     self.emit_u32(insn);
   }
 
-  // Adds immediate.
+  /// ADD Xd, Xn, #imm. One instruction up to 4095, two above.
   pub fn emit_add_imm(&mut self, dst: Register, src: Register, imm: u16) {
-    let imm12 = (imm as u32) & IMM12_MASK;
-
-    let insn = ADD_IMM
-      | (imm12 << 10)
-      | ((src.index() as u32) << 5)
-      | (dst.index() as u32);
-
-    self.emit_u32(insn);
+    self.emit_add_sub_imm(ADD_IMM, dst, src, imm);
   }
 
-  // Subtracts immediate.
+  /// SUB Xd, Xn, #imm. One instruction up to 4095, two above.
   pub fn emit_sub_imm(&mut self, dst: Register, src: Register, imm: u16) {
-    let imm12 = (imm as u32) & IMM12_MASK;
+    self.emit_add_sub_imm(SUB_IMM, dst, src, imm);
+  }
 
-    let insn = SUB_IMM
-      | (imm12 << 10)
-      | ((src.index() as u32) << 5)
-      | (dst.index() as u32);
+  /// An add or subtract of any 16-bit immediate.
+  ///
+  /// The instruction holds 12 bits, optionally shifted left by 12.
+  /// A larger value is split into its high part, applied shifted,
+  /// then its low part.
+  fn emit_add_sub_imm(
+    &mut self,
+    opcode: u32,
+    dst: Register,
+    src: Register,
+    imm: u16,
+  ) {
+    let imm = imm as u32;
+    let high = imm >> 12;
+    let low = imm & IMM12_MASK;
+    let dst_bits = dst.index() as u32;
+    let mut src_bits = (src.index() as u32) << 5;
 
-    self.emit_u32(insn);
+    if high != 0 {
+      self
+        .emit_u32(opcode | IMM12_SHIFT_12 | (high << 10) | src_bits | dst_bits);
+
+      if low == 0 {
+        return;
+      }
+
+      src_bits = dst_bits << 5;
+    }
+
+    self.emit_u32(opcode | (low << 10) | src_bits | dst_bits);
   }
 
   /// Branch (unconditional).
   pub fn emit_b(&mut self, offset: i32) {
-    let imm26 = ((offset >> 2) as u32) & IMM26_MASK;
+    let imm26 = branch_field(offset, IMM26_BITS);
     let insn = B | imm26;
 
     self.emit_u32(insn);
@@ -365,7 +502,7 @@ impl ARM64Emitter {
 
   /// Branch with link (call).
   pub fn emit_bl(&mut self, offset: i32) {
-    let imm26 = ((offset >> 2) as u32) & IMM26_MASK;
+    let imm26 = branch_field(offset, IMM26_BITS);
     let insn = BL | imm26;
 
     self.emit_u32(insn);
@@ -374,7 +511,7 @@ impl ARM64Emitter {
   /// Patches a previously emitted BL at `pos` with a new
   /// offset. Used for forward-reference fixups (closures).
   pub fn patch_bl(&mut self, pos: u32, offset: i32) {
-    let imm26 = ((offset >> 2) as u32) & IMM26_MASK;
+    let imm26 = branch_field(offset, IMM26_BITS);
     let insn = BL | imm26;
     let bytes = insn.to_le_bytes();
     let p = pos as usize;
@@ -548,7 +685,12 @@ impl ARM64Emitter {
 
   // Compare with immediate.
   pub fn emit_cmp_imm(&mut self, src: Register, imm: u16) {
-    let imm12 = (imm as u32) & IMM12_MASK;
+    assert!(
+      imm as u32 <= IMM12_MAX,
+      "compare immediate {imm} has no encoding",
+    );
+
+    let imm12 = imm as u32;
     let insn = CMP_IMM | (imm12 << 10) | ((src.index() as u32) << 5);
 
     self.emit_u32(insn);
@@ -625,7 +767,7 @@ impl ARM64Emitter {
 
   /// Compare and branch if zero.
   pub fn emit_cbz(&mut self, rt: Register, offset: i32) {
-    let imm19 = ((offset >> 2) as u32) & IMM19_MASK;
+    let imm19 = branch_field(offset, IMM19_BITS);
     let insn = CBZ | (imm19 << 5) | (rt.index() as u32);
 
     self.emit_u32(insn);
@@ -636,8 +778,10 @@ impl ARM64Emitter {
   pub fn patch_cbz_at(&mut self, pos: usize, imm19: i32) {
     let existing =
       u32::from_le_bytes(self.code[pos..pos + 4].try_into().unwrap());
-    let rt = existing & 0x1F;
-    let insn = CBZ | (((imm19 as u32) & IMM19_MASK) << 5) | rt;
+    // Keep the width and the zero/non-zero sense of the branch
+    // being patched: it may be a CBNZ.
+    let kept = existing & (COMPARE_BRANCH_KIND_MASK | 0x1F);
+    let insn = kept | (branch_field(imm19 << 2, IMM19_BITS) << 5);
 
     self.code[pos..pos + 4].copy_from_slice(&insn.to_le_bytes());
   }
@@ -651,7 +795,7 @@ impl ARM64Emitter {
     let existing =
       u32::from_le_bytes(self.code[pos..pos + 4].try_into().unwrap());
     let cond = existing & 0xF;
-    let imm19 = ((offset >> 2) as u32) & IMM19_MASK;
+    let imm19 = branch_field(offset, IMM19_BITS);
     let insn = BCOND | (imm19 << 5) | cond;
 
     self.code[pos..pos + 4].copy_from_slice(&insn.to_le_bytes());
@@ -663,7 +807,7 @@ impl ARM64Emitter {
   /// enum pretty-printer to jump out of a matched variant's
   /// body to the shared `done` label.
   pub fn patch_b_at(&mut self, pos: usize, offset: i32) {
-    let imm26 = ((offset >> 2) as u32) & IMM26_MASK;
+    let imm26 = branch_field(offset, IMM26_BITS);
     let insn = B | imm26;
 
     self.code[pos..pos + 4].copy_from_slice(&insn.to_le_bytes());
@@ -753,7 +897,7 @@ impl ARM64Emitter {
 
   /// CBNZ Xt, label — branch if register is non-zero.
   pub fn emit_cbnz(&mut self, rt: Register, offset: i32) {
-    let imm19 = ((offset >> 2) as u32) & IMM19_MASK;
+    let imm19 = branch_field(offset, IMM19_BITS);
     let insn = CBNZ | (imm19 << 5) | (rt.index() as u32);
 
     self.emit_u32(insn);
@@ -788,7 +932,7 @@ impl ARM64Emitter {
   }
 
   pub fn emit_bcond(&mut self, cond: u8, offset: i32) {
-    let imm19 = ((offset >> 2) as u32) & IMM19_MASK;
+    let imm19 = branch_field(offset, IMM19_BITS);
     let insn = BCOND | (imm19 << 5) | (cond as u32);
 
     self.emit_u32(insn);
@@ -1212,7 +1356,7 @@ impl ARM64Emitter {
 
   /// LDR Dt, [Xn, #offset] — load double from memory.
   pub fn emit_ldr_fp(&mut self, dst: FpRegister, base: Register, offset: u16) {
-    let imm12 = ((offset / 8) as u32) & IMM12_MASK;
+    let imm12 = scaled_imm12(offset, 8);
     let insn = LDR_FP
       | (imm12 << 10)
       | ((base.index() as u32) << 5)
@@ -1223,7 +1367,7 @@ impl ARM64Emitter {
 
   /// STR Dt, [Xn, #offset] — store double to memory.
   pub fn emit_str_fp(&mut self, src: FpRegister, base: Register, offset: u16) {
-    let imm12 = ((offset / 8) as u32) & IMM12_MASK;
+    let imm12 = scaled_imm12(offset, 8);
     let insn = STR_FP
       | (imm12 << 10)
       | ((base.index() as u32) << 5)
@@ -1251,14 +1395,6 @@ impl ARM64Emitter {
   /// Encoding: 1101011_0001_11111_000000_Xn_00000 = 0xD63F0000 | (Xn << 5)
   pub fn emit_blr(&mut self, reg: Register) {
     let insn = BLR | ((reg.index() as u32) << 5);
-
-    self.emit_u32(insn);
-  }
-
-  /// SXTW Xd, Wn — sign-extend 32-bit W register to 64-bit X.
-  /// Encoding: SBFM Xd, Xn, #0, #31 = 0x93407C00 | (Rn << 5) | Rd
-  pub fn emit_sxtw(&mut self, dst: Register, src: Register) {
-    let insn = 0x9340_7C00 | ((src.index() as u32) << 5) | (dst.index() as u32);
 
     self.emit_u32(insn);
   }

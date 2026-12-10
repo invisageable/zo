@@ -14,16 +14,20 @@
 //! 4. Assemble `__TEXT` / `__DATA` / `__LINKEDIT`, write
 //!    the symbol table, finalize with a code signature.
 
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use crate::error::LinkError;
 
 use zo_codegen_backend::MachoLinkObject;
 use zo_codegen_backend::Target;
 use zo_emitter_arm::X16;
 use zo_writer_macho::{
-  CODE_OFFSET, DATA_SEGMENT_INDEX, LIBSYSTEM_DYLIB_ORDINAL, MachO, PAGE_MASK,
-  Simulator, TEXT_SECTION_BASE, VM_BASE, ZO_RUNTIME_SYMBOL_PREFIX,
-  round_up_segment,
+  DATA_SEGMENT_INDEX, LIBSYSTEM_DYLIB_ORDINAL, MAX_DYLIB_ORDINAL, MachO,
+  PAGE_MASK, Simulator, VM_BASE, ZO_RUNTIME_SYMBOL_PREFIX,
 };
+
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+
+/// Load path of the system library, always the first dylib.
+const LIBSYSTEM_DYLIB_PATH: &str = "/usr/lib/libSystem.B.dylib";
 
 /// Which `libzo_runtime.dylib` flavor a linked binary
 /// needs, derived from the runtime symbols it actually
@@ -88,7 +92,10 @@ pub struct LinkOutput {
 /// Assemble a mach-o executable from the codegen's
 /// `LinkObject`. Returns the executable bytes plus the
 /// runtime flavor to stage — see [`LinkOutput`].
-pub fn link_macho(link_obj: MachoLinkObject, target: Target) -> LinkOutput {
+pub fn link_macho(
+  link_obj: MachoLinkObject,
+  target: Target,
+) -> Result<LinkOutput, LinkError> {
   let mut macho = MachO::new();
   let mut code = link_obj.code;
 
@@ -108,16 +115,6 @@ pub fn link_macho(link_obj: MachoLinkObject, target: Target) -> LinkOutput {
     "@loader_path/deps"
   };
   let runtime_load_path = format!("{runtime_subdir}/libzo_runtime.dylib");
-
-  // The mach-o `__DATA` segment starts immediately after
-  // the page-rounded `__TEXT` segment. We compute the
-  // text segment size up front from the final code length
-  // so the stub-patching loop below can compute correct
-  // VM addresses for the GOT slots — without this, the
-  // patcher would need a back-reference into `MachO`'s
-  // internal layout state.
-  let text_segment_size = round_up_segment(CODE_OFFSET + code.len() as u32);
-  let data_vm_addr = VM_BASE + text_segment_size as u64;
 
   // --- Libm GOT + stub patching ---
   // Each libm function gets one 8-byte GOT slot in __DATA
@@ -186,6 +183,27 @@ pub fn link_macho(link_obj: MachoLinkObject, target: Target) -> LinkOutput {
     }
   }
 
+  // Every library the binary loads, in ordinal order.
+  let dylib_paths: Vec<&str> = std::iter::once(LIBSYSTEM_DYLIB_PATH)
+    .chain(needs_runtime_dylib.then_some(runtime_load_path.as_str()))
+    .chain(link_paths.iter().map(String::as_str))
+    .collect();
+
+  if dylib_paths.len() > MAX_DYLIB_ORDINAL {
+    return Err(LinkError::TooManyDylibs {
+      count: dylib_paths.len(),
+      limit: MAX_DYLIB_ORDINAL,
+    });
+  }
+
+  // The load commands sit between the header and the code, so
+  // the number of libraries decides where the code starts. Every
+  // address below depends on that: fix it first.
+  macho.set_code_offset(MachO::code_offset_for(dylib_paths.iter().copied()));
+
+  let text_base = macho.text_base();
+  let data_vm_addr = VM_BASE + macho.text_segment_size_for(code.len()) as u64;
+
   let libsystem_ord = LIBSYSTEM_DYLIB_ORDINAL;
   let mut next_ordinal: u8 = libsystem_ord + 1;
   let runtime_ord = if needs_runtime_dylib {
@@ -235,7 +253,7 @@ pub fn link_macho(link_obj: MachoLinkObject, target: Target) -> LinkOutput {
     // Patch the stub: ADRP X16, page_diff; LDR X16,
     // [X16, #page_off]; BR X16.
     if let Some(&stub_off) = link_obj.extern_stub_offsets.get(c_sym) {
-      let stub_vm = TEXT_SECTION_BASE + stub_off as u64;
+      let stub_vm = text_base + stub_off as u64;
       let stub_page = stub_vm & !PAGE_MASK;
       let got_page = got_vm_addr & !PAGE_MASK;
       let page_diff = ((got_page as i64 - stub_page as i64) >> 12) as i32;
@@ -287,19 +305,14 @@ pub fn link_macho(link_obj: MachoLinkObject, target: Target) -> LinkOutput {
   macho.add_data_segment();
 
   if let Some(offset) = link_obj.main_offset {
-    macho.add_function_symbol(
-      "_main",
-      1,
-      TEXT_SECTION_BASE + offset as u64,
-      false,
-    );
+    macho.add_function_symbol("_main", 1, text_base + offset as u64, false);
   }
 
   if let Some(offset) = link_obj.ui_entry_offset {
     macho.add_function_symbol(
       "_zo_ui_entry_point",
       1,
-      TEXT_SECTION_BASE + offset as u64,
+      text_base + offset as u64,
       true,
     );
   }
@@ -315,21 +328,8 @@ pub fn link_macho(link_obj: MachoLinkObject, target: Target) -> LinkOutput {
   // first-seen order), because dyld's bind ordinals are
   // the 1-based index into this sequence.
   macho.add_dylinker();
-  macho.add_dylib("/usr/lib/libSystem.B.dylib");
 
-  if needs_runtime_dylib {
-    macho.add_dylib(&runtime_load_path);
-  }
-
-  // Each `#link { macos: ... }` path declared by a `pack`
-  // referenced through `pub ffi` lands here in the same
-  // order ordinals were assigned. `link_paths` already
-  // holds the FINAL load form (`@executable_path/<name>`
-  // rewritten to `@loader_path/deps/<name>`) and is already
-  // deduped against the runtime entry above, so this loop
-  // adds dylibs verbatim — the add order matches the
-  // ordinal assignment 1:1.
-  for path in &link_paths {
+  for path in &dylib_paths {
     macho.add_dylib(path);
   }
 
@@ -354,17 +354,15 @@ pub fn link_macho(link_obj: MachoLinkObject, target: Target) -> LinkOutput {
   // Entry point must point to the actual main function,
   // not always 0x400 (which is only correct when main
   // is the first function in the code section).
-  let main_entry = link_obj
-    .main_offset
-    .map(|off| CODE_OFFSET as u64 + off as u64)
-    .unwrap_or(CODE_OFFSET as u64);
+  let main_entry =
+    macho.code_offset() as u64 + link_obj.main_offset.unwrap_or(0) as u64;
 
   macho.add_main(main_entry);
 
   macho.add_dyld_info();
 
-  LinkOutput {
+  Ok(LinkOutput {
     executable: macho.finish_with_signature(),
     runtime: runtime_kind,
-  }
+  })
 }

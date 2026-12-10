@@ -136,27 +136,31 @@ impl<'a> ARM64Gen<'a> {
     // `self.functions.keys()` re-walked every function
     // for every event handler — quadratic for templates
     // with many handlers in a program with many fns.
-    let sym_by_name: std::collections::HashMap<String, zo_interner::Symbol> =
-      self
-        .functions
-        .keys()
-        .copied()
-        .map(|(name, _pack)| (self.interner.get(name).to_string(), name))
-        .collect();
+    //
+    // The value is the whole `(name, owning_pack)` key: a named
+    // top-level `fun` is filed under its pack, and a fixup that
+    // dropped the pack never found it.
+    let key_by_name: std::collections::HashMap<
+      String,
+      (zo_interner::Symbol, Option<zo_interner::Symbol>),
+    > = self
+      .functions
+      .keys()
+      .copied()
+      .map(|key| (self.interner.get(key.0).to_string(), key))
+      .collect();
 
     // Per-block layout:
-    //   +0  : cmp x0, #i    (compare the widget index)
-    //   +4  : b.ne <next>   (mismatch → skip to the next block)
-    //   +8  : mov x0, x2    (payload pointer → handler arg 0)
-    //   +12 : adr x9, <h>   (handler address, fixed up later)
-    //   +16 : br  x9        (tail-call the handler)
-    //   +20 : next block
+    //   cmp x0, #i      (compare the widget index)
+    //   b.ne <next>     (mismatch → skip to the next block)
+    //   mov x0, x2      (payload pointer → handler arg 0)
+    //   x9 = <handler>  (address load, fixed up later)
+    //   br  x9          (tail-call the handler)
+    //   next block
     //
-    // `b.ne` is PC-relative against its own address; `mov; adr; br`
-    // (12 bytes) plus the `b.ne` itself put the next block's `cmp` at
-    // +16. A short offset would land mid-block on an uninitialised x9
-    // and segfault.
-    const SKIP_BYTES: i32 = 16;
+    // The `b.ne` is bound to the next block once the block is
+    // emitted. A short offset would land mid-block on an
+    // uninitialised x9 and segfault.
 
     for (id, names) in &handlers {
       if names.is_empty() {
@@ -170,7 +174,7 @@ impl<'a> ARM64Gen<'a> {
         .insert((dispatcher_symbol, None), self.emitter.current_offset());
 
       for (i, handler_name) in names.iter().enumerate() {
-        let Some(&handler_sym) = sym_by_name.get(handler_name) else {
+        let Some(&handler_key) = key_by_name.get(handler_name) else {
           // Missing handler — unreachable for a well-formed program.
           // Skip the block so the dispatcher stays valid; the widget
           // just won't fire.
@@ -181,7 +185,7 @@ impl<'a> ARM64Gen<'a> {
         // It's a u32, so the 64-bit compare is equivalent.
         self.emitter.emit_cmp_imm(X0, i as u16);
 
-        self.emitter.emit_bne(SKIP_BYTES);
+        let to_next_block = self.emitter.forward_bne();
 
         // `mov x0, x2` — payload → handler arg 0 (`e: Event`). Must
         // follow the `cmp`, which still needs the widget index in x0.
@@ -191,13 +195,12 @@ impl<'a> ARM64Gen<'a> {
         // by `function_addr_fixups`.
         let adr_pos = self.emitter.current_offset();
 
-        self.emitter.emit_adr(X9, 0);
-        self
-          .function_addr_fixups
-          .push((adr_pos, (handler_sym, None)));
+        self.emitter.emit_address_placeholder(X9);
+        self.function_addr_fixups.push((adr_pos, handler_key));
 
         // `br x9` — tail call into the handler.
         self.emitter.emit_br(X9);
+        self.emitter.bind_here(to_next_block);
       }
 
       // Trailing `ret` — unknown widget index falls
@@ -227,7 +230,7 @@ impl<'a> ARM64Gen<'a> {
       let fixup_pos = self.emitter.current_offset();
 
       self.string_fixups.push((fixup_pos, *symbol));
-      self.emitter.emit_adr(X0, 0);
+      self.emitter.emit_address_placeholder(X0);
     } else {
       self.emitter.emit_mov_imm(X0, 0);
     }

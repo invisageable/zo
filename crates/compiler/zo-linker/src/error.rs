@@ -21,6 +21,10 @@ pub enum LinkError {
   InvocationFailed { status: Option<i32>, stderr: String },
   /// I/O error — temp file write, output rename, etc.
   Io(io::Error),
+  /// The program loads more dynamic libraries than a symbol can
+  /// name: its library ordinal is one byte with two values
+  /// reserved.
+  TooManyDylibs { count: usize, limit: usize },
 }
 
 impl std::fmt::Display for LinkError {
@@ -34,6 +38,11 @@ impl std::fmt::Display for LinkError {
         write!(f, "cc exited with status {status:?}:\n{stderr}")
       }
       Self::Io(err) => write!(f, "linker io error: {err}"),
+      Self::TooManyDylibs { count, limit } => write!(
+        f,
+        "the program links {count} dynamic libraries, \
+         at most {limit} fit in one binary"
+      ),
     }
   }
 }

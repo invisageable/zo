@@ -138,6 +138,7 @@ fn test_template_entry_point_export() {
     link_obj,
     zo_codegen_backend::Target::Arm64AppleDarwin,
   )
+  .expect("the program links")
   .executable;
 
   assert!(!macho.is_empty(), "Should generate Mach-O binary");
@@ -213,7 +214,8 @@ fn test_template_with_dom_directive() {
   let output = zo_linker::link_macho(
     link_obj,
     zo_codegen_backend::Target::Arm64AppleDarwin,
-  );
+  )
+  .expect("the program links");
 
   assert_eq!(
     output.runtime,
@@ -285,6 +287,7 @@ fn webview_render_calls_zo_run_web() {
       codegen.into_link_object(artifact),
       zo_codegen_backend::Target::Arm64AppleDarwin,
     )
+    .expect("the program links")
     .executable;
 
     let contains = |needle: &[u8]| {

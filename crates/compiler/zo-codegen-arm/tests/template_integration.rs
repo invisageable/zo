@@ -63,6 +63,7 @@ fn test_complete_template_binary() {
     link_obj,
     zo_codegen_backend::Target::Arm64AppleDarwin,
   )
+  .expect("the program links")
   .executable;
 
   assert!(!macho_binary.is_empty(), "Should generate Mach-O binary");
@@ -233,6 +234,7 @@ fn test_multiple_templates() {
     link_obj,
     zo_codegen_backend::Target::Arm64AppleDarwin,
   )
+  .expect("the program links")
   .executable;
 
   assert!(!macho.is_empty(), "Should generate Mach-O binary");

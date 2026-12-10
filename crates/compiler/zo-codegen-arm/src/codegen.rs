@@ -8,6 +8,9 @@ use crate::promotion::{
 use zo_buffer::Buffer;
 use zo_codegen_backend::{Artifact, MachoLinkObject, Webviewing};
 use zo_emitter_arm::{
+  ADDRESS_PLACEHOLDER_SIZE, TextAddress, patch_page_address,
+};
+use zo_emitter_arm::{
   ARM64Emitter, COND_CC, COND_CS, COND_EQ, COND_GE, COND_GT, COND_HI, COND_LE,
   COND_LS, COND_LT, COND_NE, COND_VC, COND_VS, D0, D1, D16, FmaOperands,
   FpRegister, PatchSite, Register, SP, X0, X1, X2, X3, X4, X5, X6, X7, X9, X10,
@@ -18,7 +21,7 @@ use zo_module_resolver::{AbstractDef, AbstractImpl};
 use zo_register_allocation::{
   AllocInput, EmitTiming, EnumPayloadFields, FnKey, IO_RESULT_FRAME_SLOTS,
   IO_SHARED_BUF_SLOTS, RegAlloc, RegisterClass, SPAWN_ARGS_SLOTS, SpillKind,
-  flat_struct_slots_of, resolve_ty,
+  flat_struct_slots_of, lowers_to_runtime_call, resolve_ty,
 };
 use zo_sir::{BinOp, Insn, ListItemCmd, LoadSource, Sir, SpawnKind, UnOp};
 use zo_token::Base;
@@ -27,7 +30,9 @@ use zo_ui_protocol::closure_box;
 use zo_ui_protocol::codec;
 use zo_ui_protocol::{Attr, LIST_ITEM_SENTINEL, SlotKind, UiCommand};
 use zo_value::{FunctionKind, ValueId};
-use zo_writer_macho::{CODE_OFFSET, DebugFrameEntry, MachO, TEXT_SECTION_BASE};
+use zo_writer_macho::{
+  CODE_OFFSET, DebugFrameEntry, MachO, TEXT_SECTION_BASE, TEXT_START_IN_PAGE,
+};
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
@@ -124,6 +129,55 @@ const BOOL_TYPE_ID: u32 = 2; // TyChecker: Bool @ index 2
 const BYTES_TYPE_ID: u32 = 5; // TyChecker: Bytes @ index 5
 const CHAR_TYPE_ID: u32 = 3; // TyChecker: Char @ index 3
 const STR_TYPE_ID: u32 = 4; // TyChecker: Str @ index 4
+/// A byte offset inside an aggregate, in the emitter's operand
+/// type.
+///
+/// A wrapped offset would address another field, so an aggregate
+/// too large for the operand stops the compiler here.
+fn field_offset(offset: u32) -> i16 {
+  i16::try_from(offset).expect("aggregate offset has no encoding")
+}
+
+/// How the integer printer reads the top bit of a 64-bit value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IntSign {
+  /// The top bit is the sign.
+  Signed,
+  /// The top bit is part of the magnitude: `u64`. Narrower
+  /// unsigned types sit zero-extended in the register, so either
+  /// reading prints them right.
+  Unsigned,
+}
+
+impl IntSign {
+  /// The reading for a value of type `ty_id`.
+  fn of(ty_id: TyId) -> Self {
+    if ty_id.0 == U64_TYPE_ID {
+      Self::Unsigned
+    } else {
+      Self::Signed
+    }
+  }
+}
+
+/// Which way `emit_sp_adjust` moves the stack pointer.
+#[derive(Clone, Copy)]
+enum SpAdjust {
+  /// Grow the stack: lower the stack pointer.
+  Reserve,
+  /// Give the space back: raise the stack pointer.
+  Release,
+}
+
+/// Bytes a far conditional branch skips: itself and the
+/// unconditional branch behind it.
+const FAR_BRANCH_SKIP: i32 = 8;
+
+/// Largest immediate a compare encodes.
+const MAX_COMPARE_IMMEDIATE: u32 = 4095;
+/// Largest offset a 64-bit load or store encodes: a 12-bit field
+/// counted in 8-byte units.
+const MAX_SCALED_STORE_OFFSET: u32 = 4095 * 8;
 const FLOAT_TYPE_ID_MIN: u32 = 15; // TyChecker: F32  @ index 15
 const F64_TYPE_ID: u32 = 16; //         TyChecker: F64  @ index 16
 const FLOAT_TYPE_ID_MAX: u32 = 17; // TyChecker: Arch @ index 17 (range upper bound)
@@ -180,6 +234,12 @@ struct SpawnSite<'a> {
 const UNSIGNED_TYPE_IDS: std::ops::RangeInclusive<u32> = 11..=14;
 /// Width of the W view of a general-purpose register.
 const W_REGISTER_BITS: u8 = 32;
+/// Width of a byte in bits.
+const BYTE_BITS: u8 = 8;
+/// `TyChecker` id of `int`.
+const INT_TYPE_ID: u32 = 10;
+/// `TyChecker` id of `u64`.
+const U64_TYPE_ID: u32 = 14;
 
 /// An integer type narrower than a 64-bit register. A value of
 /// such a type lives in a full register, extended by its own
@@ -208,6 +268,24 @@ impl NarrowInt {
     };
 
     Some(Self { bits, is_signed })
+  }
+
+  /// The narrow integer a value of type `ty_id` is when it sits
+  /// in memory at its `size_of_ty` width, as a channel element
+  /// does. That adds the two types a register holds whole but
+  /// memory holds narrow: `int` (4 bytes) and `bool` (1 byte).
+  fn in_memory(ty_id: u32) -> Option<Self> {
+    match ty_id {
+      INT_TYPE_ID => Some(Self {
+        bits: W_REGISTER_BITS,
+        is_signed: true,
+      }),
+      BOOL_TYPE_ID => Some(Self {
+        bits: BYTE_BITS,
+        is_signed: false,
+      }),
+      _ => Self::of(ty_id),
+    }
   }
 }
 
@@ -591,9 +669,27 @@ const INSN_COND_MASK: u32 = 0xF;
 const INSN_RD_MASK: u32 = 0x1F;
 const FIXUP_IMM26_MASK: u32 = 0x3FFFFFF;
 const FIXUP_IMM19_MASK: u32 = 0x7FFFF;
-const FIXUP_ADR: u32 = 0x10000000;
-const FIXUP_ADR_IMMLO: u32 = 0x3;
-const FIXUP_ADR_IMMHI: u32 = 0x7FFFF;
+/// Reach of a conditional branch, in instructions either way.
+const IMM19_REACH: i32 = 1 << 18;
+/// Reach of an unconditional branch, in instructions either way.
+const IMM26_REACH: i32 = 1 << 25;
+
+/// Fill the address placeholder at `site` with the address of the
+/// byte `target` of the code blob. Both are offsets in the blob,
+/// which starts `TEXT_START_IN_PAGE` bytes into a page.
+fn patch_text_address(code: &mut [u8], site: u32, target: u32) {
+  patch_page_address(
+    code,
+    TextAddress {
+      offset: site,
+      page_offset: TEXT_START_IN_PAGE,
+    },
+    TextAddress {
+      offset: target,
+      page_offset: TEXT_START_IN_PAGE,
+    },
+  );
+}
 
 // --- Hello World ---
 const HELLO_STR_OFFSET: i32 = 0x18;
@@ -805,6 +901,14 @@ pub struct ARM64Gen<'a> {
   labels: HashMap<u32, u32>,
   /// The branch fixups: (code_offset, target_label_id).
   branch_fixups: Vec<(u32, u32)>,
+  /// Emit each conditional branch to a label as its inverse
+  /// skipping an unconditional branch, which reaches 128 MiB
+  /// where the conditional one reaches 1 MiB.
+  far_branches: bool,
+  /// Set by `generate` when a conditional branch could not reach
+  /// its label: the output is unusable and the program has to be
+  /// generated again with `far_branches`.
+  needs_far_branches: bool,
   /// Register allocation result.
   reg_alloc: Option<RegAlloc>,
   /// Per-insn offset into `reg_alloc.spill_ops` (sorted
@@ -1223,7 +1327,7 @@ impl EnumMeta {
 /// `i` lives at slot `i + ENUM_PAYLOAD_BASE_SLOT` from the
 /// pointer in X19, so byte offset is
 /// `(i + 1) * STACK_SLOT_SIZE`.
-const ENUM_PAYLOAD_BASE_SLOT: i16 = 1;
+const ENUM_PAYLOAD_BASE_SLOT: u32 = 1;
 
 const ENUM_OPEN_PAREN_SYM: Symbol = Symbol(0xE000_FFFC);
 const ENUM_COMMA_SPACE_SYM: Symbol = Symbol(0xE000_FFFD);
@@ -1310,6 +1414,8 @@ impl<'a> ARM64Gen<'a> {
       has_templates: false,
       labels: HashMap::default(),
       branch_fixups: Vec::new(),
+      far_branches: false,
+      needs_far_branches: false,
       reg_alloc: None,
       spill_offsets: Vec::new(),
       reload_overrides: HashMap::default(),
@@ -1384,6 +1490,38 @@ impl<'a> ARM64Gen<'a> {
   pub fn with_webviewing(mut self, webviewing: Webviewing) -> Self {
     self.webviewing = webviewing;
     self
+  }
+
+  /// The interner this generator resolves names with.
+  pub fn interner(&self) -> &'a Interner {
+    self.interner
+  }
+
+  /// Emit conditional branches in their far form. For a program
+  /// in which `needs_far_branches` reported one out of reach.
+  pub fn with_far_branches(mut self) -> Self {
+    self.far_branches = true;
+    self
+  }
+
+  /// Whether the last `generate` left a conditional branch that
+  /// cannot reach its label.
+  pub fn needs_far_branches(&self) -> bool {
+    self.needs_far_branches
+  }
+
+  /// Hand back the abstract tables given to `with_abstract_state`,
+  /// for a second code generator over the same program.
+  pub fn take_abstract_state(
+    &mut self,
+  ) -> (
+    HashMap<Symbol, AbstractDef>,
+    HashMap<(Symbol, Symbol), AbstractImpl>,
+  ) {
+    (
+      std::mem::take(&mut self.abstract_defs),
+      std::mem::take(&mut self.abstract_impls),
+    )
   }
 
   /// Attach the type-system view needed by the generic
@@ -1596,45 +1734,6 @@ impl<'a> ARM64Gen<'a> {
     }
   }
 
-  /// Whether a non-`Call` SIR instruction lowers to a runtime
-  /// `BL` that the register allocator does NOT model with
-  /// precise per-call spills — so its blanket `emit_extern_call`
-  /// caller-save is load-bearing and forces the reserve.
-  fn insn_needs_blanket_caller_save(insn: &Insn) -> bool {
-    matches!(
-      insn,
-      Insn::ArrayLiteral { .. }
-        | Insn::ArrayPush { .. }
-        | Insn::ChannelCreate { .. }
-        | Insn::ChannelSend { .. }
-        | Insn::ChannelRecv { .. }
-        | Insn::ChannelClose { .. }
-        | Insn::TaskSpawn { .. }
-        | Insn::TaskAwait { .. }
-        | Insn::TaskCancelled { .. }
-        | Insn::TaskCancel { .. }
-        | Insn::NurseryEnd { .. }
-        | Insn::SelectWait { .. }
-        | Insn::SelectRecv { .. }
-        | Insn::StrSlice { .. }
-        | Insn::ToStr { .. }
-        | Insn::StringFormat { .. }
-        | Insn::CoerceToDyn { .. }
-        | Insn::DynDispatch { .. }
-        | Insn::TestBegin { .. }
-        | Insn::TestRun { .. }
-        | Insn::TestSummary
-    ) || matches!(
-      insn,
-      Insn::BinOp { ty_id, op, .. }
-        if ty_id.0 == STR_TYPE_ID
-          && matches!(
-            op,
-            zo_sir::BinOp::Eq | zo_sir::BinOp::Neq | zo_sir::BinOp::Concat
-          )
-    )
-  }
-
   /// Whether an instruction accesses a reactive `mut` slot and
   /// therefore lowers to a state-helper `BL` (`emit_state_load`
   /// / `emit_state_store`, both via `emit_extern_call`). Like
@@ -1736,9 +1835,7 @@ impl<'a> ARM64Gen<'a> {
     let mut max_overflow_args: u32 = 0;
 
     for insn in body {
-      if Self::insn_needs_blanket_caller_save(insn)
-        || self.insn_is_reactive_access(insn)
-      {
+      if lowers_to_runtime_call(insn) || self.insn_is_reactive_access(insn) {
         needs_blanket = true;
       }
 
@@ -2704,6 +2801,88 @@ impl<'a> ARM64Gen<'a> {
     }
   }
 
+  /// Moves the stack pointer by `bytes`, a multiple of 16. X16 is
+  /// scratch when the amount is past the immediate range.
+  fn emit_sp_adjust(&mut self, direction: SpAdjust, bytes: u32) {
+    match (direction, u16::try_from(bytes)) {
+      (SpAdjust::Reserve, Ok(bytes)) => {
+        self.emitter.emit_sub_imm(SP, SP, bytes)
+      }
+      (SpAdjust::Release, Ok(bytes)) => {
+        self.emitter.emit_add_imm(SP, SP, bytes)
+      }
+      (SpAdjust::Reserve, Err(_)) => {
+        self.emit_mov_imm_64(X16, bytes as u64);
+        self.emitter.emit_sub_ext(SP, SP, X16);
+      }
+      (SpAdjust::Release, Err(_)) => {
+        self.emit_mov_imm_64(X16, bytes as u64);
+        self.emitter.emit_add_ext(SP, SP, X16);
+      }
+    }
+  }
+
+  /// Extends a value just loaded as a whole word from a slot the
+  /// runtime filled at the type's memory width. The bytes past
+  /// that width are stale, so the element's own bits are extended
+  /// over them by its signedness.
+  fn emit_extend_memory_value(&mut self, reg: Register, ty_id: TyId) {
+    match NarrowInt::in_memory(ty_id.0) {
+      Some(NarrowInt {
+        bits,
+        is_signed: true,
+      }) => self.emitter.emit_sign_extend(reg, reg, bits),
+      Some(NarrowInt {
+        bits,
+        is_signed: false,
+      }) => self.emitter.emit_zero_extend(reg, reg, bits),
+      None => {}
+    }
+  }
+
+  /// Emit `LDR dst, [base, #offset]` for any offset. Past the
+  /// encodable range the address is computed in `dst`, which must
+  /// not be `base`.
+  fn emit_ldr_at(&mut self, dst: Register, base: Register, offset: u32) {
+    if offset <= MAX_SCALED_STORE_OFFSET && offset.is_multiple_of(8) {
+      self.emitter.emit_ldr(dst, base, offset as i16);
+
+      return;
+    }
+
+    debug_assert!(dst != base, "the load needs `dst` as scratch");
+
+    self.emit_mov_imm_64(dst, offset as u64);
+    self.emitter.emit_add(dst, base, dst);
+    self.emitter.emit_ldr(dst, dst, 0);
+  }
+
+  /// An unconditional branch to the label `target`, resolved
+  /// once every label has a position.
+  fn emit_jump_to_label(&mut self, target: u32) {
+    self
+      .branch_fixups
+      .push((self.emitter.current_offset(), target));
+
+    self.emitter.emit_b(0);
+  }
+
+  /// Compares `reg`, one of the two scratch registers, with an
+  /// enum discriminant. A discriminant past the 12-bit compare
+  /// immediate goes through the other scratch register.
+  fn emit_cmp_discriminant(&mut self, reg: Register, discriminant: u32) {
+    if discriminant <= MAX_COMPARE_IMMEDIATE {
+      self.emitter.emit_cmp_imm(reg, discriminant as u16);
+
+      return;
+    }
+
+    let scratch = if reg == X16 { X17 } else { X16 };
+
+    self.emit_mov_imm_64(scratch, discriminant as u64);
+    self.emitter.emit_cmp(reg, scratch);
+  }
+
   /// Emit `STR src, [SP, #offset]`. Falls back to a
   /// computed address through a scratch register when the
   /// offset overflows the inline-encodable range.
@@ -3308,11 +3487,16 @@ impl<'a> ARM64Gen<'a> {
     // Patch forward-reference call fixups. Closures may
     // appear after their call sites in the SIR stream.
     for (fixup_pos, func_name) in &self.call_fixups {
-      if let Some(&func_offset) = self.functions.get(func_name) {
-        let offset = func_offset as i32 - *fixup_pos as i32;
+      let Some(&func_offset) = self.functions.get(func_name) else {
+        panic!(
+          "call to an unplaced function `{}`",
+          self.interner.get(func_name.0),
+        );
+      };
 
-        self.emitter.patch_bl(*fixup_pos, offset);
-      }
+      let offset = func_offset as i32 - *fixup_pos as i32;
+
+      self.emitter.patch_bl(*fixup_pos, offset);
     }
 
     // Generate _zo_ui_entry_point if we have templates.
@@ -3368,13 +3552,21 @@ impl<'a> ARM64Gen<'a> {
     let mut code = self.emitter.code();
 
     for (fixup_pos, c_sym) in &extern_fixups {
-      if let Some(&stub_off) = self.extern_stub_offsets.get(c_sym) {
-        let relative = (stub_off as i32 - *fixup_pos as i32) >> 2;
-        let pos = *fixup_pos as usize;
-        let insn = BL_OPCODE | ((relative as u32) & FIXUP_IMM26_MASK);
+      let Some(&stub_off) = self.extern_stub_offsets.get(c_sym) else {
+        panic!("call to an external symbol with no stub `{c_sym}`");
+      };
 
-        code[pos..pos + 4].copy_from_slice(&insn.to_le_bytes());
-      }
+      let relative = (stub_off as i32 - *fixup_pos as i32) >> 2;
+
+      assert!(
+        (-IMM26_REACH..IMM26_REACH).contains(&relative),
+        "call of {relative} instructions has no encoding",
+      );
+
+      let pos = *fixup_pos as usize;
+      let insn = BL_OPCODE | ((relative as u32) & FIXUP_IMM26_MASK);
+
+      code[pos..pos + 4].copy_from_slice(&insn.to_le_bytes());
     }
 
     self.extern_fixups = extern_fixups;
@@ -3427,91 +3619,86 @@ impl<'a> ARM64Gen<'a> {
       current_offset += bytes.len();
     }
 
-    // Apply user-function-address fixups. `TaskSpawn`
-    // emits an ADR placeholder to load the callee's
-    // address into X0; here we resolve each ADR to
-    // the callee function's actual code offset.
+    // Apply user-function-address fixups: each address
+    // placeholder receives its function's code offset.
     for (fixup_pos, callee) in &self.function_addr_fixups {
-      if let Some(&target_offset) = self.functions.get(callee) {
-        let relative = (target_offset as i32) - (*fixup_pos as i32);
-        let pos = *fixup_pos as usize;
-        let existing =
-          u32::from_le_bytes(code[pos..pos + 4].try_into().unwrap());
-        let rd = existing & INSN_RD_MASK;
-        let immlo = (relative as u32) & FIXUP_ADR_IMMLO;
-        let immhi = ((relative >> 2) as u32) & FIXUP_ADR_IMMHI;
-        let insn = FIXUP_ADR | (immlo << 29) | (immhi << 5) | rd;
+      let Some(&target_offset) = self.functions.get(callee) else {
+        panic!(
+          "address of an unplaced function `{}`",
+          self.interner.get(callee.0),
+        );
+      };
 
-        code[pos..pos + 4].copy_from_slice(&insn.to_le_bytes());
-      }
+      patch_text_address(&mut code, *fixup_pos, target_offset);
     }
 
     // Apply string fixups.
     for (fixup_pos, symbol) in &self.string_fixups {
-      let target_offset = string_offsets
+      let Some(&target_offset) = string_offsets
         .get(symbol)
-        .or_else(|| template_offsets.get(symbol));
+        .or_else(|| template_offsets.get(symbol))
+      else {
+        panic!("address of an unplaced data blob {symbol:?}");
+      };
 
-      if let Some(offset) = target_offset {
-        let offset = (*offset as i32) - (*fixup_pos as i32);
-        let pos = *fixup_pos as usize;
-        // Read the destination register from the emitted ADR.
-        let existing =
-          u32::from_le_bytes(code[pos..pos + 4].try_into().unwrap());
-        let rd = existing & INSN_RD_MASK;
-        let immlo = (offset as u32) & FIXUP_ADR_IMMLO;
-        let immhi = ((offset >> 2) as u32) & FIXUP_ADR_IMMHI;
-        let insn = FIXUP_ADR | (immlo << 29) | (immhi << 5) | rd;
-
-        code[pos..pos + 4].copy_from_slice(&insn.to_le_bytes());
-      }
+      patch_text_address(&mut code, *fixup_pos, target_offset as u32);
     }
 
-    // Apply branch fixups.
+    // Apply branch fixups. A conditional branch reaches 1 MiB.
+    // One that falls short is left alone and reported through
+    // `needs_far_branches`: the caller generates the program
+    // again with the far form.
+    let mut needs_far_branches = false;
+
     for (fixup_pos, target_label) in &self.branch_fixups {
-      if let Some(&label_offset) = self.labels.get(target_label) {
-        let relative = (label_offset as i32 - *fixup_pos as i32) >> 2;
-        let pos = *fixup_pos as usize;
-        let existing =
-          u32::from_le_bytes(code[pos..pos + 4].try_into().unwrap());
+      let Some(&label_offset) = self.labels.get(target_label) else {
+        panic!("branch to an unplaced label {target_label}");
+      };
 
-        let patched = if existing & B_FIXUP_MASK == B_FIXUP_OPCODE {
-          B_FIXUP_OPCODE | ((relative as u32) & FIXUP_IMM26_MASK)
-        } else if existing & CBZ_FIXUP_MASK == CBZ_FIXUP_OPCODE {
-          let sf_and_op = existing & 0xFF000000;
-          let rt = existing & INSN_RD_MASK;
+      let relative = (label_offset as i32 - *fixup_pos as i32) >> 2;
+      let pos = *fixup_pos as usize;
+      let existing = u32::from_le_bytes(code[pos..pos + 4].try_into().unwrap());
 
-          sf_and_op | (((relative as u32) & FIXUP_IMM19_MASK) << 5) | rt
-        } else if existing & BCOND_FIXUP_MASK == BCOND_FIXUP_OPCODE {
-          let cond = existing & INSN_COND_MASK;
+      let patched = if existing & B_FIXUP_MASK == B_FIXUP_OPCODE {
+        assert!(
+          (-IMM26_REACH..IMM26_REACH).contains(&relative),
+          "jump of {relative} instructions has no encoding",
+        );
 
-          BCOND_FIXUP_OPCODE
-            | (((relative as u32) & FIXUP_IMM19_MASK) << 5)
-            | cond
-        } else {
-          existing
-        };
+        B_FIXUP_OPCODE | ((relative as u32) & FIXUP_IMM26_MASK)
+      } else if !(-IMM19_REACH..IMM19_REACH).contains(&relative) {
+        needs_far_branches = true;
 
-        code[pos..pos + 4].copy_from_slice(&patched.to_le_bytes());
-      }
+        continue;
+      } else if existing & CBZ_FIXUP_MASK == CBZ_FIXUP_OPCODE {
+        let sf_and_op = existing & 0xFF000000;
+        let rt = existing & INSN_RD_MASK;
+
+        sf_and_op | (((relative as u32) & FIXUP_IMM19_MASK) << 5) | rt
+      } else if existing & BCOND_FIXUP_MASK == BCOND_FIXUP_OPCODE {
+        let cond = existing & INSN_COND_MASK;
+
+        BCOND_FIXUP_OPCODE
+          | (((relative as u32) & FIXUP_IMM19_MASK) << 5)
+          | cond
+      } else {
+        panic!("branch fixup on a word that is not a branch: {existing:#x}");
+      };
+
+      code[pos..pos + 4].copy_from_slice(&patched.to_le_bytes());
     }
 
-    // Vtable address loaders — `Insn::CoerceToDyn` emits
-    // an ADR placeholder; resolve to the vtable's blob
-    // offset within the TEXT trailing region.
-    for (fixup_pos, vt_sym) in &self.vtable_addr_fixups {
-      if let Some(&target_offset) = vtable_offsets.get(vt_sym) {
-        let relative = (target_offset as i32) - (*fixup_pos as i32);
-        let pos = *fixup_pos as usize;
-        let existing =
-          u32::from_le_bytes(code[pos..pos + 4].try_into().unwrap());
-        let rd = existing & INSN_RD_MASK;
-        let immlo = (relative as u32) & FIXUP_ADR_IMMLO;
-        let immhi = ((relative >> 2) as u32) & FIXUP_ADR_IMMHI;
-        let insn = FIXUP_ADR | (immlo << 29) | (immhi << 5) | rd;
+    self.needs_far_branches = needs_far_branches;
 
-        code[pos..pos + 4].copy_from_slice(&insn.to_le_bytes());
-      }
+    // Vtable address loaders: `Insn::CoerceToDyn` emits an
+    // address placeholder, resolved to the vtable's blob offset
+    // within the TEXT trailing region.
+    for (fixup_pos, vt_sym) in &self.vtable_addr_fixups {
+      let Some(&target_offset) = vtable_offsets.get(vt_sym) else {
+        panic!("address of an unplaced vtable {vt_sym:?}");
+      };
+
+      patch_text_address(&mut code, *fixup_pos, target_offset as u32);
     }
 
     for (_symbol, bytes) in &self.string_data {
@@ -4025,7 +4212,7 @@ impl<'a> ARM64Gen<'a> {
 
     let adr_pos = self.emitter.current_offset();
 
-    self.emitter.emit_adr(X0, 0);
+    self.emitter.emit_address_placeholder(X0);
     self.function_addr_fixups.push((adr_pos, callee));
     self.emit_add_sp_offset(X1, block);
     self.emit_extern_bl(match kind {
@@ -4430,7 +4617,7 @@ impl<'a> ARM64Gen<'a> {
           // register; the per-access field load disappears.
           for ((param, field), reg) in self.promotion.field_ptr_entries() {
             let base = Register::new(param as u8);
-            let off = (field * STACK_SLOT_SIZE) as i16;
+            let off = field_offset(field * STACK_SLOT_SIZE);
 
             self.emitter.emit_ldr(reg, base, off);
           }
@@ -4506,7 +4693,7 @@ impl<'a> ARM64Gen<'a> {
         let fixup_pos = self.emitter.current_offset();
 
         self.string_fixups.push((fixup_pos, *symbol));
-        self.emitter.emit_adr(ptr_reg, 0);
+        self.emitter.emit_address_placeholder(ptr_reg);
       }
 
       Insn::Load {
@@ -4689,8 +4876,7 @@ impl<'a> ARM64Gen<'a> {
           if let Some(&env_off) = self.param_slots.get(&env_idx) {
             self.emit_ldr_sp(X16, env_off);
 
-            let cap_off =
-              STACK_SLOT_SIZE as i16 + (*idx as i16) * STACK_SLOT_SIZE as i16;
+            let cap_off = field_offset((1 + *idx) * STACK_SLOT_SIZE);
 
             if let Some(fp_dst) = self.alloc_fp_reg(*dst) {
               self.emitter.emit_ldr_fp(fp_dst, X16, cap_off as u16);
@@ -5602,7 +5788,7 @@ impl<'a> ARM64Gen<'a> {
                       dst_base + outer_count * STACK_SLOT_SIZE;
 
                     for (i, field_ty) in field_tys.iter().enumerate() {
-                      let src_off = (i as u32 * STACK_SLOT_SIZE) as i16;
+                      let src_off = field_offset(i as u32 * STACK_SLOT_SIZE);
                       let dst_off = dst_base + i as u32 * STACK_SLOT_SIZE;
 
                       if self.is_struct_ty(*field_ty) {
@@ -5629,7 +5815,7 @@ impl<'a> ARM64Gen<'a> {
                     // `None` branch), so this still
                     // matches the budget.
                     for i in 0..deep_slots {
-                      let src_off = (i * STACK_SLOT_SIZE) as i16;
+                      let src_off = field_offset(i * STACK_SLOT_SIZE);
                       let dst_off = dst_base + i * STACK_SLOT_SIZE;
 
                       self.emitter.emit_ldr(X16, X0, src_off);
@@ -5680,9 +5866,10 @@ impl<'a> ARM64Gen<'a> {
 
       Insn::CallIndirect { callee, args, .. } => {
         // Marshal args into the positional ABI slots like a direct
-        // call. The callee pointer loads AFTER, so materializing it
-        // can't clobber an arg register (x0..x7); X16/X17 are
-        // intra-procedure scratch, never arg/return regs.
+        // call. The callee pointer loads AFTER: marshalling uses
+        // X16/X17 as scratch. The allocator never leaves the callee
+        // in a register an argument overwrites, it parks it in a
+        // spill slot first.
         let stack_arg_bytes = self.marshal_user_call_args(args);
 
         // A capturing closure takes its environment as one more
@@ -5952,16 +6139,15 @@ impl<'a> ARM64Gen<'a> {
           let is_struct = self.is_struct_ty(elem_ty);
 
           for i in 0..n {
-            let elem_off =
-              (ARRAY_HEADER_SIZE as u32 + i * STACK_SLOT_SIZE) as i16;
+            let elem_off = ARRAY_HEADER_SIZE as u32 + i * STACK_SLOT_SIZE;
 
             self.emit_ldr_sp(X9, save);
+            self.emit_ldr_at(X1, X9, elem_off);
 
             if is_struct {
-              self.emitter.emit_ldr(X9, X9, elem_off);
+              self.emitter.emit_mov_reg(X9, X1);
               self.emit_state_arr_row_push(slot, X9, elem_ty);
             } else {
-              self.emitter.emit_ldr(X1, X9, elem_off);
               self.emit_state_arr_push(slot, X1);
             }
           }
@@ -6091,9 +6277,7 @@ impl<'a> ARM64Gen<'a> {
           // type literal carried, so the unrolled loop stays
           // tight for typical sizes.
           for i in 0..(2 + n) {
-            let src_word_off = (i * STACK_SLOT_SIZE) as i16;
-
-            self.emitter.emit_ldr(X16, src_reg, src_word_off);
+            self.emit_ldr_at(X16, src_reg, i * STACK_SLOT_SIZE);
             self.emit_str_sp(X16, block_off + i * STACK_SLOT_SIZE);
           }
 
@@ -6194,13 +6378,7 @@ impl<'a> ARM64Gen<'a> {
         self.labels.insert(*id, self.emitter.current_offset());
       }
 
-      Insn::Jump { target } => {
-        self
-          .branch_fixups
-          .push((self.emitter.current_offset(), *target));
-
-        self.emitter.emit_b(0);
-      }
+      Insn::Jump { target } => self.emit_jump_to_label(*target),
 
       Insn::BranchIfNot { cond, target } => {
         // A fused comparison armed this branch: the flags are
@@ -6210,19 +6388,30 @@ impl<'a> ARM64Gen<'a> {
         if let Some((fused_vid, code)) = self.fused_branch_cond.take()
           && fused_vid == cond.0
         {
-          self
-            .branch_fixups
-            .push((self.emitter.current_offset(), *target));
+          if self.far_branches {
+            // The condition holds: skip the jump to the target.
+            self.emitter.emit_bcond(code, FAR_BRANCH_SKIP);
+            self.emit_jump_to_label(*target);
+          } else {
+            self
+              .branch_fixups
+              .push((self.emitter.current_offset(), *target));
 
-          self.emitter.emit_bcond(code ^ 1, 0);
+            self.emitter.emit_bcond(code ^ 1, 0);
+          }
         } else {
           let reg = self.alloc_reg(*cond).unwrap_or(X0);
 
-          self
-            .branch_fixups
-            .push((self.emitter.current_offset(), *target));
+          if self.far_branches {
+            self.emitter.emit_cbnz(reg, FAR_BRANCH_SKIP);
+            self.emit_jump_to_label(*target);
+          } else {
+            self
+              .branch_fixups
+              .push((self.emitter.current_offset(), *target));
 
-          self.emitter.emit_cbz(reg, 0);
+            self.emitter.emit_cbz(reg, 0);
+          }
         }
       }
 
@@ -6302,11 +6491,7 @@ impl<'a> ARM64Gen<'a> {
         // An array literal element resident in X0 (a call result
         // the allocator parked there) would be lost when malloc
         // overwrites X0 with the heap pointer. Save it before the
-        // call and write it into the buffer right after — before
-        // the header writes touch x16 — so the main loop can skip
-        // it. This guard is effectively dead under the current
-        // allocator (X0 is reserved for call results and never
-        // enters the GP pool), but kept for correctness.
+        // call; the element loop reads it back from that slot.
         let x0_elem_index =
           elements.iter().position(|e| self.alloc_reg(*e) == Some(X0));
         let x0_save_off =
@@ -6320,36 +6505,50 @@ impl<'a> ARM64Gen<'a> {
         self.emit_extern_call("_malloc");
         self.emitter.emit_mov_reg(r_buf, X0);
 
-        if let Some(i) = x0_elem_index {
-          let off = ARRAY_HEADER_SIZE + (i as u16) * (STACK_SLOT_SIZE as u16);
-
-          self.emit_ldr_sp(X16, x0_save_off);
-          self.emitter.emit_str(X16, r_buf, off as i16);
-        }
-
         // Header: len = n, cap = initial_cap.
         self.emit_mov_imm_64(X16, n as u64);
         self.emitter.emit_str(X16, r_buf, 0);
         self.emit_mov_imm_64(X16, initial_cap as u64);
         self.emitter.emit_str(X16, r_buf, 8);
 
-        for (i, elem) in elements.iter().enumerate() {
-          if Some(i) == x0_elem_index {
-            continue;
-          }
-
-          let off_u16 =
-            ARRAY_HEADER_SIZE + (i as u16) * (STACK_SLOT_SIZE as u16);
-
-          self.emit_array_element_store(*elem, all_insns, r_buf, off_u16);
-        }
-
         // Spill the heap pointer to a stack slot so later
-        // Store/Load can find it. Same shape as the original
-        // empty path — only one slot per literal.
+        // Store/Load can find it. One slot per literal. Done
+        // before the elements: the loop below moves `r_buf`.
         let base = self.struct_base + self.next_struct_slot;
 
         self.emit_str_sp(r_buf, base);
+
+        // A store reaches `MAX_SCALED_STORE_OFFSET` bytes past its
+        // base, and both scratch registers are taken (x16 holds
+        // the element, x17 the buffer). Past that reach the base
+        // itself moves forward, and `window` is how far.
+        let mut window: u32 = 0;
+
+        for (i, elem) in elements.iter().enumerate() {
+          let offset =
+            ARRAY_HEADER_SIZE as u32 + i as u32 * STACK_SLOT_SIZE - window;
+
+          let offset = if offset > MAX_SCALED_STORE_OFFSET {
+            self.emitter.emit_add_imm(r_buf, r_buf, offset as u16);
+
+            window += offset;
+
+            0
+          } else {
+            offset as u16
+          };
+
+          if Some(i) == x0_elem_index {
+            self.emit_ldr_sp(X16, x0_save_off);
+            self.emitter.emit_str(X16, r_buf, offset as i16);
+          } else {
+            self.emit_array_element_store(*elem, all_insns, r_buf, offset);
+          }
+        }
+
+        if window > 0 {
+          self.emit_ldr_sp(r_buf, base);
+        }
 
         if let Some(dst) = self.reg_for_insn(idx) {
           self.emitter.emit_mov_reg(dst, r_buf);
@@ -6952,7 +7151,7 @@ impl<'a> ARM64Gen<'a> {
         }
 
         let base_reg = self.alloc_reg(*tuple).unwrap_or(X0);
-        let offset = (*index as i16) * (STACK_SLOT_SIZE as i16);
+        let offset = field_offset(*index * STACK_SLOT_SIZE);
         let is_flt =
           ty_id.0 >= FLOAT_TYPE_ID_MIN && ty_id.0 <= FLOAT_TYPE_ID_MAX;
 
@@ -6992,7 +7191,7 @@ impl<'a> ARM64Gen<'a> {
         }
 
         let base_reg = self.alloc_reg(*base).unwrap_or(X0);
-        let offset = (*index as i16) * (STACK_SLOT_SIZE as i16);
+        let offset = field_offset(*index * STACK_SLOT_SIZE);
         let is_flt =
           ty_id.0 >= FLOAT_TYPE_ID_MIN && ty_id.0 <= FLOAT_TYPE_ID_MAX;
 
@@ -7165,8 +7364,7 @@ impl<'a> ARM64Gen<'a> {
       } => {
         // ABI: `_zo_chan_recv(chan, dst: *mut u8)`.
         // The runtime writes `elem_sz` bytes into the
-        // scratch slot; we load the value at the correct
-        // width so upper bits are zero-extended.
+        // scratch slot, so the load is extended from that width.
         let slot = self.chan_scratch_base;
 
         if let Some(ch_reg) = self.alloc_reg(*channel)
@@ -7179,13 +7377,8 @@ impl<'a> ARM64Gen<'a> {
         self.emit_extern_call("_zo_chan_recv");
 
         if let Some(dst_reg) = self.alloc_reg(*dst) {
-          let elem_sz = self.size_of_ty(*ty_id);
-
-          if elem_sz <= 4 && slot.is_multiple_of(4) {
-            self.emitter.emit_ldr_w(dst_reg, SP, slot as i16);
-          } else {
-            self.emit_ldr_sp(dst_reg, slot);
-          }
+          self.emit_ldr_sp(dst_reg, slot);
+          self.emit_extend_memory_value(dst_reg, *ty_id);
         }
       }
       Insn::ChannelClose { channel } => {
@@ -7214,7 +7407,7 @@ impl<'a> ARM64Gen<'a> {
         if let Some(dst_reg) = self.alloc_reg(*dst) {
           let adr_pos = self.emitter.current_offset();
 
-          self.emitter.emit_adr(dst_reg, 0);
+          self.emitter.emit_address_placeholder(dst_reg);
           self
             .function_addr_fixups
             .push((adr_pos, (*callee, *callee_pack)));
@@ -7262,7 +7455,7 @@ impl<'a> ARM64Gen<'a> {
           // The code pointer (ADR placeholder + function fixup).
           let adr_pos = self.emitter.current_offset();
 
-          self.emitter.emit_adr(X16, 0);
+          self.emitter.emit_address_placeholder(X16);
           self
             .function_addr_fixups
             .push((adr_pos, (*callee, *callee_pack)));
@@ -7303,7 +7496,7 @@ impl<'a> ARM64Gen<'a> {
           // is known.
           let adr_pos = self.emitter.current_offset();
 
-          self.emitter.emit_adr(X0, 0);
+          self.emitter.emit_address_placeholder(X0);
           self
             .function_addr_fixups
             .push((adr_pos, (*callee, *callee_pack)));
@@ -7430,11 +7623,17 @@ impl<'a> ARM64Gen<'a> {
       // buffer into the allocator-assigned `dst`
       // register. Split out so the register allocator
       // sees a single-dst insn per SIR entry.
-      Insn::SelectRecv { dst, chans_len, .. } => {
+      Insn::SelectRecv {
+        dst,
+        chans_len,
+        ty_id,
+        ..
+      } => {
         let off = self.select_scratch_base + chans_len * 8;
 
         if let Some(dst_reg) = self.alloc_reg(*dst) {
           self.emit_ldr_sp(dst_reg, off);
+          self.emit_extend_memory_value(dst_reg, *ty_id);
         }
       }
 
@@ -7609,7 +7808,7 @@ impl<'a> ARM64Gen<'a> {
 
         let adr_pos = self.emitter.current_offset();
 
-        self.emitter.emit_adr(X1, 0);
+        self.emitter.emit_address_placeholder(X1);
         self.vtable_addr_fixups.push((adr_pos, vtable_sym));
 
         self.emit_extern_call("_zo_dyn_box");
@@ -7657,7 +7856,7 @@ impl<'a> ARM64Gen<'a> {
         // 64-bit relative offset) so the value
         // survives ASLR — both ends slide by the same
         // load bias.
-        let slot_offset: i16 = 8 + (*method_index as i16 * 8);
+        let slot_offset = field_offset(8 + *method_index * 8);
 
         self.emitter.emit_ldr(X17, X16, slot_offset);
 
@@ -7711,7 +7910,7 @@ impl<'a> ARM64Gen<'a> {
         // mechanism as TaskSpawn).
         let callee_adr = self.emitter.current_offset();
 
-        self.emitter.emit_adr(X0, 0);
+        self.emitter.emit_address_placeholder(X0);
         self
           .function_addr_fixups
           .push((callee_adr, (*callee, *callee_pack)));
@@ -7737,7 +7936,7 @@ impl<'a> ARM64Gen<'a> {
         let name_adr = self.emitter.current_offset();
 
         self.string_fixups.push((name_adr, *callee));
-        self.emitter.emit_adr(X1, 0);
+        self.emitter.emit_address_placeholder(X1);
         // Skip the 8-byte length prefix — runtime
         // receives raw bytes, not the zo string layout.
         self.emitter.emit_add_imm(X1, X1, 8);
@@ -7913,7 +8112,11 @@ impl<'a> ARM64Gen<'a> {
         .and_then(|v| self.int_bases.get(&v.0).copied())
         .unwrap_or(Base::Decimal);
 
-      self.emit_itoa_and_write(fd, base);
+      let sign = arg_vid
+        .and_then(|v| self.type_of(v))
+        .map_or(IntSign::Signed, IntSign::of);
+
+      self.emit_itoa_and_write(fd, base, sign);
     } else if is_str {
       // String: single pointer to [len: u64][bytes][null].
       let ptr = arg_vid.and_then(|v| self.alloc_reg(v)).unwrap_or(X1);
@@ -8028,7 +8231,7 @@ impl<'a> ARM64Gen<'a> {
         self.emitter.emit_mov_reg(X0, src);
       }
 
-      self.emit_itoa_and_write(fd, Base::Decimal);
+      self.emit_itoa_and_write(fd, Base::Decimal, IntSign::Signed);
 
       return;
     };
@@ -8082,7 +8285,7 @@ impl<'a> ARM64Gen<'a> {
     done_fixups.clear();
 
     for (disc, display_sym, field_tys) in variants {
-      self.emitter.emit_cmp_imm(X17, *disc as u16);
+      self.emit_cmp_discriminant(X17, *disc);
 
       let bne_pos = self.emitter.current_offset();
       self.emitter.emit_bne(0);
@@ -8094,7 +8297,7 @@ impl<'a> ARM64Gen<'a> {
 
         for (i, field_ty) in field_tys.iter().enumerate() {
           let offset =
-            ((i as i16) + ENUM_PAYLOAD_BASE_SLOT) * STACK_SLOT_SIZE as i16;
+            field_offset((i as u32 + ENUM_PAYLOAD_BASE_SLOT) * STACK_SLOT_SIZE);
 
           self.emitter.emit_ldr(X0, Register::new(19), offset);
 
@@ -8133,7 +8336,7 @@ impl<'a> ARM64Gen<'a> {
     let adr_pos = self.emitter.current_offset();
 
     self.string_fixups.push((adr_pos, sym));
-    self.emitter.emit_adr(X16, 0);
+    self.emitter.emit_address_placeholder(X16);
     self.emitter.emit_ldr(X2, X16, 0);
     self.emitter.emit_add_imm(X1, X16, 8);
     self.emitter.emit_mov_imm(X16, SYS_WRITE);
@@ -8221,7 +8424,7 @@ impl<'a> ARM64Gen<'a> {
     } else if is_char {
       self.emit_char_and_write(fd);
     } else {
-      self.emit_itoa_and_write(fd, Base::Decimal);
+      self.emit_itoa_and_write(fd, Base::Decimal, IntSign::of(ty_id));
     }
   }
 
@@ -8386,7 +8589,7 @@ impl<'a> ARM64Gen<'a> {
     self.emit_synthetic_str_write(TUPLE_OPEN_PAREN_SYM, fd);
 
     for (i, ty) in elem_tys.iter().enumerate() {
-      let off = (i as i16) * STACK_SLOT_SIZE as i16;
+      let off = field_offset(i as u32 * STACK_SLOT_SIZE);
 
       self.emitter.emit_ldr(X0, Register::new(19), off);
       self.emit_field_write(*ty, fd, true);
@@ -8484,7 +8687,7 @@ impl<'a> ARM64Gen<'a> {
         self.emitter.emit_mov_reg(X0, src);
       }
 
-      self.emit_itoa_and_write(fd, Base::Decimal);
+      self.emit_itoa_and_write(fd, Base::Decimal, IntSign::Signed);
 
       return;
     }
@@ -8518,7 +8721,7 @@ impl<'a> ARM64Gen<'a> {
     for (i, (label_sym, fty)) in fields.iter().enumerate() {
       self.emit_synthetic_str_write(*label_sym, fd);
 
-      let off = (i as i16) * STACK_SLOT_SIZE as i16;
+      let off = field_offset(i as u32 * STACK_SLOT_SIZE);
 
       self.emitter.emit_ldr(X0, Register::new(19), off);
       self.emit_field_write(*fty, fd, true);
@@ -8749,9 +8952,9 @@ impl<'a> ARM64Gen<'a> {
     let true_fixup = self.emitter.current_offset();
 
     self.string_fixups.push((true_fixup, sym_true));
-    self.emitter.emit_adr(X16, 0);
-    // B past the false path ADR (skip 1 instruction = 4).
-    self.emitter.emit_b(8);
+    self.emitter.emit_address_placeholder(X16);
+    // B past the false path's address load.
+    self.emitter.emit_b(4 + ADDRESS_PLACEHOLDER_SIZE as i32);
 
     // False path.
     let false_start = self.emitter.current_offset();
@@ -8762,7 +8965,7 @@ impl<'a> ARM64Gen<'a> {
     let false_fixup = self.emitter.current_offset();
 
     self.string_fixups.push((false_fixup, sym_false));
-    self.emitter.emit_adr(X16, 0);
+    self.emitter.emit_address_placeholder(X16);
 
     // Merge: unpack string struct and write.
     self.emitter.emit_ldr(X2, X16, 0);
@@ -8772,7 +8975,7 @@ impl<'a> ARM64Gen<'a> {
     self.emitter.emit_svc(0);
   }
 
-  fn emit_itoa_and_write(&mut self, fd: u16, base: Base) {
+  fn emit_itoa_and_write(&mut self, fd: u16, base: Base, sign: IntSign) {
     self.emitter.emit_sub_imm(SP, SP, ITOA_BUFFER_SIZE);
 
     // X1 = end of buffer (write pointer, works backward).
@@ -8781,16 +8984,20 @@ impl<'a> ARM64Gen<'a> {
     self.emitter.emit_mov_imm(X2, 0);
 
     // Handle negative signed integers: if MSB set,
-    // negate X0 and set X17 = 1 (neg flag) for later.
+    // negate X0 and set X17 = 1 (neg flag) for later. A `u64`
+    // with its top bit set is a large value, not a negative one.
     self.emitter.emit_mov_imm(X17, 0);
-    // CMP X0, #0 — sets flags.
-    self.emitter.emit_cmp_imm(X0, 0);
-    // B.GE +12 — skip the 3-insn neg block (3*4=12 bytes).
-    self.emitter.emit_bge(12);
-    // Negate: X0 = 0 - X0.
-    self.emitter.emit_sub(X0, XZR, X0);
-    // Mark as negative.
-    self.emitter.emit_mov_imm(X17, 1);
+
+    if sign == IntSign::Signed {
+      // CMP X0, #0 — sets flags.
+      self.emitter.emit_cmp_imm(X0, 0);
+      // B.GE +12 — skip the 3-insn neg block (3*4=12 bytes).
+      self.emitter.emit_bge(12);
+      // Negate: X0 = 0 - X0.
+      self.emitter.emit_sub(X0, XZR, X0);
+      // Mark as negative.
+      self.emitter.emit_mov_imm(X17, 1);
+    }
 
     // X3 = radix (divisor): 2 / 8 / 10 / 16. For `Decimal`
     // this is 10 — byte-identical to the prior fixed value.
@@ -9007,7 +9214,7 @@ impl<'a> ARM64Gen<'a> {
     idx: usize,
     all_insns: &[Insn],
   ) {
-    use crate::abi::{AbiArg, AbiRet};
+    use crate::abi::{AbiArg, AbiRet, GpExtend};
 
     if abi.stack_bytes > 0 {
       self.emitter.emit_sub_imm(SP, SP, abi.stack_bytes as u16);
@@ -9205,9 +9412,17 @@ impl<'a> ARM64Gen<'a> {
     match &abi.ret {
       AbiRet::Void => {}
 
-      AbiRet::Gp { reg, sign_extend } => {
-        if *sign_extend {
-          self.emitter.emit_sxtw(*reg, *reg);
+      AbiRet::Gp { reg, extend } => {
+        match extend {
+          Some(GpExtend {
+            bits,
+            is_signed: true,
+          }) => self.emitter.emit_sign_extend(*reg, *reg, *bits),
+          Some(GpExtend {
+            bits,
+            is_signed: false,
+          }) => self.emitter.emit_zero_extend(*reg, *reg, *bits),
+          None => {}
         }
 
         if let Some(dst) = self.reg_for_insn(idx)
@@ -9985,7 +10200,7 @@ impl<'a> ARM64Gen<'a> {
     let mut save_slot: Option<u32> = None;
 
     for (i, field_ty) in field_tys.iter().enumerate() {
-      let off_i = (i as u32 * STACK_SLOT_SIZE) as i16;
+      let off_i = field_offset(i as u32 * STACK_SLOT_SIZE);
 
       if self.is_struct_ty(*field_ty) {
         if save_slot.is_none() {
@@ -10723,7 +10938,7 @@ impl<'a> ARM64Gen<'a> {
       } => {
         let adr_pos = self.emitter.current_offset();
 
-        self.emitter.emit_adr(X16, 0);
+        self.emitter.emit_address_placeholder(X16);
         self
           .function_addr_fixups
           .push((adr_pos, (*callee, *callee_pack)));
@@ -10780,8 +10995,7 @@ impl<'a> ARM64Gen<'a> {
           if let Some(&env_off) = self.param_slots.get(&env_idx) {
             self.emit_ldr_sp(X16, env_off + sp_bias);
 
-            let cap_off =
-              STACK_SLOT_SIZE as i16 + (*idx as i16) * STACK_SLOT_SIZE as i16;
+            let cap_off = field_offset((1 + *idx) * STACK_SLOT_SIZE);
 
             self.emitter.emit_ldr(X16, X16, cap_off);
 
@@ -10998,7 +11212,7 @@ impl<'a> ARM64Gen<'a> {
 
     // Step 1: shallow-copy outer enum slots.
     for i in 0..outer_slots {
-      let src_off = (i * STACK_SLOT_SIZE) as i16;
+      let src_off = field_offset(i * STACK_SLOT_SIZE);
       let dst_off = dst_base + i * STACK_SLOT_SIZE;
       self.emitter.emit_ldr(X16, X0, src_off);
       self.emit_str_sp(X16, dst_off);
@@ -11025,7 +11239,7 @@ impl<'a> ARM64Gen<'a> {
 
       // CMP discriminant, BNE skip.
       self.emit_ldr_sp(X16, dst_base);
-      self.emitter.emit_cmp_imm(X16, variant.discriminant as u16);
+      self.emit_cmp_discriminant(X16, variant.discriminant);
 
       let bne_pos = self.emitter.current_offset();
       self.emitter.emit_bne(0);
@@ -11049,7 +11263,7 @@ impl<'a> ARM64Gen<'a> {
         for j in 0..struct_slots {
           self
             .emitter
-            .emit_ldr(X16, X17, (j * STACK_SLOT_SIZE) as i16);
+            .emit_ldr(X16, X17, field_offset(j * STACK_SLOT_SIZE));
           self.emit_str_sp(X16, nested_cursor + j * STACK_SLOT_SIZE);
         }
 
@@ -11132,7 +11346,7 @@ impl<'a> ARM64Gen<'a> {
     self.emitter.emit_ldr(X9, src_ptr_reg, src_off);
 
     for (i, inner_ty) in inner_field_tys.iter().enumerate() {
-      let inner_src_off = (i as u32 * STACK_SLOT_SIZE) as i16;
+      let inner_src_off = field_offset(i as u32 * STACK_SLOT_SIZE);
       let inner_dst_off = inner_block_base + i as u32 * STACK_SLOT_SIZE;
 
       if self.is_struct_ty(*inner_ty) {
@@ -11336,23 +11550,23 @@ impl<'a> ARM64Gen<'a> {
     //   [.. +32*M] ComputedBindingAbi[M] — 32B each:
     //         cmd_idx u32 @0, _pad u32 @4, code_ptr @8,
     //         deps_ptr @16, deps_len @24.
-    const CTX_BYTES: i16 = 104;
-    const TEXT_BASE: i16 = CTX_BYTES;
-    const TEXT_STRIDE: i16 = 16;
-    const LIST_STRIDE: i16 = 24;
-    const ATTR_STRIDE: i16 = 16;
-    const CONDITIONAL_STRIDE: i16 = 32;
-    const COMPUTED_STRIDE: i16 = 32;
+    const CTX_BYTES: u32 = 104;
+    const TEXT_BASE: u32 = CTX_BYTES;
+    const TEXT_STRIDE: u32 = 16;
+    const LIST_STRIDE: u32 = 24;
+    const ATTR_STRIDE: u32 = 16;
+    const CONDITIONAL_STRIDE: u32 = 32;
+    const COMPUTED_STRIDE: u32 = 32;
 
-    let text_bytes = (bindings_count as i16) * TEXT_STRIDE;
+    let text_bytes = (bindings_count as u32) * TEXT_STRIDE;
     let list_base = TEXT_BASE + text_bytes;
-    let list_bytes = (list_count as i16) * LIST_STRIDE;
+    let list_bytes = (list_count as u32) * LIST_STRIDE;
     let attr_base = list_base + list_bytes;
-    let attr_bytes = (attr_count as i16) * ATTR_STRIDE;
+    let attr_bytes = (attr_count as u32) * ATTR_STRIDE;
     let conditional_base = attr_base + attr_bytes;
-    let conditional_bytes = (conditional_count as i16) * CONDITIONAL_STRIDE;
+    let conditional_bytes = (conditional_count as u32) * CONDITIONAL_STRIDE;
     let computed_base = conditional_base + conditional_bytes;
-    let computed_bytes = (computed_count as i16) * COMPUTED_STRIDE;
+    let computed_bytes = (computed_count as u32) * COMPUTED_STRIDE;
     let total = CTX_BYTES
       + text_bytes
       + list_bytes
@@ -11360,14 +11574,14 @@ impl<'a> ARM64Gen<'a> {
       + conditional_bytes
       + computed_bytes;
     // Align up to 16; AArch64 needs sp 16-byte aligned.
-    let stack_reserve = ((total + 15) & !15) as u16;
+    let stack_reserve = (total + 15) & !15;
 
     // x9 = &template (PC-relative; ADR fixup patches
     // against the appended postcard payload).
     let fixup_pos = self.emitter.current_offset();
 
     self.string_fixups.push((fixup_pos, template_symbol));
-    self.emitter.emit_adr(X9, 0);
+    self.emitter.emit_address_placeholder(X9);
 
     // x10 = template_len.
     self.emit_mov_imm_64(X10, template_len);
@@ -11379,7 +11593,7 @@ impl<'a> ARM64Gen<'a> {
         Symbol(value.0 + TEMPLATE_DISPATCHER_SYMBOL_OFFSET);
       let adr_pos = self.emitter.current_offset();
 
-      self.emitter.emit_adr(X11, 0);
+      self.emitter.emit_address_placeholder(X11);
       // Synthetic dispatchers live in the global
       // namespace — they're not pack-owned.
       self
@@ -11387,14 +11601,14 @@ impl<'a> ARM64Gen<'a> {
         .push((adr_pos, (dispatcher_symbol, None)));
     }
 
-    self.emitter.emit_sub_imm(SP, SP, stack_reserve);
-    self.emitter.emit_str(X9, SP, 0);
-    self.emitter.emit_str(X10, SP, 8);
+    self.emit_sp_adjust(SpAdjust::Reserve, stack_reserve);
+    self.emit_str_sp(X9, 0);
+    self.emit_str_sp(X10, 8);
 
     if has_handlers {
-      self.emitter.emit_str(X11, SP, 16);
+      self.emit_str_sp(X11, 16);
     } else {
-      self.emitter.emit_str(XZR, SP, 16);
+      self.emit_str_sp(XZR, 16);
     }
 
     if bindings_count > 0 {
@@ -11402,26 +11616,26 @@ impl<'a> ARM64Gen<'a> {
       // emitted as two `i64` halves: low = cmd_idx |
       // slot_id<<32, high = slot_kind (with _pad=0).
       for (i, &(cmd_idx, slot_id, slot_kind)) in bindings.iter().enumerate() {
-        let entry_base = TEXT_BASE + (i as i16) * TEXT_STRIDE;
+        let entry_base = TEXT_BASE + (i as u32) * TEXT_STRIDE;
         let lo = (cmd_idx as u64) | ((slot_id as u64) << 32);
         let hi = slot_kind as u64;
 
         self.emit_mov_imm_64(X9, lo);
-        self.emitter.emit_str(X9, SP, entry_base);
+        self.emit_str_sp(X9, entry_base);
         self.emit_mov_imm_64(X9, hi);
-        self.emitter.emit_str(X9, SP, entry_base + 8);
+        self.emit_str_sp(X9, entry_base + 8);
       }
 
       // text_bindings_ptr = SP + TEXT_BASE.
-      self.emitter.emit_add_imm(X9, SP, TEXT_BASE as u16);
-      self.emitter.emit_str(X9, SP, 24);
+      self.emit_add_sp_offset(X9, TEXT_BASE);
+      self.emit_str_sp(X9, 24);
 
       // text_bindings_count.
       self.emit_mov_imm_64(X9, bindings_count as u64);
-      self.emitter.emit_str(X9, SP, 32);
+      self.emit_str_sp(X9, 32);
     } else {
-      self.emitter.emit_str(XZR, SP, 24);
-      self.emitter.emit_str(XZR, SP, 32);
+      self.emit_str_sp(XZR, 24);
+      self.emit_str_sp(XZR, 32);
     }
 
     if list_count > 0 {
@@ -11431,34 +11645,34 @@ impl<'a> ARM64Gen<'a> {
       for (i, &(cmd_idx, items_slot, recipe_sym, recipe_len)) in
         list_bindings.iter().enumerate()
       {
-        let entry_base = list_base + (i as i16) * LIST_STRIDE;
+        let entry_base = list_base + (i as u32) * LIST_STRIDE;
         let lo = (cmd_idx as u64) | ((items_slot as u64) << 32);
 
         self.emit_mov_imm_64(X9, lo);
-        self.emitter.emit_str(X9, SP, entry_base);
+        self.emit_str_sp(X9, entry_base);
 
         // recipe_ptr — PC-relative ADR resolved against the
         // embedded recipe blob via `string_fixups`.
         let adr_pos = self.emitter.current_offset();
 
         self.string_fixups.push((adr_pos, recipe_sym));
-        self.emitter.emit_adr(X9, 0);
-        self.emitter.emit_str(X9, SP, entry_base + 8);
+        self.emitter.emit_address_placeholder(X9);
+        self.emit_str_sp(X9, entry_base + 8);
 
         self.emit_mov_imm_64(X9, recipe_len as u64);
-        self.emitter.emit_str(X9, SP, entry_base + 16);
+        self.emit_str_sp(X9, entry_base + 16);
       }
 
       // list_bindings_ptr = SP + list_base.
-      self.emitter.emit_add_imm(X9, SP, list_base as u16);
-      self.emitter.emit_str(X9, SP, 40);
+      self.emit_add_sp_offset(X9, list_base);
+      self.emit_str_sp(X9, 40);
 
       // list_bindings_count.
       self.emit_mov_imm_64(X9, list_count as u64);
-      self.emitter.emit_str(X9, SP, 48);
+      self.emit_str_sp(X9, 48);
     } else {
-      self.emitter.emit_str(XZR, SP, 40);
-      self.emitter.emit_str(XZR, SP, 48);
+      self.emit_str_sp(XZR, 40);
+      self.emit_str_sp(XZR, 48);
     }
 
     if attr_count > 0 {
@@ -11468,26 +11682,26 @@ impl<'a> ARM64Gen<'a> {
       for (i, &(cmd_idx, attr_idx, slot, slot_kind)) in
         attr_bindings.iter().enumerate()
       {
-        let entry_base = attr_base + (i as i16) * ATTR_STRIDE;
+        let entry_base = attr_base + (i as u32) * ATTR_STRIDE;
         let lo = (cmd_idx as u64) | ((attr_idx as u64) << 32);
         let hi = (slot as u64) | ((slot_kind as u64) << 32);
 
         self.emit_mov_imm_64(X9, lo);
-        self.emitter.emit_str(X9, SP, entry_base);
+        self.emit_str_sp(X9, entry_base);
         self.emit_mov_imm_64(X9, hi);
-        self.emitter.emit_str(X9, SP, entry_base + 8);
+        self.emit_str_sp(X9, entry_base + 8);
       }
 
       // attr_bindings_ptr = SP + attr_base.
-      self.emitter.emit_add_imm(X9, SP, attr_base as u16);
-      self.emitter.emit_str(X9, SP, 56);
+      self.emit_add_sp_offset(X9, attr_base);
+      self.emit_str_sp(X9, 56);
 
       // attr_bindings_count.
       self.emit_mov_imm_64(X9, attr_count as u64);
-      self.emitter.emit_str(X9, SP, 64);
+      self.emit_str_sp(X9, 64);
     } else {
-      self.emitter.emit_str(XZR, SP, 56);
-      self.emitter.emit_str(XZR, SP, 64);
+      self.emit_str_sp(XZR, 56);
+      self.emit_str_sp(XZR, 64);
     }
 
     if conditional_count > 0 {
@@ -11497,37 +11711,37 @@ impl<'a> ARM64Gen<'a> {
       for (i, &(cmd_idx, len, slot, payload_sym, payload_len)) in
         conditional_bindings.iter().enumerate()
       {
-        let entry_base = conditional_base + (i as i16) * CONDITIONAL_STRIDE;
+        let entry_base = conditional_base + (i as u32) * CONDITIONAL_STRIDE;
         let lo = (cmd_idx as u64) | ((len as u64) << 32);
 
         self.emit_mov_imm_64(X9, lo);
-        self.emitter.emit_str(X9, SP, entry_base);
+        self.emit_str_sp(X9, entry_base);
 
         self.emit_mov_imm_64(X9, slot as u64);
-        self.emitter.emit_str(X9, SP, entry_base + 8);
+        self.emit_str_sp(X9, entry_base + 8);
 
         // payload_ptr — PC-relative ADR resolved against the
         // embedded payload blob via `string_fixups`.
         let adr_pos = self.emitter.current_offset();
 
         self.string_fixups.push((adr_pos, payload_sym));
-        self.emitter.emit_adr(X9, 0);
-        self.emitter.emit_str(X9, SP, entry_base + 16);
+        self.emitter.emit_address_placeholder(X9);
+        self.emit_str_sp(X9, entry_base + 16);
 
         self.emit_mov_imm_64(X9, payload_len as u64);
-        self.emitter.emit_str(X9, SP, entry_base + 24);
+        self.emit_str_sp(X9, entry_base + 24);
       }
 
       // conditional_bindings_ptr = SP + conditional_base.
-      self.emitter.emit_add_imm(X9, SP, conditional_base as u16);
-      self.emitter.emit_str(X9, SP, 72);
+      self.emit_add_sp_offset(X9, conditional_base);
+      self.emit_str_sp(X9, 72);
 
       // conditional_bindings_count.
       self.emit_mov_imm_64(X9, conditional_count as u64);
-      self.emitter.emit_str(X9, SP, 80);
+      self.emit_str_sp(X9, 80);
     } else {
-      self.emitter.emit_str(XZR, SP, 72);
-      self.emitter.emit_str(XZR, SP, 80);
+      self.emit_str_sp(XZR, 72);
+      self.emit_str_sp(XZR, 80);
     }
 
     if computed_count > 0 {
@@ -11538,10 +11752,10 @@ impl<'a> ARM64Gen<'a> {
       for (i, &(cmd_idx, closure, deps_sym, deps_len)) in
         computed_bindings.iter().enumerate()
       {
-        let entry_base = computed_base + (i as i16) * COMPUTED_STRIDE;
+        let entry_base = computed_base + (i as u32) * COMPUTED_STRIDE;
 
         self.emit_mov_imm_64(X9, cmd_idx as u64);
-        self.emitter.emit_str(X9, SP, entry_base);
+        self.emit_str_sp(X9, entry_base);
 
         // code_ptr — PC-relative ADR to the recompute closure.
         // The synthetic `__interp_N` lives in the global
@@ -11549,31 +11763,31 @@ impl<'a> ARM64Gen<'a> {
         let adr_pos = self.emitter.current_offset();
 
         self.function_addr_fixups.push((adr_pos, (closure, None)));
-        self.emitter.emit_adr(X9, 0);
-        self.emitter.emit_str(X9, SP, entry_base + 8);
+        self.emitter.emit_address_placeholder(X9);
+        self.emit_str_sp(X9, entry_base + 8);
 
         // deps_ptr — PC-relative ADR resolved against the
         // embedded dep-slots blob via `string_fixups`.
         let adr_pos = self.emitter.current_offset();
 
         self.string_fixups.push((adr_pos, deps_sym));
-        self.emitter.emit_adr(X9, 0);
-        self.emitter.emit_str(X9, SP, entry_base + 16);
+        self.emitter.emit_address_placeholder(X9);
+        self.emit_str_sp(X9, entry_base + 16);
 
         self.emit_mov_imm_64(X9, deps_len as u64);
-        self.emitter.emit_str(X9, SP, entry_base + 24);
+        self.emit_str_sp(X9, entry_base + 24);
       }
 
       // computed_bindings_ptr = SP + computed_base.
-      self.emitter.emit_add_imm(X9, SP, computed_base as u16);
-      self.emitter.emit_str(X9, SP, 88);
+      self.emit_add_sp_offset(X9, computed_base);
+      self.emit_str_sp(X9, 88);
 
       // computed_bindings_count.
       self.emit_mov_imm_64(X9, computed_count as u64);
-      self.emitter.emit_str(X9, SP, 96);
+      self.emit_str_sp(X9, 96);
     } else {
-      self.emitter.emit_str(XZR, SP, 88);
-      self.emitter.emit_str(XZR, SP, 96);
+      self.emit_str_sp(XZR, 88);
+      self.emit_str_sp(XZR, 96);
     }
 
     // `MOV X0, SP` — AArch64 MOV (register) is `ORR Rd,
@@ -11583,7 +11797,7 @@ impl<'a> ARM64Gen<'a> {
     self.emitter.emit_add_imm(X0, SP, 0);
 
     self.emit_extern_call_no_spill(self.run_symbol());
-    self.emitter.emit_add_imm(SP, SP, stack_reserve);
+    self.emit_sp_adjust(SpAdjust::Release, stack_reserve);
   }
 
   /// The runtime entry `#render` calls: the wry webview entry for a
@@ -11820,7 +12034,7 @@ impl<'a> ARM64Gen<'a> {
     self.emit_extern_call(SYM_STATE_ARR_ROW_BEGIN);
 
     for (i, field_ty) in field_tys.iter().enumerate() {
-      let off = (i as u32 * STACK_SLOT_SIZE) as i16;
+      let off = field_offset(i as u32 * STACK_SLOT_SIZE);
       let is_float =
         field_ty.0 >= FLOAT_TYPE_ID_MIN && field_ty.0 <= FLOAT_TYPE_ID_MAX;
 

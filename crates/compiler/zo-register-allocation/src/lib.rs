@@ -29,6 +29,52 @@ pub type FnKey = (Symbol, Option<Symbol>);
 /// position. Mirrors `zo_runtime::task::SPAWN_REGISTER_ARGS`.
 pub const SPAWN_ARGS_SLOTS: u32 = 8;
 
+/// The `TyId` index of `str`.
+const STR_TYPE_ID: u32 = 4;
+
+/// Whether the backend lowers `insn` to a call into the runtime or
+/// libc, though it is not a `Call` in the SIR.
+///
+/// Such a call overwrites the link register and the caller-saved
+/// registers. The enclosing function needs a frame record and a
+/// caller-save area, so the allocator and the backend both decide
+/// from this one list.
+pub fn lowers_to_runtime_call(insn: &Insn) -> bool {
+  match insn {
+    Insn::ArrayLiteral { .. }
+    | Insn::ArrayPush { .. }
+    | Insn::ArrayRemove { .. }
+    | Insn::MakeClosure { .. }
+    | Insn::ChannelCreate { .. }
+    | Insn::ChannelSend { .. }
+    | Insn::ChannelRecv { .. }
+    | Insn::ChannelClose { .. }
+    | Insn::TaskSpawn { .. }
+    | Insn::TaskAwait { .. }
+    | Insn::TaskCancelled { .. }
+    | Insn::TaskCancel { .. }
+    | Insn::NurseryEnd { .. }
+    | Insn::SelectWait { .. }
+    | Insn::SelectRecv { .. }
+    | Insn::StrSlice { .. }
+    | Insn::ToStr { .. }
+    | Insn::StringFormat { .. }
+    | Insn::CoerceToDyn { .. }
+    | Insn::DynDispatch { .. }
+    | Insn::TestBegin { .. }
+    | Insn::TestRun { .. }
+    | Insn::TestSummary => true,
+    Insn::BinOp { ty_id, op, .. } => {
+      ty_id.0 == STR_TYPE_ID
+        && matches!(
+          op,
+          zo_sir::BinOp::Eq | zo_sir::BinOp::Neq | zo_sir::BinOp::Concat
+        )
+    }
+    _ => false,
+  }
+}
+
 /// Slots reserved per IO Result frame
 /// (`Result tag + heap ptr + scratch`).
 pub const IO_RESULT_FRAME_SLOTS: u32 = 3;

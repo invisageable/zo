@@ -96,6 +96,43 @@ impl Codegen {
     }
   }
 
+  /// Generate `sir` with the ARM backend and return the backend
+  /// that produced the artifact.
+  ///
+  /// A conditional branch reaches 1 MiB, and the backend only
+  /// learns distances once everything is emitted. When one falls
+  /// short, the program is generated a second time with every
+  /// conditional branch in its far form. Only a function body past
+  /// 1 MiB of machine code pays for the second pass.
+  fn generate_arm64<'a>(
+    &self,
+    mut codegen: ARM64Gen<'a>,
+    sir: &Sir,
+    type_view: Option<(&'a [Ty], &'a TyTable)>,
+  ) -> (ARM64Gen<'a>, Artifact) {
+    let artifact = codegen.generate(sir);
+
+    if !codegen.needs_far_branches() {
+      return (codegen, artifact);
+    }
+
+    let (defs, impls) = codegen.take_abstract_state();
+    let interner = codegen.interner();
+
+    let mut far = ARM64Gen::new(interner)
+      .with_webviewing(self.webviewing)
+      .with_abstract_state(defs, impls)
+      .with_far_branches();
+
+    if let Some((tys, ty_table)) = type_view {
+      far = far.with_type_view(tys, ty_table);
+    }
+
+    let artifact = far.generate(sir);
+
+    (far, artifact)
+  }
+
   /// Run the codegen phase — turn `sir` into a
   /// [`LinkObject`] ready for the linker.
   ///
@@ -118,8 +155,8 @@ impl Codegen {
     abstract_state: Option<AbstractState>,
   ) -> LinkObject {
     match self.make_backend(interner, type_view, abstract_state) {
-      Concrete::Arm64(mut codegen) => {
-        let artifact = codegen.generate(sir);
+      Concrete::Arm64(codegen) => {
+        let (codegen, artifact) = self.generate_arm64(*codegen, sir, type_view);
 
         LinkObject::Macho(Box::new(codegen.into_link_object(artifact)))
       }
@@ -144,7 +181,9 @@ impl Codegen {
     abstract_state: Option<AbstractState>,
   ) -> Artifact {
     match self.make_backend(interner, type_view, abstract_state) {
-      Concrete::Arm64(mut codegen) => codegen.generate(sir),
+      Concrete::Arm64(codegen) => {
+        self.generate_arm64(*codegen, sir, type_view).1
+      }
       Concrete::Clift(mut codegen) => codegen.generate(sir),
       Concrete::Web(_) => {
         unreachable!("web target produces no machine-code artifact")

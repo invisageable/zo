@@ -1,0 +1,30 @@
+-- tests-run-pass: a function whose only call is one the compiler
+-- inserts (the allocation of a closure, the shift of `remove`)
+-- keeps its return address and its frame.
+-- @cmd — zo run frame_record_runtime_call.zo
+
+fun drop_first(xs: []int) -> int {
+  xs.remove(0);
+
+  return xs[0];
+}
+
+fun make_adder(n: int) -> Fn(int) -> int {
+  imu base := n + 1;
+
+  return fn(x: int) -> int => x + base;
+}
+
+fun main() {
+  mut xs: []int = [1, 2, 3];
+
+  showln(drop_first(xs));
+
+  imu add := make_adder(10);
+
+  showln(add(5));
+}
+
+-- EXPECTED OUTPUT:
+-- 2
+-- 16

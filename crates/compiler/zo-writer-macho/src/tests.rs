@@ -1451,3 +1451,94 @@ fn ui_exclusive_symbols_are_well_formed() {
   assert!(!is_ui_exclusive_runtime_symbol("_zo_show"));
   assert!(!is_ui_exclusive_runtime_symbol("_zo_channel_new"));
 }
+
+// ============================================================================
+// Header room and dylib ordinals
+// ============================================================================
+
+/// A path long enough that a few dozen of them outgrow the first
+/// header region.
+fn provider_path(index: usize) -> String {
+  format!("@loader_path/deps/libzo_provider_number_{index}.dylib")
+}
+
+#[test]
+fn code_offset_stays_put_for_a_few_dylibs() {
+  let paths = [
+    "/usr/lib/libSystem.B.dylib",
+    "@loader_path/deps/libzo.dylib",
+  ];
+
+  assert_eq!(MachO::code_offset_for(paths), CODE_OFFSET);
+}
+
+#[test]
+fn code_offset_grows_in_whole_pages() {
+  let paths = (0..40).map(provider_path).collect::<Vec<_>>();
+  let code_offset = MachO::code_offset_for(paths.iter().map(String::as_str));
+
+  assert!(code_offset > CODE_OFFSET);
+  assert_eq!(code_offset % PAGE_SIZE, TEXT_START_IN_PAGE);
+  assert_eq!((code_offset - CODE_OFFSET) % PAGE_SIZE, 0);
+}
+
+/// Forty load commands do not fit in the first header region. The
+/// writer keeps every one of them and starts the code after them.
+#[test]
+fn many_dylibs_keep_every_load_command() {
+  let paths = (0..40).map(provider_path).collect::<Vec<_>>();
+  let code = [0xAAu8; 64];
+
+  let mut macho = MachO::new();
+
+  macho
+    .set_code_offset(MachO::code_offset_for(paths.iter().map(String::as_str)));
+
+  let code_offset = macho.code_offset() as usize;
+
+  macho.add_code(code.to_vec());
+  macho.add_pagezero_segment();
+  macho.add_text_segment();
+
+  for path in &paths {
+    macho.add_dylib(path);
+  }
+
+  let binary = macho.finish();
+  let size_of_commands =
+    u32::from_le_bytes(binary[20..24].try_into().unwrap()) as usize;
+  let header_end = std::mem::size_of::<MachHeader64>() + size_of_commands;
+
+  assert!(
+    header_end > CODE_OFFSET as usize,
+    "the test needs an overflow"
+  );
+  assert!(header_end <= code_offset);
+  assert_eq!(&binary[code_offset..code_offset + code.len()], &code);
+
+  let last = provider_path(39);
+
+  assert!(
+    binary[..code_offset]
+      .windows(last.len())
+      .any(|window| window == last.as_bytes()),
+    "the last load command was cut",
+  );
+}
+
+#[test]
+fn bind_ordinal_past_fifteen_uses_the_uleb_opcode() {
+  let small = MachO::build_bind_opcodes(&[("_f", DATA_SEGMENT_INDEX, 0, 15)]);
+  let large = MachO::build_bind_opcodes(&[("_f", DATA_SEGMENT_INDEX, 0, 16)]);
+  let larger = MachO::build_bind_opcodes(&[("_f", DATA_SEGMENT_INDEX, 0, 200)]);
+
+  assert_eq!(small[0], BIND_OPCODE_SET_DYLIB_ORDINAL_IMM | 15);
+  assert_eq!(large[..2], [BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB, 16]);
+  // 200 as a ULEB128: low seven bits with the continuation bit,
+  // then the rest.
+  assert_eq!(
+    larger[..3],
+    [BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB, 0xC8, 0x01]
+  );
+  assert_eq!(large[2], small[1], "the stream continues the same way");
+}
