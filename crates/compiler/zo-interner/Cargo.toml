@@ -10,7 +10,6 @@ doctest = false
 # internal:sources.
 
 # internal:crates.
-zo-span = { workspace = true }
 
 # external:crates.
 rustc-hash = { workspace = true }

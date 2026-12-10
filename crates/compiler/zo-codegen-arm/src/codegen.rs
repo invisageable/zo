@@ -127,6 +127,40 @@ const STR_TYPE_ID: u32 = 4; // TyChecker: Str @ index 4
 const FLOAT_TYPE_ID_MIN: u32 = 15; // TyChecker: F32  @ index 15
 const F64_TYPE_ID: u32 = 16; //         TyChecker: F64  @ index 16
 const FLOAT_TYPE_ID_MAX: u32 = 17; // TyChecker: Arch @ index 17 (range upper bound)
+/// TyChecker: U8, U16, U32, U64 @ indices 11..=14.
+const UNSIGNED_TYPE_IDS: std::ops::RangeInclusive<u32> = 11..=14;
+/// Width of the W view of a general-purpose register.
+const W_REGISTER_BITS: u8 = 32;
+
+/// An integer type narrower than a 64-bit register. A value of
+/// such a type lives in a full register, extended by its own
+/// signedness.
+struct NarrowInt {
+  /// Width of the type in bits.
+  bits: u8,
+  /// Whether the type sign-extends into the register.
+  is_signed: bool,
+}
+
+impl NarrowInt {
+  /// The narrow integer behind a `TyId`, or `None` for a type
+  /// that fills the register (`s64`, `u64`, `int`) or is not an
+  /// integer. `char` is an unsigned 32-bit scalar. Ids follow
+  /// the `TyChecker::new` registration order.
+  fn of(ty_id: u32) -> Option<Self> {
+    let (bits, is_signed) = match ty_id {
+      6 => (8, true),
+      7 => (16, true),
+      8 => (W_REGISTER_BITS, true),
+      11 => (8, false),
+      12 => (16, false),
+      13 | CHAR_TYPE_ID => (W_REGISTER_BITS, false),
+      _ => return None,
+    };
+
+    Some(Self { bits, is_signed })
+  }
+}
 
 // --- Mach-O Layout ---
 // `TEXT_SECTION_BASE` (vmaddr where `__text` begins) and
@@ -3722,6 +3756,52 @@ impl<'a> ARM64Gen<'a> {
     }
   }
 
+  /// Convert the double in `src` to the integer type `to` in
+  /// `dst`, truncating toward zero. The result saturates at the
+  /// range of `to` and NaN becomes 0. Clobbers X16.
+  fn emit_float_to_int(&mut self, dst: Register, src: FpRegister, to: u32) {
+    let Some(NarrowInt { bits, is_signed }) = NarrowInt::of(to) else {
+      if UNSIGNED_TYPE_IDS.contains(&to) {
+        self.emitter.emit_fcvtzu(dst, src);
+      } else {
+        self.emitter.emit_fcvtzs(dst, src);
+      }
+
+      return;
+    };
+
+    // The 32-bit conversions saturate in hardware. Narrower
+    // types have no conversion of their own, so they convert at
+    // a wider width and clamp.
+    match (bits, is_signed) {
+      (W_REGISTER_BITS, true) => {
+        self.emitter.emit_fcvtzs_w(dst, src);
+        self.emitter.emit_sign_extend(dst, dst, W_REGISTER_BITS);
+      }
+      (W_REGISTER_BITS, false) => self.emitter.emit_fcvtzu_w(dst, src),
+      (_, true) => {
+        let max = (1i64 << (bits - 1)) - 1;
+        let min = -(1i64 << (bits - 1));
+
+        self.emitter.emit_fcvtzs(dst, src);
+        self.emit_mov_imm_64(X16, max as u64);
+        self.emitter.emit_cmp(dst, X16);
+        self.emitter.emit_csel(dst, dst, X16, COND_LE);
+        self.emit_mov_imm_64(X16, min as u64);
+        self.emitter.emit_cmp(dst, X16);
+        self.emitter.emit_csel(dst, dst, X16, COND_GE);
+      }
+      (_, false) => {
+        let max = (1u64 << bits) - 1;
+
+        self.emitter.emit_fcvtzu_w(dst, src);
+        self.emit_mov_imm_64(X16, max);
+        self.emitter.emit_cmp(dst, X16);
+        self.emitter.emit_csel(dst, dst, X16, COND_LS);
+      }
+    }
+  }
+
   /// Signed `dividend / divisor` into `quo`. A power-of-two
   /// magnitude rounds toward zero via a bias add before the
   /// arithmetic shift; otherwise the `smulh` magic sequence
@@ -3734,6 +3814,19 @@ impl<'a> ARM64Gen<'a> {
     divisor: i64,
   ) {
     let magnitude = divisor.unsigned_abs();
+
+    // The bias below shifts by `64 - k`. With `k == 0` that is a
+    // shift by 64, which has no encoding and leaves the bias at
+    // -1 for a negative dividend.
+    if magnitude == 1 {
+      if divisor < 0 {
+        self.emitter.emit_sub(quo, XZR, dividend);
+      } else if quo != dividend {
+        self.emitter.emit_mov_reg(quo, dividend);
+      }
+
+      return;
+    }
 
     if magnitude.is_power_of_two() {
       let k = magnitude.trailing_zeros() as u8;
@@ -4940,24 +5033,21 @@ impl<'a> ARM64Gen<'a> {
               }
             }
 
-            // FCMP D0, D0 — NaN != NaN sets V flag.
-            self.emitter.emit_fcmp(D0, D0);
-
             let dst = self.reg_for_insn(idx).unwrap_or(X0);
 
             match fn_name {
               "is_nan" => {
-                // CSET Xd, VS — V flag set means NaN.
+                // A NaN compares unordered with itself, which
+                // sets the V flag.
+                self.emitter.emit_fcmp(D0, D0);
                 self.emitter.emit_cset(dst, COND_VS);
               }
               "is_finite" => {
-                // CSET Xd, VC — V flag clear means
-                // not NaN. But infinity also clears V.
-                // Use: FCMP D0, D0; CSET tmp, VC
-                // Then check for infinity separately.
-                // Simplified: finite = !NaN && !Inf.
-                // For MVP: just check !NaN (close enough
-                // for most use cases).
+                // `x - x` is 0 for a finite `x` and NaN for an
+                // infinity or a NaN, so one subtraction folds
+                // both non-finite classes into the NaN test.
+                self.emitter.emit_fsub(D0, D0, D0);
+                self.emitter.emit_fcmp(D0, D0);
                 self.emitter.emit_cset(dst, COND_VC);
               }
               _ => {}
@@ -6645,28 +6735,53 @@ impl<'a> ARM64Gen<'a> {
               self.emitter.emit_fmov_fp(fp_dst, fp_src);
             }
           }
-          // float → int: FCVTZS Xd, Ds.
           (true, false) => {
             let fp_src = self.alloc_fp_reg(*src).unwrap_or(D0);
             let gp_dst = self.alloc_reg(*dst).unwrap_or(X0);
 
-            self.emitter.emit_fcvtzs(gp_dst, fp_src);
+            self.emit_float_to_int(gp_dst, fp_src, to);
           }
-          // int → float: SCVTF Dd, Xs.
           (false, true) => {
             let gp_src = self.alloc_reg(*src).unwrap_or(X0);
             let fp_dst = self.alloc_fp_reg(*dst).unwrap_or(D0);
+            let is_unsigned = UNSIGNED_TYPE_IDS.contains(&from);
 
-            self.emitter.emit_scvtf(fp_dst, gp_src);
+            // An f32 result converts straight to single and widens
+            // back: converting to double first would round twice
+            // and leave a value no f32 can hold.
+            match (is_to_f32, is_unsigned) {
+              (true, true) => {
+                self.emitter.emit_ucvtf_s(fp_dst, gp_src);
+                self.emitter.emit_fcvt_s_to_d(fp_dst, fp_dst);
+              }
+              (true, false) => {
+                self.emitter.emit_scvtf_s(fp_dst, gp_src);
+                self.emitter.emit_fcvt_s_to_d(fp_dst, fp_dst);
+              }
+              (false, true) => self.emitter.emit_ucvtf(fp_dst, gp_src),
+              (false, false) => self.emitter.emit_scvtf(fp_dst, gp_src),
+            }
           }
-          // GP → GP: int/char/bytes/bool share the GP file;
-          // MOV between distinct regs, no-op otherwise.
+          // GP → GP: int/char/bytes/bool share the GP file. A
+          // destination narrower than a register truncates even
+          // when source and destination share a register.
           (false, false) => {
             let src_reg = self.alloc_reg(*src).unwrap_or(X0);
             let dst_reg = self.alloc_reg(*dst).unwrap_or(X0);
 
-            if src_reg != dst_reg {
-              self.emitter.emit_mov_reg(dst_reg, src_reg);
+            match NarrowInt::of(to) {
+              Some(NarrowInt {
+                bits,
+                is_signed: true,
+              }) => self.emitter.emit_sign_extend(dst_reg, src_reg, bits),
+              Some(NarrowInt {
+                bits,
+                is_signed: false,
+              }) => self.emitter.emit_zero_extend(dst_reg, src_reg, bits),
+              None if src_reg != dst_reg => {
+                self.emitter.emit_mov_reg(dst_reg, src_reg);
+              }
+              None => {}
             }
           }
           // Same-width float cast (e.g. `cast f64 as f64`).

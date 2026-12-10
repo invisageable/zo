@@ -10,7 +10,6 @@ doctest = false
 # internal:sources.
 
 # internal:crates.
-zo-error = { workspace = true }
 zo-interner = { workspace = true }
 zo-span = { workspace = true }
 zo-token = { workspace = true }

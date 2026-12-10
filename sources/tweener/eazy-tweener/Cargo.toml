@@ -13,7 +13,6 @@ doctest = false
 [dependencies]
 # internal:sources.
 eazy-core = { workspace = true }
-eazy-derive = { workspace = true }
 
 # internal:crates.
 

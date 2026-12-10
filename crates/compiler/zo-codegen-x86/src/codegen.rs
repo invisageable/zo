@@ -13,7 +13,9 @@ pub struct X64Gen {
 impl X64Gen {
   /// Creates a new [`X64Gen`] instance.
   pub fn new() -> Self {
-    Self { emitter: X64Emitter::new() }
+    Self {
+      emitter: X64Emitter::new(),
+    }
   }
 
   /// Gets the underlying [`X64Emitter`].

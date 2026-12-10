@@ -1,0 +1,47 @@
+-- tests-run-pass: signed division and remainder by 1 and -1 with
+-- a dividend known only at run time. The power-of-two lowering
+-- must not apply its rounding bias when the shift is zero.
+-- @cmd — zo run binop_div_mod_by_one.zo
+
+fun div_one(x: int) -> int {
+  return x / 1;
+}
+
+fun rem_one(x: int) -> int {
+  return x % 1;
+}
+
+fun div_neg_one(x: int) -> int {
+  return x / -1;
+}
+
+fun rem_neg_one(x: int) -> int {
+  return x % -1;
+}
+
+fun main() {
+  check(div_one(-7) == -7);
+  check(div_one(7) == 7);
+  check(div_one(0) == 0);
+
+  check(rem_one(-7) == 0);
+  check(rem_one(7) == 0);
+
+  check(div_neg_one(-7) == 7);
+  check(div_neg_one(7) == -7);
+  check(div_neg_one(0) == 0);
+
+  check(rem_neg_one(-7) == 0);
+  check(rem_neg_one(7) == 0);
+
+  showln(div_one(-7));
+  showln(rem_one(-7));
+  showln(div_neg_one(-7));
+  showln(rem_neg_one(-7));
+}
+
+-- EXPECTED OUTPUT:
+-- -7
+-- 0
+-- 7
+-- 0

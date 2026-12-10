@@ -15,4 +15,3 @@ zo-interner = { workspace = true }
 # external:crates.
 rustc-hash = { workspace = true }
 serde = { workspace = true }
-thin-vec = { workspace = true }

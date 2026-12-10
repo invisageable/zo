@@ -10,6 +10,5 @@ doctest = false
 # internal:sources.
 
 # internal:crates.
-zo-emitter = { workspace = true }
 
 # external:crates.

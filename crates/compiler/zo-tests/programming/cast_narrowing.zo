@@ -1,0 +1,113 @@
+-- tests-run-pass: `as` between numeric types. A narrowing
+-- integer cast truncates to the destination width and extends by
+-- the destination's signedness. A float-to-integer cast truncates
+-- toward zero and saturates at the destination's range. An
+-- integer-to-float cast reads the source by its own signedness.
+-- Operands reach the casts through parameters so no pass folds
+-- them.
+-- @cmd — zo run cast_narrowing.zo
+
+fun to_u8(x: int) -> u8 {
+  return x as u8;
+}
+
+fun to_s8(x: int) -> s8 {
+  return x as s8;
+}
+
+fun to_u16(x: int) -> u16 {
+  return x as u16;
+}
+
+fun to_s16(x: int) -> s16 {
+  return x as s16;
+}
+
+fun to_u32(x: int) -> u32 {
+  return x as u32;
+}
+
+fun to_s32(x: int) -> s32 {
+  return x as s32;
+}
+
+fun float_to_u8(x: float) -> u8 {
+  return x as u8;
+}
+
+fun float_to_s8(x: float) -> s8 {
+  return x as s8;
+}
+
+fun float_to_s32(x: float) -> s32 {
+  return x as s32;
+}
+
+fun float_to_u32(x: float) -> u32 {
+  return x as u32;
+}
+
+fun float_to_u64(x: float) -> u64 {
+  return x as u64;
+}
+
+fun float_to_int(x: float) -> int {
+  return x as int;
+}
+
+fun u64_to_float(x: u64) -> float {
+  return x as float;
+}
+
+fun int_to_f32(x: int) -> f32 {
+  return x as f32;
+}
+
+fun main() {
+  -- integer to narrower integer.
+  check(to_u8(300) == 44);
+  check(to_u8(-1) == 255);
+  check(to_u8(255) == 255);
+  check(to_s8(200) == -56);
+  check(to_s8(-129) == 127);
+  check(to_u16(70000) == 4464);
+  check(to_s16(40000) == -25536);
+  check(to_u32(4294967301) == 5);
+  check(to_u32(-1) == 4294967295);
+  check(to_s32(4294967301) == 5);
+  check(to_s32(2147483648) == -2147483648);
+
+  -- float to integer.
+  check(float_to_int(3.9) == 3);
+  check(float_to_int(-3.9) == -3);
+  check(float_to_u8(300.5) == 255);
+  check(float_to_u8(-5.0) == 0);
+  check(float_to_u8(200.9) == 200);
+  check(float_to_s8(200.0) == 127);
+  check(float_to_s8(-200.0) == -128);
+  check(float_to_s32(3000000000.0) == 2147483647);
+  check(float_to_s32(-7.5) == -7);
+  check(float_to_u32(5000000000.0) == 4294967295);
+  check(float_to_u32(-1.0) == 0);
+
+  imu above_signed_range: u64 = 9223372036854775808;
+
+  check(float_to_u64(10000000000000000000.0) > above_signed_range);
+
+  -- integer to float.
+  imu largest: u64 = 18446744073709551615;
+
+  check(u64_to_float(largest) > 0.0);
+  check(int_to_f32(16777217) == 16777216.0);
+
+  showln(to_u8(300));
+  showln(to_s8(200));
+  showln(float_to_u8(300.5));
+  showln(float_to_s8(-200.0));
+}
+
+-- EXPECTED OUTPUT:
+-- 44
+-- -56
+-- 255
+-- -128

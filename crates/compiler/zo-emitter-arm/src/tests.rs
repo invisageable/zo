@@ -316,3 +316,50 @@ fn emit_fcvt_narrow_widen_encodings() {
   assert_eq!(read_insn(&emitter.code(), 8), 0x1E62_4000);
   assert_eq!(read_insn(&emitter.code(), 12), 0x1E22_C000);
 }
+
+/// Exact words for the conversions behind integer and float `as`
+/// casts. Verified against the clang assembler for arm64
+/// (`fcvtzu x1,d2 = 9e790041`, `fcvtzs w1,d2 = 1e780041`,
+/// `fcvtzu w1,d2 = 1e790041`, `ucvtf d3,x4 = 9e630083`,
+/// `scvtf s3,x4 = 9e220083`, `ucvtf s3,x4 = 9e230083`).
+#[test]
+fn emit_float_int_conversion_encodings() {
+  let mut emitter = ARM64Emitter::new();
+  let x1 = Register::new(1);
+  let x4 = Register::new(4);
+  let d2 = FpRegister::new(2);
+  let d3 = FpRegister::new(3);
+
+  emitter.emit_fcvtzu(x1, d2);
+  emitter.emit_fcvtzs_w(x1, d2);
+  emitter.emit_fcvtzu_w(x1, d2);
+  emitter.emit_ucvtf(d3, x4);
+  emitter.emit_scvtf_s(d3, x4);
+  emitter.emit_ucvtf_s(d3, x4);
+
+  assert_eq!(read_insn(&emitter.code(), 0), 0x9E79_0041);
+  assert_eq!(read_insn(&emitter.code(), 4), 0x1E78_0041);
+  assert_eq!(read_insn(&emitter.code(), 8), 0x1E79_0041);
+  assert_eq!(read_insn(&emitter.code(), 12), 0x9E63_0083);
+  assert_eq!(read_insn(&emitter.code(), 16), 0x9E22_0083);
+  assert_eq!(read_insn(&emitter.code(), 20), 0x9E23_0083);
+}
+
+/// Exact words for the extensions behind narrowing integer casts.
+/// Verified against the clang assembler for arm64
+/// (`ubfx x1,x2,#0,#8 = d3401c41`, `sbfx x1,x2,#0,#16 = 93403c41`,
+/// `sxtw x1,w2 = 93407c41`).
+#[test]
+fn emit_low_bits_extend_encodings() {
+  let mut emitter = ARM64Emitter::new();
+  let x1 = Register::new(1);
+  let x2 = Register::new(2);
+
+  emitter.emit_zero_extend(x1, x2, 8);
+  emitter.emit_sign_extend(x1, x2, 16);
+  emitter.emit_sign_extend(x1, x2, 32);
+
+  assert_eq!(read_insn(&emitter.code(), 0), 0xD340_1C41);
+  assert_eq!(read_insn(&emitter.code(), 4), 0x9340_3C41);
+  assert_eq!(read_insn(&emitter.code(), 8), 0x9340_7C41);
+}

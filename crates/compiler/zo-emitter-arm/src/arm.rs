@@ -88,6 +88,18 @@ const FRINTZ: u32 = 0x1E65C000; // trunc
 const FRINTN: u32 = 0x1E644000; // round nearest
 const FCVTZS: u32 = 0x9E780000;
 const SCVTF: u32 = 0x9E620000;
+/// FCVTZU Xd, Dn — double to unsigned 64-bit, toward zero.
+const FCVTZU: u32 = 0x9E790000;
+/// FCVTZS Wd, Dn — double to signed 32-bit, toward zero.
+const FCVTZS_W: u32 = 0x1E780000;
+/// FCVTZU Wd, Dn — double to unsigned 32-bit, toward zero.
+const FCVTZU_W: u32 = 0x1E790000;
+/// UCVTF Dd, Xn — unsigned 64-bit to double.
+const UCVTF: u32 = 0x9E630000;
+/// SCVTF Sd, Xn — signed 64-bit to single.
+const SCVTF_S: u32 = 0x9E220000;
+/// UCVTF Sd, Xn — unsigned 64-bit to single.
+const UCVTF_S: u32 = 0x9E230000;
 /// FCVT Sd, Dn — type=01 (double source), opcode=100 (to single).
 const FCVT_D_TO_S: u32 = 0x1E624000;
 /// FCVT Dd, Sn — type=00 (single source), opcode=101 (to double).
@@ -784,6 +796,8 @@ impl ARM64Emitter {
 
   // Left shift.
   pub fn emit_lsl(&mut self, dst: Register, src: Register, shift: u8) {
+    debug_assert!(shift < 64, "shift amount {shift} has no encoding");
+
     let immr = (64 - (shift as u32)) & IMM6_MASK;
     let imms = 63 - (shift as u32);
 
@@ -798,6 +812,8 @@ impl ARM64Emitter {
 
   // Logical right shift.
   pub fn emit_lsr(&mut self, dst: Register, src: Register, shift: u8) {
+    debug_assert!(shift < 64, "shift amount {shift} has no encoding");
+
     let immr = shift as u32;
     let imms = IMM6_MASK;
 
@@ -851,6 +867,8 @@ impl ARM64Emitter {
 
   // Arithmetic right shift.
   pub fn emit_asr(&mut self, dst: Register, src: Register, shift: u8) {
+    debug_assert!(shift < 64, "shift amount {shift} has no encoding");
+
     let immr = shift as u32;
     let imms = IMM6_MASK;
 
@@ -1078,6 +1096,81 @@ impl ARM64Emitter {
   /// SCVTF Dd, Xn — convert signed int to double.
   pub fn emit_scvtf(&mut self, dst: FpRegister, src: Register) {
     let insn = SCVTF | ((src.index() as u32) << 5) | (dst.index() as u32);
+
+    self.emit_u32(insn);
+  }
+
+  /// FCVTZU Xd, Dn — convert double to unsigned 64-bit int
+  /// (truncate toward zero). Saturates at the `u64` range and
+  /// maps NaN to 0.
+  pub fn emit_fcvtzu(&mut self, dst: Register, src: FpRegister) {
+    self.emit_fp_int_conversion(FCVTZU, dst.index(), src.index());
+  }
+
+  /// FCVTZS Wd, Dn — convert double to signed 32-bit int
+  /// (truncate toward zero). Saturates at the `s32` range and
+  /// maps NaN to 0. Writing the W view zeroes the upper half of
+  /// the X register: sign-extend before using it as 64-bit.
+  pub fn emit_fcvtzs_w(&mut self, dst: Register, src: FpRegister) {
+    self.emit_fp_int_conversion(FCVTZS_W, dst.index(), src.index());
+  }
+
+  /// FCVTZU Wd, Dn — convert double to unsigned 32-bit int
+  /// (truncate toward zero). Saturates at the `u32` range and
+  /// maps NaN to 0.
+  pub fn emit_fcvtzu_w(&mut self, dst: Register, src: FpRegister) {
+    self.emit_fp_int_conversion(FCVTZU_W, dst.index(), src.index());
+  }
+
+  /// UCVTF Dd, Xn — convert unsigned 64-bit int to double.
+  pub fn emit_ucvtf(&mut self, dst: FpRegister, src: Register) {
+    self.emit_fp_int_conversion(UCVTF, dst.index(), src.index());
+  }
+
+  /// SCVTF Sd, Xn — convert signed 64-bit int to single. The
+  /// result is an S operand: widen it before reading it as D.
+  pub fn emit_scvtf_s(&mut self, dst: FpRegister, src: Register) {
+    self.emit_fp_int_conversion(SCVTF_S, dst.index(), src.index());
+  }
+
+  /// UCVTF Sd, Xn — convert unsigned 64-bit int to single. The
+  /// result is an S operand: widen it before reading it as D.
+  pub fn emit_ucvtf_s(&mut self, dst: FpRegister, src: Register) {
+    self.emit_fp_int_conversion(UCVTF_S, dst.index(), src.index());
+  }
+
+  /// Every float/int conversion shares one layout: opcode, source
+  /// register in bits 5..10, destination in bits 0..5.
+  fn emit_fp_int_conversion(&mut self, opcode: u32, dst: u8, src: u8) {
+    self.emit_u32(opcode | ((src as u32) << 5) | (dst as u32));
+  }
+
+  /// UBFM Xd, Xn, #0, #(bits - 1) — keep the low `bits` bits of
+  /// `src` and zero the rest.
+  pub fn emit_zero_extend(&mut self, dst: Register, src: Register, bits: u8) {
+    self.emit_low_bits_extend(UBFM, dst, src, bits);
+  }
+
+  /// SBFM Xd, Xn, #0, #(bits - 1) — keep the low `bits` bits of
+  /// `src` and fill the rest with copies of bit `bits - 1`.
+  pub fn emit_sign_extend(&mut self, dst: Register, src: Register, bits: u8) {
+    self.emit_low_bits_extend(SBFM, dst, src, bits);
+  }
+
+  fn emit_low_bits_extend(
+    &mut self,
+    opcode: u32,
+    dst: Register,
+    src: Register,
+    bits: u8,
+  ) {
+    debug_assert!((1..=64).contains(&bits), "bit count {bits} has no encoding");
+
+    let imms = (bits as u32) - 1;
+    let insn = opcode
+      | (imms << 10)
+      | ((src.index() as u32) << 5)
+      | (dst.index() as u32);
 
     self.emit_u32(insn);
   }

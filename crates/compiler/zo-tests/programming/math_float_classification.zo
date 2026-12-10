@@ -1,0 +1,41 @@
+load core::math::*;
+
+-- tests-run-pass: `is_finite` rejects both infinities and NaN,
+-- and `is_nan` accepts only NaN. The operands reach the
+-- intrinsics through function parameters so no pass folds them.
+-- @cmd — zo run math_float_classification.zo
+
+fun divide(numerator: float, denominator: float) -> float {
+  return numerator / denominator;
+}
+
+fun main() {
+  imu infinity := divide(1.0, 0.0);
+  imu negative_infinity := divide(-1.0, 0.0);
+  imu not_a_number := divide(0.0, 0.0);
+
+  check(is_finite(divide(1.0, 2.0)));
+  check(is_finite(0.0));
+  check(!is_finite(infinity));
+  check(!is_finite(negative_infinity));
+  check(!is_finite(not_a_number));
+
+  check(!is_nan(divide(1.0, 2.0)));
+  check(!is_nan(infinity));
+  check(is_nan(not_a_number));
+
+  showln(is_finite(divide(1.0, 2.0)));
+  showln(is_finite(infinity));
+  showln(is_finite(negative_infinity));
+  showln(is_finite(not_a_number));
+  showln(is_nan(infinity));
+  showln(is_nan(not_a_number));
+}
+
+-- EXPECTED OUTPUT:
+-- true
+-- false
+-- false
+-- false
+-- false
+-- true

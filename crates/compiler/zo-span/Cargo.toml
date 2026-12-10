@@ -12,5 +12,4 @@ doctest = false
 # internal:crates.
 
 # external:crates.
-anyhow ={ workspace = true }
 serde = { workspace = true }

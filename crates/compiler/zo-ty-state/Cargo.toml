@@ -10,11 +10,5 @@ doctest = false
 # internal:sources.
 
 # internal:crates.
-zo-error = { workspace = true }
-zo-tree = { workspace = true }
-zo-interner = { workspace = true }
-zo-span = { workspace = true }
 
 # external:crates.
-rustc-hash = { workspace = true }
-serde = { workspace = true }

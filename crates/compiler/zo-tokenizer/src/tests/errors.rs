@@ -168,3 +168,31 @@ fn test_multiple_unterminated_strings() {
 fn test_unterminated_bytes_literal() {
   assert_error("`hello", ErrorKind::UnterminatedBytes);
 }
+
+#[test]
+fn test_decimal_literal_too_large() {
+  assert_error("99999999999999999999", ErrorKind::NumberTooLarge);
+}
+
+#[test]
+fn test_hex_literal_too_large() {
+  assert_error("0x1_0000_0000_0000_0000", ErrorKind::NumberTooLarge);
+}
+
+#[test]
+fn test_binary_literal_too_large() {
+  let digits = "1".repeat(65);
+
+  assert_error(&format!("0b{digits}"), ErrorKind::NumberTooLarge);
+}
+
+#[test]
+fn test_display_base_literal_too_large() {
+  assert_error("x#99999999999999999999", ErrorKind::NumberTooLarge);
+}
+
+#[test]
+fn test_largest_u64_literal_is_accepted() {
+  assert_errors("18_446_744_073_709_551_615", &[]);
+  assert_errors("0xFFFF_FFFF_FFFF_FFFF", &[]);
+}

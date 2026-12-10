@@ -1,0 +1,20 @@
+-! # how to errors: lit_int_too_large.zo
+-!
+-! @cmd: `zo build lit_int_too_large.zo`
+
+fun main() {
+  imu big := 99999999999999999999;
+
+  showln(big);
+}
+
+-- EXPECTED OUTPUT:
+-- [E0015] Error • Number literal too large
+--    ╭─[ lit_int_too_large.zo:6:14 ]
+--    │
+--  6 │   imu big := 99999999999999999999;
+--    │              ──────────┬─────────
+--    │                        ╰─────────── here
+--    │
+--    │ Note • The maximum value for integers is 2^64 - 1
+-- ───╯

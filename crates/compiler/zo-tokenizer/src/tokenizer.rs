@@ -13,6 +13,10 @@ use serde::Serialize;
 /// keyword into an identifier.
 const MAX_KEYWORD_LEN: u16 = 9;
 
+/// Radix of an integer literal written without a `0b`, `0o` or
+/// `0x` prefix.
+const DECIMAL_RADIX: u32 = 10;
+
 /// The complete result of tokenization
 #[derive(Serialize)]
 pub struct TokenizationResult {
@@ -1307,6 +1311,26 @@ impl<'a> Tokenizer<'a> {
     }
   }
 
+  /// Value of the integer literal `digits` in `radix`. A literal
+  /// that exceeds `u64` reports `NumberTooLarge` over the token
+  /// that starts at `start`.
+  fn int_literal_value(&self, digits: &str, radix: u32, start: usize) -> u64 {
+    match parse_int_digits(digits, radix) {
+      Some(value) => value,
+      None => {
+        report_error(Error::new(
+          ErrorKind::NumberTooLarge,
+          Span {
+            start: start as u32,
+            len: (self.cursor - start) as u16,
+          },
+        ));
+
+        0
+      }
+    }
+  }
+
   fn scan_number(&mut self) {
     let start = self.cursor;
     let first = self.current();
@@ -1341,8 +1365,7 @@ impl<'a> Tokenizer<'a> {
         ""
       };
 
-      let clean = text.replace('_', "");
-      let value = clean.parse::<u64>().unwrap_or(0);
+      let value = self.int_literal_value(text, DECIMAL_RADIX, start);
       let base = Base::from_prefix(first).unwrap_or(Base::Decimal);
       let id = self.literals.push_int_base(value, base);
 
@@ -1394,8 +1417,7 @@ impl<'a> Tokenizer<'a> {
           ""
         };
 
-        let clean_text = text.replace('_', "");
-        let value = u64::from_str_radix(&clean_text, base as u32).unwrap_or(0);
+        let value = self.int_literal_value(text, base, start);
         let id = self.literals.push_int(value);
 
         self
@@ -1461,7 +1483,7 @@ impl<'a> Tokenizer<'a> {
         .tokens
         .push_with_literal(Token::Float, start as u32, len, id);
     } else {
-      let value: u64 = text.replace('_', "").parse().unwrap_or(0);
+      let value = self.int_literal_value(text, DECIMAL_RADIX, start);
       let id = self.literals.push_int(value);
 
       self
@@ -2169,6 +2191,24 @@ fn parse_one_escape(after: &str) -> Option<(char, &str)> {
   };
 
   Some((c, chars.as_str()))
+}
+
+/// Accumulate the digits of an integer literal, skipping `_`
+/// separators. Returns `None` when the value exceeds `u64`.
+/// The scanner admits only digits valid for `radix`, so a byte
+/// that is not a digit can only be a separator.
+fn parse_int_digits(digits: &str, radix: u32) -> Option<u64> {
+  let mut value: u64 = 0;
+
+  for byte in digits.bytes() {
+    let Some(digit) = (byte as char).to_digit(radix) else {
+      continue;
+    };
+
+    value = value.checked_mul(radix as u64)?.checked_add(digit as u64)?;
+  }
+
+  Some(value)
 }
 
 /// Process escape sequences in a string literal.
