@@ -1,0 +1,26 @@
+-! # how to errors: for_range_bounds_mismatch.zo
+-!
+-! @cmd: `zo build for_range_bounds_mismatch.zo`
+-!
+-! The two bounds of a range loop share one integer type, which
+-! the counter takes.
+
+fun main() {
+  imu start: s64 = 0;
+  imu end: u8 = 10;
+
+  for i := start..end {
+    showln(i);
+  }
+}
+
+-- EXPECTED OUTPUT:
+-- [E0304] Error • Type mismatch
+--     ╭─[ for_range_bounds_mismatch.zo:12:17 ]
+--     │
+--  12 │   for i := start..end {
+--     │                 ─┬
+--     │                  ╰── incompatible type here
+--     │
+--     │ Note • The types of both operands must be compatible
+-- ────╯

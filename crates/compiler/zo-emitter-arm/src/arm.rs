@@ -185,8 +185,8 @@ pub fn patch_page_address(
 
   debug_assert_eq!(adrp & !0x1F, ADRP, "not an address placeholder");
 
-  let page_delta = (target.absolute() >> PAGE_SHIFT)
-    - (site.absolute() >> PAGE_SHIFT);
+  let page_delta =
+    (target.absolute() >> PAGE_SHIFT) - (site.absolute() >> PAGE_SHIFT);
   let limit = 1 << (ADRP_PAGE_BITS - 1);
 
   assert!(

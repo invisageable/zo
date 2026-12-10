@@ -236,8 +236,6 @@ const UNSIGNED_TYPE_IDS: std::ops::RangeInclusive<u32> = 11..=14;
 const W_REGISTER_BITS: u8 = 32;
 /// Width of a byte in bits.
 const BYTE_BITS: u8 = 8;
-/// `TyChecker` id of `int`.
-const INT_TYPE_ID: u32 = 10;
 /// `TyChecker` id of `u64`.
 const U64_TYPE_ID: u32 = 14;
 
@@ -253,9 +251,9 @@ struct NarrowInt {
 
 impl NarrowInt {
   /// The narrow integer behind a `TyId`, or `None` for a type
-  /// that fills the register (`s64`, `u64`, `int`) or is not an
-  /// integer. `char` is an unsigned 32-bit scalar. Ids follow
-  /// the `TyChecker::new` registration order.
+  /// that fills the register (`s64`, `u64`) or is not an
+  /// integer. `int` is `s32`. `char` is an unsigned 32-bit
+  /// scalar. Ids follow the `TyChecker::new` registration order.
   fn of(ty_id: u32) -> Option<Self> {
     let (bits, is_signed) = match ty_id {
       6 => (8, true),
@@ -272,14 +270,9 @@ impl NarrowInt {
 
   /// The narrow integer a value of type `ty_id` is when it sits
   /// in memory at its `size_of_ty` width, as a channel element
-  /// does. That adds the two types a register holds whole but
-  /// memory holds narrow: `int` (4 bytes) and `bool` (1 byte).
+  /// does. That adds `bool`, which memory holds in one byte.
   fn in_memory(ty_id: u32) -> Option<Self> {
     match ty_id {
-      INT_TYPE_ID => Some(Self {
-        bits: W_REGISTER_BITS,
-        is_signed: true,
-      }),
       BOOL_TYPE_ID => Some(Self {
         bits: BYTE_BITS,
         is_signed: false,
@@ -1956,7 +1949,15 @@ impl<'a> ARM64Gen<'a> {
         | Insn::ConstBool { dst, .. }
         | Insn::Load { dst, .. }
         | Insn::FnAddr { dst, .. }
-        | Insn::TupleIndex { dst, .. } => {
+        | Insn::TupleIndex { dst, .. }
+        // A quotient and its product are looked up to tell a
+        // remainder, which never leaves its type, from a
+        // subtract that can.
+        | Insn::BinOp {
+          dst,
+          op: BinOp::Div | BinOp::Mul,
+          ..
+        } => {
           self.value_def_insert(*dst, widx);
         }
         _ => {}
@@ -2489,6 +2490,105 @@ impl<'a> ARM64Gen<'a> {
     }
   }
 
+  /// The dividend and divisor of `vid` when a divide by a
+  /// constant other than -1 defines it. Such a quotient is never
+  /// larger in magnitude than its dividend, so it fits the
+  /// dividend's type.
+  fn quotient_by_plain_const(
+    &self,
+    vid: ValueId,
+    all_insns: &[Insn],
+  ) -> Option<(ValueId, ValueId)> {
+    let InsnIdx(def_pos) = self.value_def_idx.get(vid)?;
+
+    let Insn::BinOp {
+      op: BinOp::Div,
+      lhs,
+      rhs,
+      ty_id,
+      ..
+    } = all_insns.get(def_pos as usize)?
+    else {
+      return None;
+    };
+
+    self
+      .is_plain_const_divisor(*rhs, *ty_id, all_insns)
+      .then_some((*lhs, *rhs))
+  }
+
+  /// Whether `vid` is a constant other than -1 at the width of
+  /// `ty_id`. Dividing the smallest value of a signed type by -1
+  /// is the one division whose quotient leaves the type.
+  fn is_plain_const_divisor(
+    &self,
+    vid: ValueId,
+    ty_id: TyId,
+    all_insns: &[Insn],
+  ) -> bool {
+    let Some(value) = self.const_int_of(vid, all_insns) else {
+      return false;
+    };
+
+    let unused_bits = NarrowInt::of(ty_id.0)
+      .map_or(0, |narrow| u64::BITS - u32::from(narrow.bits));
+
+    ((value << unused_bits) as i64) >> unused_bits != -1
+  }
+
+  /// Whether the integer result of `insn` fits its type without
+  /// being brought back to the type's width. That holds for a
+  /// divide by a constant other than -1, and for the multiply
+  /// and the subtract that turn such a quotient into the
+  /// remainder: neither `q * d` nor `n - q * d` is larger in
+  /// magnitude than the dividend `n`.
+  fn fits_without_wrap(&self, insn: &Insn, all_insns: &[Insn]) -> bool {
+    let Insn::BinOp {
+      op,
+      lhs,
+      rhs,
+      ty_id,
+      ..
+    } = insn
+    else {
+      return false;
+    };
+
+    match op {
+      BinOp::Div => self.is_plain_const_divisor(*rhs, *ty_id, all_insns),
+      BinOp::Mul => self
+        .quotient_by_plain_const(*lhs, all_insns)
+        .is_some_and(|(_, divisor)| divisor == *rhs),
+      BinOp::Sub => self.product_of_quotient(*rhs, all_insns) == Some(*lhs),
+      _ => false,
+    }
+  }
+
+  /// The dividend `n` when `vid` is `(n / d) * d` for a constant
+  /// `d` other than -1.
+  fn product_of_quotient(
+    &self,
+    vid: ValueId,
+    all_insns: &[Insn],
+  ) -> Option<ValueId> {
+    let InsnIdx(def_pos) = self.value_def_idx.get(vid)?;
+
+    let Insn::BinOp {
+      op: BinOp::Mul,
+      lhs,
+      rhs,
+      ..
+    } = all_insns.get(def_pos as usize)?
+    else {
+      return None;
+    };
+
+    self
+      .quotient_by_plain_const(*lhs, all_insns)
+      .filter(|(_, divisor)| divisor == rhs)
+      .map(|(dividend, _)| dividend)
+  }
+
   fn is_string_value(&self, vid: ValueId) -> bool {
     // `bytes` shares the `[len:u64][bytes]` layout with
     // `str` so the same print path works — both produce a
@@ -2822,12 +2922,18 @@ impl<'a> ARM64Gen<'a> {
     }
   }
 
-  /// Extends a value just loaded as a whole word from a slot the
-  /// runtime filled at the type's memory width. The bytes past
-  /// that width are stale, so the element's own bits are extended
-  /// over them by its signedness.
-  fn emit_extend_memory_value(&mut self, reg: Register, ty_id: TyId) {
-    match NarrowInt::in_memory(ty_id.0) {
+  /// Bring the result of an arithmetic operation in `reg` back
+  /// to the width of `ty_id`. The operation ran on the whole
+  /// register, so only the bits above the type's width can be
+  /// wrong. A type that fills the register needs nothing.
+  fn emit_wrap_to_type(&mut self, reg: Register, ty_id: TyId) {
+    self.emit_extend_in_place(reg, NarrowInt::of(ty_id.0));
+  }
+
+  /// Extend `reg` over itself from the width of `narrow`, by
+  /// its signedness. `None` is a value that fills the register.
+  fn emit_extend_in_place(&mut self, reg: Register, narrow: Option<NarrowInt>) {
+    match narrow {
       Some(NarrowInt {
         bits,
         is_signed: true,
@@ -2838,6 +2944,14 @@ impl<'a> ARM64Gen<'a> {
       }) => self.emitter.emit_zero_extend(reg, reg, bits),
       None => {}
     }
+  }
+
+  /// Extends a value just loaded as a whole word from a slot the
+  /// runtime filled at the type's memory width. The bytes past
+  /// that width are stale, so the element's own bits are extended
+  /// over them by its signedness.
+  fn emit_extend_memory_value(&mut self, reg: Register, ty_id: TyId) {
+    self.emit_extend_in_place(reg, NarrowInt::in_memory(ty_id.0));
   }
 
   /// Emit `LDR dst, [base, #offset]` for any offset. Past the
@@ -5098,9 +5212,24 @@ impl<'a> ARM64Gen<'a> {
           let is_unsigned = ty_id.0 >= 11 && ty_id.0 <= 14;
 
           match op {
-            BinOp::Add => self.emitter.emit_add(d, l, r),
-            BinOp::Sub => self.emitter.emit_sub(d, l, r),
-            BinOp::Mul => self.emitter.emit_mul(d, l, r),
+            BinOp::Add => {
+              self.emitter.emit_add(d, l, r);
+              self.emit_wrap_to_type(d, *ty_id);
+            }
+            BinOp::Sub => {
+              self.emitter.emit_sub(d, l, r);
+
+              if !self.fits_without_wrap(insn, all_insns) {
+                self.emit_wrap_to_type(d, *ty_id);
+              }
+            }
+            BinOp::Mul => {
+              self.emitter.emit_mul(d, l, r);
+
+              if !self.fits_without_wrap(insn, all_insns) {
+                self.emit_wrap_to_type(d, *ty_id);
+              }
+            }
             BinOp::Div => {
               // A non-zero constant divisor strength-reduces to
               // a shift or magic-number multiply — no hardware
@@ -5122,6 +5251,10 @@ impl<'a> ARM64Gen<'a> {
                 self.emitter.emit_udiv(d, l, r);
               } else {
                 self.emitter.emit_sdiv(d, l, r);
+              }
+
+              if !is_unsigned && !self.fits_without_wrap(insn, all_insns) {
+                self.emit_wrap_to_type(d, *ty_id);
               }
             }
             BinOp::Rem => {
@@ -5171,7 +5304,10 @@ impl<'a> ARM64Gen<'a> {
             // worked via const-folding. Use the variable-
             // shift forms (LSLV / LSRV) so the RHS register
             // carries the real count.
-            BinOp::Shl => self.emitter.emit_lslv(d, l, r),
+            BinOp::Shl => {
+              self.emitter.emit_lslv(d, l, r);
+              self.emit_wrap_to_type(d, *ty_id);
+            }
             BinOp::Shr => {
               if is_unsigned {
                 self.emitter.emit_lsrv(d, l, r);
@@ -5240,6 +5376,7 @@ impl<'a> ARM64Gen<'a> {
             let r = self.alloc_reg(*rhs).unwrap_or(X0);
 
             self.emitter.emit_sub(d, XZR, r);
+            self.emit_wrap_to_type(d, *ty_id);
           }
           UnOp::Not => {
             let d = self.alloc_reg(*dst).unwrap_or(X0);

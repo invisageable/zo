@@ -21,7 +21,7 @@ use zo_span::Span;
 use zo_template_optimizer::TemplateOptimizer;
 use zo_token::{Base, InterpSegment, LiteralStore, Token};
 use zo_tree::{NodeHeader, NodeValue, Tree};
-use zo_ty::{Annotation, FloatWidth, Mutability, SelfKind, Ty, TyId};
+use zo_ty::{Annotation, FloatWidth, IntWidth, Mutability, SelfKind, Ty, TyId};
 use zo_ty_checker::TyChecker;
 use zo_ui_protocol::{
   Attr, ElementTag, EventKind, PropValue, StyleScope, UiCommand,
@@ -855,6 +855,14 @@ pub struct Executor<'a> {
   direct_call_depth: u32,
   /// Open calls whose callee is a value, innermost last.
   value_calls: Vec<ValueCall>,
+  /// Integer constants whose value did not fit their type when
+  /// they were emitted or retyped. A negation or a later typing
+  /// can still make one fit, so each is judged once the whole
+  /// tree is executed.
+  doubtful_int_consts: Vec<ValueId>,
+  /// Integer constants a `0b`, `0o` or `0x` literal produced.
+  /// Such a constant spells the bits of its type.
+  radix_int_consts: Vec<ValueId>,
   /// Pending stylesheet commands collected from `$:` blocks.
   /// Injected into the next `Insn::Template`'s commands.
   pending_styles: Vec<UiCommand>,
@@ -1198,6 +1206,8 @@ impl<'a> Executor<'a> {
       pending_call_rparen: None,
       direct_call_depth: 0,
       value_calls: Vec::new(),
+      doubtful_int_consts: Vec::new(),
+      radix_int_consts: Vec::new(),
       pending_styles: Vec::new(),
       template_bindings: TemplateBindings::default(),
       abstract_defs: HashMap::default(),
@@ -2986,6 +2996,7 @@ impl<'a> Executor<'a> {
     // hand. Done before the SIR leaves the executor, so the
     // merged stream carries final spans.
     self.sir.resolve_spans(&self.tree.spans);
+    self.settle_doubtful_int_consts();
 
     ExecuteOutput {
       sir: self.sir,
@@ -3363,8 +3374,7 @@ impl<'a> Executor<'a> {
           // branch detection.
           loop_label: Some(self.sir_values.len() as u32),
           branch_emitted: false,
-          for_var: None,
-          for_idx_var: None,
+          for_counter: None,
           scope_depth: self.scope_stack.len(),
           value_sink,
           value_sink_ty: None,
@@ -4439,60 +4449,19 @@ impl<'a> Executor<'a> {
               closed_loop = true;
             }
             BranchKind::For => {
-              // Emit: i = i + 1; jump loop_start; label end.
-              // For the array form, `for_idx_var` is the
-              // synthetic counter we increment; `for_var`
-              // is the user's element binding (re-stored
-              // each iter from `arr[idx]`) and stays out
-              // of the increment.
-              let int_ty = self.ty_checker.int_type();
+              let counter = ctx.for_counter;
+              let loop_label = ctx.loop_label;
+              let end_label = ctx.end_label;
 
-              let counter = ctx.for_idx_var.or(ctx.for_var);
-
-              if let Some(var_name) = counter {
-                let ld = ValueId(self.sir.next_value_id);
-
-                self.sir.next_value_id += 1;
-
-                let ld_sir = self.sir.emit(Insn::Load {
-                  dst: ld,
-                  src: LoadSource::Local(var_name),
-                  ty_id: int_ty,
-                });
-
-                let one_dst = ValueId(self.sir.next_value_id);
-                self.sir.next_value_id += 1;
-
-                let one_sir = self.sir.emit(Insn::ConstInt {
-                  dst: one_dst,
-                  value: 1,
-                  ty_id: int_ty,
-                });
-
-                let add_dst = ValueId(self.sir.next_value_id);
-
-                self.sir.next_value_id += 1;
-
-                let add_sir = self.sir.emit(Insn::BinOp {
-                  dst: add_dst,
-                  op: zo_sir::BinOp::Add,
-                  lhs: ld_sir,
-                  rhs: one_sir,
-                  ty_id: int_ty,
-                });
-
-                self.sir.emit(Insn::Store {
-                  name: var_name,
-                  value: add_sir,
-                  ty_id: int_ty,
-                });
+              if let Some(counter) = counter {
+                self.emit_for_step(counter, end_label);
               }
 
-              if let Some(loop_label) = ctx.loop_label {
+              if let Some(loop_label) = loop_label {
                 self.sir.emit(Insn::Jump { target: loop_label });
               }
 
-              self.sir.emit(Insn::Label { id: ctx.end_label });
+              self.sir.emit(Insn::Label { id: end_label });
               self.branch_stack.pop();
 
               closed_loop = true;
@@ -4654,6 +4623,14 @@ impl<'a> Executor<'a> {
           self.sir.next_value_id += 1;
 
           let sir_value = self.sir.emit(Insn::ConstInt { dst, value, ty_id });
+
+          if self.literals.is_radix_literal(lit_idx) {
+            self.radix_int_consts.push(sir_value);
+          }
+
+          if !self.int_fits_ty(value, ty_id) {
+            self.doubtful_int_consts.push(sir_value);
+          }
 
           // Carry a `b#`/`o#`/`x#` display base to the showln
           // site so codegen formats the value in that base.
@@ -6365,57 +6342,21 @@ impl<'a> Executor<'a> {
       }
 
       Token::Continue => {
-        if let Some(ctx) = self
+        let enclosing_loop = self
           .branch_stack
           .iter()
           .rev()
           .find(|c| matches!(c.kind, BranchKind::While | BranchKind::For))
-        {
-          // For `for` loops, emit the increment before
-          // jumping back to the condition.
-          if ctx.kind == BranchKind::For
-            && let Some(var_name) = ctx.for_var
-          {
-            let int_ty = self.ty_checker.int_type();
-            let ld = ValueId(self.sir.next_value_id);
+          .map(|ctx| (ctx.for_counter, ctx.loop_label, ctx.end_label));
 
-            self.sir.next_value_id += 1;
-
-            let ld_sir = self.sir.emit(Insn::Load {
-              dst: ld,
-              src: LoadSource::Local(var_name),
-              ty_id: int_ty,
-            });
-
-            let one_dst = ValueId(self.sir.next_value_id);
-            self.sir.next_value_id += 1;
-
-            let one_sir = self.sir.emit(Insn::ConstInt {
-              dst: one_dst,
-              value: 1,
-              ty_id: int_ty,
-            });
-
-            let add_dst = ValueId(self.sir.next_value_id);
-
-            self.sir.next_value_id += 1;
-
-            let add_sir = self.sir.emit(Insn::BinOp {
-              dst: add_dst,
-              op: zo_sir::BinOp::Add,
-              lhs: ld_sir,
-              rhs: one_sir,
-              ty_id: int_ty,
-            });
-
-            self.sir.emit(Insn::Store {
-              name: var_name,
-              value: add_sir,
-              ty_id: int_ty,
-            });
+        if let Some((counter, loop_label, end_label)) = enclosing_loop {
+          // A `for` loop steps its counter before it goes back
+          // to the condition.
+          if let Some(counter) = counter {
+            self.emit_for_step(counter, end_label);
           }
 
-          if let Some(loop_label) = ctx.loop_label {
+          if let Some(loop_label) = loop_label {
             self.sir.emit(Insn::Jump { target: loop_label });
           }
         }
@@ -7587,6 +7528,12 @@ impl<'a> Executor<'a> {
     let resolved_ty = self.ty_checker.resolve_ty(ty_id);
 
     if let Some(folded) = constprop.fold_unop(op, rhs_id, span, resolved_ty) {
+      // The fold judges the negated value, which replaces the
+      // operand: `-128` is an `s8` though `128` is not.
+      if op == UnOp::Neg {
+        self.doubtful_int_consts.retain(|vid| *vid != operand_sir);
+      }
+
       match folded {
         FoldResult::Int(value) => {
           let dst = ValueId(self.sir.next_value_id);
@@ -11191,9 +11138,17 @@ impl<'a> Executor<'a> {
       .iter_mut()
       .rev()
       .find(|i| matches!(i, Insn::ConstInt { dst, .. } if *dst == sir_val))
-      && let Insn::ConstInt { ty_id: cty, .. } = insn
+      && let Insn::ConstInt {
+        ty_id: cty, value, ..
+      } = insn
     {
+      let value = *value;
+
       *cty = target_ty;
+
+      if !self.int_fits_ty(value, target_ty) {
+        self.doubtful_int_consts.push(sir_val);
+      }
 
       return true;
     }
@@ -17380,8 +17335,7 @@ impl<'a> Executor<'a> {
       else_label: Some(else_label),
       loop_label: None,
       branch_emitted: false,
-      for_var: None,
-      for_idx_var: None,
+      for_counter: None,
       scope_depth: self.scope_stack.len(),
       value_sink,
       value_sink_ty: None,
@@ -19448,8 +19402,7 @@ impl<'a> Executor<'a> {
       else_label: None,
       loop_label: Some(loop_label),
       branch_emitted: false,
-      for_var: None,
-      for_idx_var: None,
+      for_counter: None,
       scope_depth: self.scope_stack.len(),
       // Loops are always statement-position today — no
       // `loop { break value }` expression form yet.
@@ -19608,8 +19561,7 @@ impl<'a> Executor<'a> {
       else_label: None,
       loop_label: Some(loop_label),
       branch_emitted: true,
-      for_var: None,
-      for_idx_var: None,
+      for_counter: None,
       scope_depth: self.scope_stack.len(),
       value_sink: None,
       value_sink_ty: None,
@@ -19618,11 +19570,128 @@ impl<'a> Executor<'a> {
     });
   }
 
+  /// The integer type of a range loop's counter. A literal bound
+  /// takes the type of the other bound, and the two must then
+  /// agree. A mismatch is reported at `span`.
+  fn range_counter_ty(
+    &mut self,
+    start: RangeBound,
+    end: RangeBound,
+    span: Span,
+  ) -> TyId {
+    let start_ty =
+      if self.narrow_int_literal(start.value, start.ty_id, end.ty_id) {
+        end.ty_id
+      } else {
+        start.ty_id
+      };
+
+    let end_ty = if self.narrow_int_literal(end.value, end.ty_id, start_ty) {
+      start_ty
+    } else {
+      end.ty_id
+    };
+
+    let int_ty = self.ty_checker.int_type();
+
+    // `None` is a mismatch `unify` has reported.
+    let Some(ty_id) = self.ty_checker.unify(start_ty, end_ty, span) else {
+      return int_ty;
+    };
+
+    match self.ty_checker.kind_of(ty_id) {
+      Ty::Int { .. } => ty_id,
+      // An earlier error already explains this bound.
+      Ty::Error => int_ty,
+      // A counter is stepped by one, which only an integer has.
+      _ => {
+        self.report(ErrorKind::TypeMismatch, span);
+
+        int_ty
+      }
+    }
+  }
+
+  /// Emit the end of one pass of a `for` loop: leave at
+  /// `end_label` on the last value of an inclusive range, then
+  /// add one to the counter.
+  fn emit_for_step(&mut self, counter: ForCounter, end_label: u32) {
+    let ty_id = counter.ty_id;
+    let current = self.emit_load_local(counter.name, ty_id);
+
+    if let Some(end) = counter.inclusive_end {
+      let last = self.emit_load_local(end, ty_id);
+      let dst = self.next_sir_value();
+
+      // `BranchIfNot` on "not equal" leaves when they are equal.
+      let differs = self.sir.emit(Insn::BinOp {
+        dst,
+        op: zo_sir::BinOp::Neq,
+        lhs: current,
+        rhs: last,
+        ty_id,
+      });
+
+      self.sir.emit(Insn::BranchIfNot {
+        cond: differs,
+        target: end_label,
+      });
+    }
+
+    let dst = self.next_sir_value();
+
+    let one = self.sir.emit(Insn::ConstInt {
+      dst,
+      value: 1,
+      ty_id,
+    });
+
+    let dst = self.next_sir_value();
+
+    let next = self.sir.emit(Insn::BinOp {
+      dst,
+      op: zo_sir::BinOp::Add,
+      lhs: current,
+      rhs: one,
+      ty_id,
+    });
+
+    self.sir.emit(Insn::Store {
+      name: counter.name,
+      value: next,
+      ty_id,
+    });
+  }
+
+  /// Reserve the id of the next SIR value.
+  fn next_sir_value(&mut self) -> ValueId {
+    let dst = ValueId(self.sir.next_value_id);
+
+    self.sir.next_value_id += 1;
+
+    dst
+  }
+
+  /// Emit a load of the local `name`.
+  fn emit_load_local(&mut self, name: Symbol, ty_id: TyId) -> ValueId {
+    let dst = self.next_sir_value();
+
+    self.sir.emit(Insn::Load {
+      dst,
+      src: LoadSource::Local(name),
+      ty_id,
+    })
+  }
+
   /// Desugars `for i := start..end { body }` (or `..=`) into
   /// while-loop SIR:
   ///   mut i = start;
   ///   val __for_end__ = end;   -- evaluated once
   ///   while i {<|<=} __for_end__ { body; i = i + 1; }
+  ///
+  /// `i` has the type of the bounds. An inclusive range leaves
+  /// when `i == __for_end__` before the step, because the type
+  /// may have no value past its last one.
   ///
   /// `start` and `end` are arbitrary expressions (literals,
   /// idents, calls, ...). We sub-walk each expression through
@@ -19775,25 +19844,37 @@ impl<'a> Executor<'a> {
       })
     };
 
-    let end_sir = if self.sir_values.len() > stack_before {
+    let (end_sir, end_ty) = if self.sir_values.len() > stack_before {
       let s = self.sir_values.pop().unwrap();
 
       self.value_stack.pop();
-      self.ty_stack.pop();
-      s
+
+      (s, self.ty_stack.pop().unwrap_or(int_ty))
     } else {
-      zero_const(self)
+      (zero_const(self), int_ty)
     };
 
-    let start_sir = if self.sir_values.len() > stack_before {
+    let (start_sir, start_ty) = if self.sir_values.len() > stack_before {
       let s = self.sir_values.pop().unwrap();
 
       self.value_stack.pop();
-      self.ty_stack.pop();
-      s
+
+      (s, self.ty_stack.pop().unwrap_or(int_ty))
     } else {
-      zero_const(self)
+      (zero_const(self), int_ty)
     };
+
+    let counter_ty = self.range_counter_ty(
+      RangeBound {
+        value: start_sir,
+        ty_id: start_ty,
+      },
+      RangeBound {
+        value: end_sir,
+        ty_id: end_ty,
+      },
+      self.tree.spans[range_idx],
+    );
 
     // Drain any extras (shouldn't happen for well-formed
     // input — safety net).
@@ -19808,7 +19889,7 @@ impl<'a> Executor<'a> {
 
     self.sir.emit(Insn::VarDef {
       name: var_name,
-      ty_id: int_ty,
+      ty_id: counter_ty,
       init: Some(start_sir),
       mutability: Mutability::Yes,
       pubness: Pubness::No,
@@ -19816,7 +19897,7 @@ impl<'a> Executor<'a> {
 
     self.push_local(Local {
       name: var_name,
-      ty_id: int_ty,
+      ty_id: counter_ty,
       value_id: init_vid,
       pubness: Pubness::No,
       mutability: Mutability::Yes,
@@ -19834,7 +19915,7 @@ impl<'a> Executor<'a> {
     self.sir.emit(Insn::Store {
       name: var_name,
       value: start_sir,
-      ty_id: int_ty,
+      ty_id: counter_ty,
     });
 
     // Step 5: spill the end bound to a synthetic local so the
@@ -19849,7 +19930,7 @@ impl<'a> Executor<'a> {
 
     self.sir.emit(Insn::VarDef {
       name: end_sym,
-      ty_id: int_ty,
+      ty_id: counter_ty,
       init: Some(end_sir),
       mutability: Mutability::No,
       pubness: Pubness::No,
@@ -19858,7 +19939,7 @@ impl<'a> Executor<'a> {
     self.sir.emit(Insn::Store {
       name: end_sym,
       value: end_sir,
-      ty_id: int_ty,
+      ty_id: counter_ty,
     });
 
     // Register the synthetic end slot as a local so the
@@ -19867,7 +19948,7 @@ impl<'a> Executor<'a> {
 
     self.push_local(Local {
       name: end_sym,
-      ty_id: int_ty,
+      ty_id: counter_ty,
       value_id: end_local_vid,
       pubness: Pubness::No,
       mutability: Mutability::No,
@@ -19895,7 +19976,7 @@ impl<'a> Executor<'a> {
     let load_sir = self.sir.emit(Insn::Load {
       dst: cond_dst,
       src: LoadSource::Local(var_name),
-      ty_id: int_ty,
+      ty_id: counter_ty,
     });
 
     let end_reload_dst = ValueId(self.sir.next_value_id);
@@ -19905,7 +19986,7 @@ impl<'a> Executor<'a> {
     let end_reload_sir = self.sir.emit(Insn::Load {
       dst: end_reload_dst,
       src: LoadSource::Local(end_sym),
-      ty_id: int_ty,
+      ty_id: counter_ty,
     });
 
     let cmp_dst = ValueId(self.sir.next_value_id);
@@ -19923,13 +20004,19 @@ impl<'a> Executor<'a> {
       op: cmp_op,
       lhs: load_sir,
       rhs: end_reload_sir,
-      ty_id: int_ty,
+      ty_id: counter_ty,
     });
 
     self.sir.emit(Insn::BranchIfNot {
       cond: cmp_sir,
       target: end_label,
     });
+
+    let counter = ForCounter {
+      name: var_name,
+      ty_id: counter_ty,
+      inclusive_end: range_inclusive.then_some(end_sym),
+    };
 
     // Push branch context — RBrace will emit increment + jump.
     self.branch_stack.push(BranchCtx {
@@ -19939,8 +20026,7 @@ impl<'a> Executor<'a> {
       else_label: None,
       loop_label: Some(loop_label),
       branch_emitted: true,
-      for_var: Some(var_name),
-      for_idx_var: None,
+      for_counter: Some(counter),
       scope_depth: self.scope_stack.len(),
       value_sink: None,
       value_sink_ty: None,
@@ -20010,46 +20096,7 @@ impl<'a> Executor<'a> {
       self.ty_stack.pop();
     }
 
-    // Loop close: increment + jump + end label. Mirrors the
-    // `BranchKind::For` arm of the RBrace handler (~line
-    // 1475) — kept in sync by design.
-    let ld = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
-
-    let ld_sir = self.sir.emit(Insn::Load {
-      dst: ld,
-      src: LoadSource::Local(var_name),
-      ty_id: int_ty,
-    });
-
-    let one_dst = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
-
-    let one_sir = self.sir.emit(Insn::ConstInt {
-      dst: one_dst,
-      value: 1,
-      ty_id: int_ty,
-    });
-
-    let add_dst = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
-
-    let add_sir = self.sir.emit(Insn::BinOp {
-      dst: add_dst,
-      op: zo_sir::BinOp::Add,
-      lhs: ld_sir,
-      rhs: one_sir,
-      ty_id: int_ty,
-    });
-
-    self.sir.emit(Insn::Store {
-      name: var_name,
-      value: add_sir,
-      ty_id: int_ty,
-    });
+    self.emit_for_step(counter, end_label);
 
     self.sir.emit(Insn::Jump { target: loop_label });
     self.sir.emit(Insn::Label { id: end_label });
@@ -20352,6 +20399,12 @@ impl<'a> Executor<'a> {
       ty_id: elem_ty,
     });
 
+    let counter = ForCounter {
+      name: idx_sym,
+      ty_id: int_ty,
+      inclusive_end: None,
+    };
+
     // Branch context: close path increments `idx_sym`.
     self.branch_stack.push(BranchCtx {
       kind: BranchKind::For,
@@ -20360,8 +20413,7 @@ impl<'a> Executor<'a> {
       else_label: None,
       loop_label: Some(loop_label),
       branch_emitted: true,
-      for_var: Some(var_name),
-      for_idx_var: Some(idx_sym),
+      for_counter: Some(counter),
       scope_depth: self.scope_stack.len(),
       value_sink: None,
       value_sink_ty: None,
@@ -20371,8 +20423,7 @@ impl<'a> Executor<'a> {
 
     // Block form: hand off to main loop. The body's RBrace
     // closes via the `BranchKind::For` arm of the RBrace
-    // handler, which now reads `for_idx_var` first and
-    // increments the synthetic counter.
+    // handler, which steps the synthetic counter.
     if !body_is_fat_arrow {
       self.skip_until = body_start_idx;
 
@@ -20412,41 +20463,7 @@ impl<'a> Executor<'a> {
       self.ty_stack.pop();
     }
 
-    // Loop close: idx += 1; jump loop_label; end_label.
-    let ld = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
-
-    let ld_sir = self.sir.emit(Insn::Load {
-      dst: ld,
-      src: LoadSource::Local(idx_sym),
-      ty_id: int_ty,
-    });
-
-    let one_dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
-
-    let one_sir = self.sir.emit(Insn::ConstInt {
-      dst: one_dst,
-      value: 1,
-      ty_id: int_ty,
-    });
-
-    let add_dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
-
-    let add_sir = self.sir.emit(Insn::BinOp {
-      dst: add_dst,
-      op: zo_sir::BinOp::Add,
-      lhs: ld_sir,
-      rhs: one_sir,
-      ty_id: int_ty,
-    });
-
-    self.sir.emit(Insn::Store {
-      name: idx_sym,
-      value: add_sir,
-      ty_id: int_ty,
-    });
+    self.emit_for_step(counter, end_label);
 
     self.sir.emit(Insn::Jump { target: loop_label });
     self.sir.emit(Insn::Label { id: end_label });
@@ -22856,6 +22873,90 @@ impl<'a> Executor<'a> {
     self.value_stack.push(slot);
     self.ty_stack.push(ty_id);
     self.sir_values.push(sv);
+  }
+
+  /// The width in bits and the signedness of the integer type
+  /// `ty_id`, when it is narrower than 64 bits. A 64-bit type
+  /// holds every constant the compiler can represent.
+  fn narrow_int_shape(&self, ty_id: TyId) -> Option<(u32, bool)> {
+    let Ty::Int { signed, width } = self.ty_checker.resolve_ty(ty_id) else {
+      return None;
+    };
+
+    let bits = match width {
+      IntWidth::S8 | IntWidth::U8 => 8,
+      IntWidth::S16 | IntWidth::U16 => 16,
+      IntWidth::S32 | IntWidth::U32 => 32,
+      IntWidth::S64 | IntWidth::U64 | IntWidth::Arch => return None,
+    };
+
+    Some((bits, signed))
+  }
+
+  /// Whether the constant `value` is a value of the integer type
+  /// `ty_id`. A signed constant is held sign-extended to 64 bits.
+  fn int_fits_ty(&self, value: u64, ty_id: TyId) -> bool {
+    match self.narrow_int_shape(ty_id) {
+      Some((bits, true)) => {
+        let half = 1i64 << (bits - 1);
+
+        (-half..half).contains(&(value as i64))
+      }
+      Some((bits, false)) => value < 1u64 << bits,
+      None => true,
+    }
+  }
+
+  /// Settle each doubtful constant that still does not fit its
+  /// type. The backend holds a narrow integer extended to the
+  /// register, and a constant outside its type would break that
+  /// for every later operation.
+  ///
+  /// A hexadecimal, octal or binary literal spells the bits of
+  /// its type, so `0xFFF5F5F5` is an `int` with its top bit set:
+  /// it is rewritten sign-extended. Any other constant reports
+  /// `IntegerOverflow`.
+  fn settle_doubtful_int_consts(&mut self) {
+    let doubtful = std::mem::take(&mut self.doubtful_int_consts);
+
+    for vid in doubtful {
+      let found = self.sir.instructions.iter().position(
+        |insn| matches!(insn, Insn::ConstInt { dst, .. } if *dst == vid),
+      );
+
+      let Some(position) = found else {
+        continue;
+      };
+
+      let Insn::ConstInt { value, ty_id, .. } = self.sir.instructions[position]
+      else {
+        continue;
+      };
+
+      if self.int_fits_ty(value, ty_id) {
+        continue;
+      }
+
+      let bit_pattern = self
+        .narrow_int_shape(ty_id)
+        .filter(|(bits, _)| {
+          self.radix_int_consts.contains(&vid) && value < 1u64 << bits
+        })
+        .map(|(bits, _)| value | !((1u64 << bits) - 1));
+
+      match bit_pattern {
+        Some(extended) => {
+          if let Insn::ConstInt { value, .. } =
+            &mut self.sir.instructions[position]
+          {
+            *value = extended;
+          }
+        }
+        None => {
+          self.report(ErrorKind::IntegerOverflow, self.sir.spans[position]);
+        }
+      }
+    }
   }
 
   /// The integer literal `lit_idx` as a `u32`, for the positions
@@ -28428,6 +28529,29 @@ struct MismatchValue<'a> {
   ty_name: &'a str,
 }
 
+/// One bound of a range loop.
+#[derive(Clone, Copy)]
+struct RangeBound {
+  /// SIR value of the bound.
+  value: ValueId,
+  /// Type the bound's expression produced.
+  ty_id: TyId,
+}
+
+/// The counter of a `for` loop: the variable of the range form,
+/// the hidden index of the array form.
+#[derive(Clone, Copy)]
+struct ForCounter {
+  /// Local holding the counter.
+  name: Symbol,
+  /// Integer type of the counter.
+  ty_id: TyId,
+  /// Local holding the last value of an inclusive range. The
+  /// loop leaves on that value instead of stepping past it,
+  /// because the type may have no next value.
+  inclusive_end: Option<Symbol>,
+}
+
 /// Tracks context for a pending control flow branch.
 #[derive(Clone)]
 struct BranchCtx {
@@ -28446,15 +28570,9 @@ struct BranchCtx {
   loop_label: Option<u32>,
   /// Whether the branch instruction has been emitted.
   branch_emitted: bool,
-  /// For-loop variable name (For only).
-  for_var: Option<Symbol>,
-  /// For-array iteration: the synthetic index symbol the
-  /// close path increments instead of `for_var`. `None`
-  /// for the range form, where `for_var` IS the counter.
-  /// When set, `for_var` is the user's element binding
-  /// (re-stored each iter from `arr[idx]`) and must not
-  /// be incremented.
-  for_idx_var: Option<Symbol>,
+  /// The counter a `for` loop steps at the end of each pass
+  /// (For only).
+  for_counter: Option<ForCounter>,
   /// Scope depth when this context was pushed. RBrace
   /// only closes control flow at the matching depth to
   /// prevent inner blocks (e.g. `_ => {}` in match arms)

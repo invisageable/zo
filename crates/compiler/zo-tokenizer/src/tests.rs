@@ -918,3 +918,17 @@ fn test_template_self_close_outermost_in_interp() {
     ],
   );
 }
+
+#[test]
+fn radix_prefixed_integers_are_recorded() {
+  let mut interner = zo_interner::Interner::new();
+
+  let result =
+    crate::Tokenizer::new("7 0xFF 12 0b101 0o17 x#255", &mut interner)
+      .tokenize();
+
+  assert_eq!(result.literals.int_literals, [7, 255, 12, 5, 15, 255]);
+  assert_eq!(result.literals.int_radix_literals, [1, 3, 4]);
+  assert!(result.literals.is_radix_literal(3));
+  assert!(!result.literals.is_radix_literal(5));
+}

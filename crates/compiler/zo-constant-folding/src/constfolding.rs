@@ -320,7 +320,9 @@ impl<'a> ConstFold<'a> {
           }
 
           if signed {
-            let result = (lhs_val as i64) % (rhs_val as i64);
+            // The smallest value over -1 has no quotient in the
+            // type, but its remainder is 0. `%` panics on it.
+            let result = (lhs_val as i64).wrapping_rem(rhs_val as i64);
 
             Some(FoldResult::Int(result as u64))
           } else {

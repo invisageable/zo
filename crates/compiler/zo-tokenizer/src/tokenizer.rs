@@ -1418,7 +1418,7 @@ impl<'a> Tokenizer<'a> {
         };
 
         let value = self.int_literal_value(text, base, start);
-        let id = self.literals.push_int(value);
+        let id = self.literals.push_int_radix(value);
 
         self
           .tokens

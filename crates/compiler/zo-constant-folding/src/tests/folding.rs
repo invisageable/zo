@@ -67,6 +67,18 @@ fn int_rem() {
   );
 }
 
+#[test]
+fn int_rem_of_smallest_value_by_minus_one() {
+  let mut h = Harness::new();
+  let a = h.int(i64::MIN as u64);
+  let b = h.int(-1i64 as u64);
+
+  assert_eq!(
+    h.fold().fold_binop(BinOp::Rem, a, b, SPAN, S64),
+    Some(FoldResult::Int(0)),
+  );
+}
+
 // — integer comparisons.
 
 #[test]

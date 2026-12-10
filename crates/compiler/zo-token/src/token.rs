@@ -571,6 +571,11 @@ pub struct LiteralStore {
   /// `b#`/`o#`/`x#` base. The value stays decimal; only how
   /// `showln` prints it changes.
   pub int_bases: Vec<Base>,
+  /// Indices into `int_literals` of the literals spelled with a
+  /// `0b`, `0o` or `0x` prefix, ascending. Such a literal spells
+  /// the bits of its type, so its top bit may be set in a signed
+  /// type. Sparse: most literals are decimal.
+  pub int_radix_literals: Vec<u32>,
   pub float_literals: Vec<f64>,
   pub identifiers: Vec<Symbol>,
   pub bytes_literals: Vec<u8>,
@@ -607,6 +612,7 @@ impl LiteralStore {
       string_literals: Vec::new(),
       int_literals: Vec::new(),
       int_bases: Vec::new(),
+      int_radix_literals: Vec::new(),
       float_literals: Vec::new(),
       char_literals: Vec::new(),
       bytes_literals: Vec::new(),
@@ -620,6 +626,7 @@ impl LiteralStore {
     Self {
       int_literals: Vec::with_capacity(cap / 5),
       int_bases: Vec::with_capacity(cap / 5),
+      int_radix_literals: Vec::new(),
       float_literals: Vec::with_capacity(cap / 20),
       identifiers: Vec::with_capacity(cap),
       bytes_literals: Vec::with_capacity(cap / 100),
@@ -655,6 +662,12 @@ impl LiteralStore {
   pub fn truncate_to(&mut self, baseline: LiteralStoreBaseline) {
     self.int_literals.truncate(baseline.ints);
     self.int_bases.truncate(baseline.ints);
+
+    let kept = self
+      .int_radix_literals
+      .partition_point(|idx| (*idx as usize) < baseline.ints);
+
+    self.int_radix_literals.truncate(kept);
     self.float_literals.truncate(baseline.floats);
     self.identifiers.truncate(baseline.idents);
     self.bytes_literals.truncate(baseline.bytes);
@@ -694,6 +707,23 @@ impl LiteralStore {
   #[inline(always)]
   pub fn push_int(&mut self, val: u64) -> u32 {
     self.push_int_base(val, Base::Decimal)
+  }
+
+  /// Push an int literal spelled with a `0b`, `0o` or `0x`
+  /// prefix.
+  #[inline(always)]
+  pub fn push_int_radix(&mut self, val: u64) -> u32 {
+    let idx = self.push_int(val);
+
+    self.int_radix_literals.push(idx);
+
+    idx
+  }
+
+  /// Whether the int literal `idx` was spelled with a `0b`, `0o`
+  /// or `0x` prefix.
+  pub fn is_radix_literal(&self, idx: u32) -> bool {
+    self.int_radix_literals.binary_search(&idx).is_ok()
   }
 
   /// Push an int literal with an explicit display base

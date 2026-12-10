@@ -1,0 +1,71 @@
+-! # how to errors: int_literal_out_of_range.zo
+-!
+-! @cmd: `zo build int_literal_out_of_range.zo`
+-!
+-! An integer literal has to be a value of its type. A negative
+-! literal is judged after its sign, so `-128` is an `s8`. A
+-! literal no context types is an `int`.
+
+fun id_u8(x: u8) -> u8 { x }
+
+fun main() {
+  imu low: s8 = -128;
+  imu lowest: int = -2147483648;
+  imu wide: s64 = 3000000000;
+
+  showln(low);
+  showln(lowest);
+  showln(wide);
+
+  imu byte: u8 = 300;
+  imu past: int = 2147483648;
+  imu below: s8 = -129;
+  imu start: u8 = id_u8(250);
+
+  showln(byte);
+  showln(past);
+  showln(below);
+
+  for i := start..256 {
+    showln(i);
+  }
+
+  showln(3000000000);
+}
+
+-- EXPECTED OUTPUT:
+-- [E0502] Error • Integer overflow
+--     ╭─[ int_literal_out_of_range.zo:22:19 ]
+--     │
+--  22 │   imu below: s8 = -129;
+--     │                   ┬
+--     │                   ╰── value overflows this type
+-- ────╯
+-- [E0502] Error • Integer overflow
+--     ╭─[ int_literal_out_of_range.zo:20:18 ]
+--     │
+--  20 │   imu byte: u8 = 300;
+--     │                  ─┬─
+--     │                   ╰─── value overflows this type
+-- ────╯
+-- [E0502] Error • Integer overflow
+--     ╭─[ int_literal_out_of_range.zo:21:19 ]
+--     │
+--  21 │   imu past: int = 2147483648;
+--     │                   ─────┬────
+--     │                        ╰────── value overflows this type
+-- ────╯
+-- [E0502] Error • Integer overflow
+--     ╭─[ int_literal_out_of_range.zo:29:19 ]
+--     │
+--  29 │   for i := start..256 {
+--     │                   ─┬─
+--     │                    ╰─── value overflows this type
+-- ────╯
+-- [E0502] Error • Integer overflow
+--     ╭─[ int_literal_out_of_range.zo:33:10 ]
+--     │
+--  33 │   showln(3000000000);
+--     │          ─────┬────
+--     │               ╰────── value overflows this type
+-- ────╯

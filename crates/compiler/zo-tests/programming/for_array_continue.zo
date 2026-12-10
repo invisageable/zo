@@ -1,0 +1,21 @@
+-- tests-run-pass: `continue` in a loop over an array moves to
+-- the next element.
+-- @cmd — zo run for_array_continue.zo
+
+fun main() {
+  imu xs: []int = [1, 2, 3, 4];
+  mut sum: int = 0;
+
+  for x := xs {
+    if x == 2 {
+      continue;
+    }
+
+    sum += x;
+  }
+
+  showln(sum);
+}
+
+-- EXPECTED OUTPUT:
+-- 8

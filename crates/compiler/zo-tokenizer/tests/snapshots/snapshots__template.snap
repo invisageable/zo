@@ -292,6 +292,7 @@ literals:
     - Decimal
     - Decimal
     - Decimal
+  int_radix_literals: []
   float_literals: []
   identifiers:
     - 25

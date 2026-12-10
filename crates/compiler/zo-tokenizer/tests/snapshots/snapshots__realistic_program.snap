@@ -326,6 +326,7 @@ tokens:
 literals:
   int_literals: []
   int_bases: []
+  int_radix_literals: []
   float_literals: []
   identifiers:
     - 25

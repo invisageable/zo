@@ -4,8 +4,8 @@
 fun heavy_worker() {
   showln("started task");
 
-  imu total: int = 1_000_000;
-  mut sum: int = 0;
+  imu total: s64 = 1_000_000;
+  mut sum: s64 = 0;
 
   for x := 0..total => sum += x;
 

@@ -23,12 +23,12 @@ fun main() {
   -- also stay a call, not collapse to a tuple.
   imu g: int = (rng.range(0, 100));
 
-  -- Seed 42 yields a deterministic xorshift stream: draws
-  -- are 32, 72, 34, 88 in `[0, 100)`.
+  -- Seed 42 yields a deterministic xorshift32 stream: draws
+  -- are 32, 0, 59, 68 in `[0, 100)`.
   check@eq(w as int, 32);
-  check@eq(v as int, 69);
-  check@eq(u as int, 34);
-  check@eq(g, 88);
+  check@eq(v as int, -3);
+  check@eq(u as int, 59);
+  check@eq(g, 68);
 
   showln(w as int);
   showln(v as int);
@@ -39,7 +39,7 @@ fun main() {
 
 -- EXPECTED OUTPUT:
 -- 32
--- 69
--- 34
--- 88
+-- -3
+-- 59
+-- 68
 -- DONE

@@ -1,0 +1,53 @@
+-- tests-run-pass: the counter of a range loop takes the type of
+-- its bounds, and an inclusive range ends on the largest value
+-- of that type.
+-- @cmd — zo run for_range_counter_type.zo
+
+fun id_s64(x: s64) -> s64 { x }
+fun id_u8(x: u8) -> u8 { x }
+
+fun main() {
+  imu far: s64 = id_s64(3000000003);
+  mut total: s64 = 0;
+
+  for i := 3000000000..far {
+    total += i;
+  }
+
+  showln(total);
+
+  imu top: u8 = id_u8(255);
+  mut passes: int = 0;
+
+  for j := 250..=top {
+    if j == 252 {
+      continue;
+    }
+
+    passes += 1;
+  }
+
+  showln(passes);
+
+  mut last: int = 0;
+
+  for k := 2147483645..=2147483647 {
+    last = k;
+  }
+
+  showln(last);
+
+  mut empty: int = 0;
+
+  for m := 5..=4 {
+    empty += 1;
+  }
+
+  showln(empty);
+}
+
+-- EXPECTED OUTPUT:
+-- 9000000003
+-- 5
+-- 2147483647
+-- 0

@@ -1,0 +1,61 @@
+-- tests-run-pass: a division keeps its result in the type. The
+-- smallest value over -1 wraps back to itself, by a constant or
+-- by a variable, and its remainder is 0. A quotient and a
+-- remainder by the same constant agree with each other.
+-- @cmd — zo run integer_division_wraps.zo
+
+fun id_int(x: int) -> int { x }
+fun id_s8(x: s8) -> s8 { x }
+fun id_u8(x: u8) -> u8 { x }
+
+fun main() {
+  imu low: int = id_int(-2147483647) - id_int(1);
+  imu minus_one: int = id_int(-1);
+
+  showln(low / -1);
+  showln(low % -1);
+  showln(low / minus_one);
+  showln(low % minus_one);
+
+  showln(low / 10);
+  showln(low % 10);
+  showln(low / -10);
+  showln(low % -10);
+
+  imu n: int = id_int(2147483647);
+
+  showln(n / 7);
+  showln(n % 7);
+  showln(n / 7 * 7 + n % 7);
+
+  imu small: s8 = id_s8(-128);
+
+  showln(small / -1);
+  showln(small % -1);
+  showln(small / 3);
+  showln(small % 3);
+
+  imu byte: u8 = id_u8(255);
+
+  showln(byte / 2);
+  showln(byte % 2);
+}
+
+-- EXPECTED OUTPUT:
+-- -2147483648
+-- 0
+-- -2147483648
+-- 0
+-- -214748364
+-- -8
+-- 214748364
+-- -8
+-- 306783378
+-- 1
+-- 2147483647
+-- -128
+-- 0
+-- -42
+-- -2
+-- 127
+-- 1

@@ -1,0 +1,62 @@
+-- tests-run-pass: arithmetic on an integer wraps at the width
+-- of its type. `int` is 32 bits wide. The operands go through
+-- functions so the compiler cannot fold them.
+-- @cmd — zo run integer_arithmetic_wraps.zo
+
+fun id_s8(x: s8) -> s8 { x }
+fun id_u8(x: u8) -> u8 { x }
+fun id_s16(x: s16) -> s16 { x }
+fun id_u16(x: u16) -> u16 { x }
+fun id_u32(x: u32) -> u32 { x }
+fun id_int(x: int) -> int { x }
+fun id_s64(x: s64) -> s64 { x }
+
+fun main() {
+  imu a: u8 = id_u8(250);
+  imu b: s8 = id_s8(127);
+  imu c: int = id_int(2000000000);
+  imu d: u32 = id_u32(0);
+  imu e: s16 = id_s16(-32768);
+  imu f: u16 = id_u16(65535);
+  imu g: int = id_int(-2147483647) - id_int(1);
+  imu h: s64 = id_s64(2000000000);
+
+  showln(a + id_u8(10));
+  showln(b + id_s8(1));
+  showln(c * id_int(2));
+  showln(c + c);
+  showln(d - id_u32(1));
+  showln(e - id_s16(1));
+  showln(-e);
+  showln(f * f);
+  showln(a << id_u8(4));
+  showln(g / id_int(-1));
+  showln(-g);
+  showln(h * id_s64(2));
+
+  mut i: int = id_int(2147483647);
+
+  i += 1;
+
+  showln(i);
+
+  if c + c < 0 {
+    showln("negative");
+  }
+}
+
+-- EXPECTED OUTPUT:
+-- 4
+-- -128
+-- -294967296
+-- -294967296
+-- 4294967295
+-- 32767
+-- -32768
+-- 1
+-- 160
+-- -2147483648
+-- -2147483648
+-- 4000000000
+-- -2147483648
+-- negative

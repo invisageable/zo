@@ -23,11 +23,11 @@ fun to_s16(x: int) -> s16 {
   return x as s16;
 }
 
-fun to_u32(x: int) -> u32 {
+fun to_u32(x: s64) -> u32 {
   return x as u32;
 }
 
-fun to_s32(x: int) -> s32 {
+fun to_s32(x: s64) -> s32 {
   return x as s32;
 }
 

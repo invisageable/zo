@@ -1,0 +1,27 @@
+-- tests-run-pass: a `0x`, `0o` or `0b` literal spells the bits
+-- of its type, so its top bit may be set in a signed type.
+-- @cmd — zo run int_literal_bit_pattern.zo
+
+fun id_int(x: int) -> int { x }
+
+fun main() {
+  imu color: int = 0xFFF5F5F5;
+  imu top: s8 = 0b1000_0000;
+  imu all: s16 = 0o177777;
+  imu word: u32 = 0xFFF5F5F5;
+
+  showln(color);
+  showln(top);
+  showln(all);
+  showln(word);
+  showln(id_int(color) + 1);
+  showln(id_int(0x7FFFFFFF) + 1);
+}
+
+-- EXPECTED OUTPUT:
+-- -657931
+-- -128
+-- -1
+-- 4294309365
+-- -657930
+-- -2147483648
