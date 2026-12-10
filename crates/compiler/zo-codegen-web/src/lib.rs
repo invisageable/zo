@@ -278,6 +278,12 @@ impl WebGen {
           StyleScope::Global => "",
         };
 
+        // The HTML parser ends a `<style>` at the first `</`
+        // followed by `style`, whatever the CSS means by it.
+        // `<\/` reads as `</` to a CSS parser and never closes
+        // the element.
+        let css = css.replace("</", "<\\/");
+
         self
           .html_buffer
           .push_str(&format!("<style{scope_attr}>\n{css}</style>\n"));
@@ -298,9 +304,15 @@ impl WebGen {
 
         let class_attr = match (authored_class, self.scope_classes.is_empty()) {
           (Some(classes), false) => {
-            format!(" class=\"{classes} {}\"", self.scope_classes)
+            format!(
+              " class=\"{} {}\"",
+              escape_html(classes),
+              self.scope_classes
+            )
           }
-          (Some(classes), true) => format!(" class=\"{classes}\""),
+          (Some(classes), true) => {
+            format!(" class=\"{}\"", escape_html(classes))
+          }
           (None, false) => format!(" class=\"{}\"", self.scope_classes),
           (None, true) => String::new(),
         };
@@ -551,6 +563,37 @@ mod tests {
 
     assert!(html.contains("></progress>"), "got: {html}");
     assert!(!html.contains("/>\n"), "got: {html}");
+  }
+
+  #[test]
+  fn class_value_is_escaped_in_the_attribute() {
+    let mut webgen = WebGen::new();
+    let commands = vec![UiCommand::Element {
+      tag: ElementTag::Div,
+      attrs: vec![Attr::str_prop("class", "x\" onmouseover=\"alert(1)")],
+      self_closing: true,
+    }];
+    let html = webgen.render_to_html(&commands);
+
+    assert!(!html.contains("onmouseover=\""), "got: {html}");
+    assert!(
+      html.contains("class=\"x&quot; onmouseover=&quot;alert(1)\""),
+      "got: {html}"
+    );
+  }
+
+  #[test]
+  fn stylesheet_cannot_close_its_style_element() {
+    let mut webgen = WebGen::new();
+    let commands = vec![UiCommand::StyleSheet {
+      css: "a { color: red; }</style><script>alert(1)</script>".into(),
+      scope: zo_ui_protocol::StyleScope::Global,
+      scope_hash: None,
+    }];
+    let html = webgen.render_to_html(&commands);
+
+    assert!(!html.contains("</style><script>alert(1)"), "got: {html}");
+    assert!(html.contains("<\\/style>"), "got: {html}");
   }
 
   #[test]

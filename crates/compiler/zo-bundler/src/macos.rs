@@ -100,7 +100,7 @@ fn info_plist(spec: &BundleSpec) -> String {
 </dict>
 </plist>
 "#,
-    name = spec.name,
-    id = spec.bundle_id,
+    name = crate::xml_escape(spec.name),
+    id = crate::xml_escape(spec.bundle_id),
   )
 }

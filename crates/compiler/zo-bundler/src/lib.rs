@@ -20,9 +20,37 @@ use std::path::{Path, PathBuf};
 const APP_EXTENSION: &str = "app";
 
 /// The reverse-DNS bundle identifier for a program named `name`, e.g.
-/// `house.compilords.counter`. Shared by every app container.
+/// `house.compilords.counter`. Shared by every app container. Apple
+/// accepts letters, digits, hyphens and periods in an identifier, so
+/// every other character of `name` becomes a hyphen.
 pub fn bundle_id(name: &str) -> String {
+  let name = name
+    .chars()
+    .map(|c| match c {
+      'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '.' => c,
+      _ => '-',
+    })
+    .collect::<String>();
+
   format!("house.compilords.{name}")
+}
+
+/// Escape `text` for use as XML character data. A program name
+/// reaches `Info.plist` as written, and an unescaped `&` or `<`
+/// makes a property list the installer refuses.
+pub(crate) fn xml_escape(text: &str) -> String {
+  let mut escaped = String::with_capacity(text.len());
+
+  for c in text.chars() {
+    match c {
+      '&' => escaped.push_str("&amp;"),
+      '<' => escaped.push_str("&lt;"),
+      '>' => escaped.push_str("&gt;"),
+      _ => escaped.push(c),
+    }
+  }
+
+  escaped
 }
 
 /// The `.app` container for the program at `binary`: the same

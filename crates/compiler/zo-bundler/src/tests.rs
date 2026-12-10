@@ -1,6 +1,6 @@
-use crate::app_bundle_path;
 use crate::ios::collect_local_assets;
 use crate::ios::device::{self, Artifact, Os};
+use crate::{app_bundle_path, bundle_id, xml_escape};
 
 use std::path::{Path, PathBuf};
 
@@ -236,4 +236,26 @@ fn local_assets_keep_images_and_drop_other_files() {
 
   assert!(manifest.is_file());
   assert_eq!(collect_local_assets(&[&css]), vec![image]);
+}
+
+#[test]
+fn bundle_id_keeps_identifier_characters() {
+  assert_eq!(bundle_id("counter"), "house.compilords.counter");
+  assert_eq!(bundle_id("my-app.v2"), "house.compilords.my-app.v2");
+}
+
+#[test]
+fn bundle_id_replaces_everything_else() {
+  assert_eq!(bundle_id("R&D app"), "house.compilords.R-D-app");
+  assert_eq!(
+    bundle_id("a</string><key>x"),
+    "house.compilords.a--string--key-x"
+  );
+}
+
+#[test]
+fn xml_escape_covers_markup_characters() {
+  assert_eq!(xml_escape("R&D"), "R&amp;D");
+  assert_eq!(xml_escape("a<b>c"), "a&lt;b&gt;c");
+  assert_eq!(xml_escape("counter"), "counter");
 }

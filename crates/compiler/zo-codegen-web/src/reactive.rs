@@ -7,6 +7,7 @@
 //! **compile-time binding graph** — a write fires only the bindings its
 //! slot drives. No signals, no whole-stream diff, no re-render.
 
+use crate::escape_html;
 use crate::transpile::{FnTranspiler, js_name};
 
 use zo_interner::{Interner, Symbol};
@@ -255,7 +256,7 @@ impl<'a> ReactiveJs<'a> {
             if let Attr::Prop { name, value } = attr
               && let PropValue::Str(value) = value
             {
-              open.push_str(&format!(" {name}=\"{value}\""));
+              open.push_str(&format!(" {name}=\"{}\"", escape_html(value)));
             }
           }
 
@@ -268,7 +269,9 @@ impl<'a> ReactiveJs<'a> {
             parts.push(js_str(&format!("</{tag}>")));
           }
         }
-        ListItemCmd::Text(text) => parts.push(js_str(text)),
+        // The page assigns a rendered list through `innerHTML`, so
+        // literal text is markup unless it is escaped here.
+        ListItemCmd::Text(text) => parts.push(js_str(&escape_html(text))),
         ListItemCmd::TextFromItem => parts.push("esc(t)".to_string()),
         // Struct-row field rendering is not wired on the web path
         // yet — the executor never emits this until the egui path
@@ -849,6 +852,29 @@ mod tests {
     assert!(js.contains("el[an]=state[slot]&&state[slot]!==\"false\""));
     // The handler writes state and fires the var.
     assert!(js.contains("state[\"count\"]=v3;fire(\"count\");"), "{js}");
+  }
+
+  #[test]
+  fn list_item_literal_text_and_attributes_are_html_escaped() {
+    let sir = Sir::new();
+    let interner = Interner::new();
+    let reactive = ReactiveJs::new(&sir, &interner);
+    let template = [
+      ListItemCmd::Element {
+        tag: ElementTag::Li,
+        attrs: vec![Attr::str_prop("title", "a\" onclick=\"x")],
+      },
+      ListItemCmd::Text("a < b & c".into()),
+      ListItemCmd::EndElement,
+    ];
+    let js = reactive.list_item_expr(&template);
+
+    assert!(js.contains("a &lt; b &amp; c"), "got: {js}");
+    assert!(!js.contains("onclick=\\\"x"), "got: {js}");
+    assert!(
+      js.contains("title=\\\"a&quot; onclick=&quot;x\\\""),
+      "got: {js}"
+    );
   }
 
   #[test]

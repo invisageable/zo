@@ -491,6 +491,10 @@ fn push_escaped(buf: &mut Buffer, text: &str, in_attr: bool) {
       b'<' => buf.str("&lt;"),
       b'>' => buf.str("&gt;"),
       b'"' if in_attr => buf.str("&quot;"),
+      // XML 1.0 has no way to write these, not even as a
+      // character reference: one in the output makes the whole
+      // document ill-formed.
+      0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F => buf.str("\u{FFFD}"),
       _ => buf.char(byte),
     }
   }
@@ -630,6 +634,18 @@ mod tests {
     assert!(!note_body.contains('<'));
     assert!(!note_body.contains('>'));
     assert!(!note_body.contains('&') || note_body.contains("&amp;"));
+  }
+
+  #[test]
+  fn control_characters_are_replaced() {
+    // An escape byte in a file name must not reach the document:
+    // XML 1.0 cannot represent it.
+    let source = "''";
+    let err = Error::new(ErrorKind::EmptyCharLiteral, Span::new(0, 2));
+    let xml = render(&aggregate(err), "a\u{1b}[2Jb.zo", source);
+
+    assert!(!xml.contains('\u{1b}'));
+    assert!(xml.contains("file=\"a\u{FFFD}[2Jb.zo\""));
   }
 
   #[test]

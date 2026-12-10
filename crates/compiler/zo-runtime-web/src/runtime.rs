@@ -6,6 +6,7 @@ use zo_runtime_render::aot::{ListViewOp, UpdateReport, ViewDelta};
 use zo_runtime_render::render::{
   EventPayload, EventRegistry, RuntimeConfig, build_event_map,
 };
+use zo_ui_protocol::ui::has_image_extension;
 use zo_ui_protocol::{EventKind, UiCommand};
 
 /// Web runtime for zo applications
@@ -286,10 +287,14 @@ impl Default for Runtime {
 /// Serve a request on the `zo://` custom protocol.
 ///
 /// - `/` (or empty path) → the generated HTML document.
-/// - any other path → the file at that absolute path, else the asset's
-///   basename in the app's resource dir (a distributed `.app` carries
-///   its assets there; the baked `src` may be a build-machine path that
-///   no longer exists).
+/// - a path to an image → the file at that absolute path, else the
+///   asset's basename in the app's resource dir (a distributed `.app`
+///   carries its assets there; the baked `src` may be a build-machine
+///   path that no longer exists).
+/// - any other path → 403. The page's own HTML, script and styles are
+///   inlined, so images are all the protocol has to serve. Serving
+///   every path would let any script that runs in the page read any
+///   file the user can.
 fn serve_asset(
   html: &str,
   request: wry::http::Request<Vec<u8>>,
@@ -302,6 +307,14 @@ fn serve_asset(
     return Response::builder()
       .header(CONTENT_TYPE, "text/html")
       .body(html.as_bytes().to_vec().into())
+      .unwrap();
+  }
+
+  if !has_image_extension(std::path::Path::new(path)) {
+    return Response::builder()
+      .status(403)
+      .header(CONTENT_TYPE, "text/plain")
+      .body(Vec::<u8>::new().into())
       .unwrap();
   }
 
@@ -824,6 +837,19 @@ mod tests {
       serve_asset("doc", request("/definitely/does/not/exist.png"));
 
     assert_eq!(response.status(), 404);
+  }
+
+  #[test]
+  fn serve_asset_refuses_an_existing_file_that_is_not_an_image() {
+    let manifest =
+      std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+
+    assert!(manifest.is_file());
+
+    let response = serve_asset("doc", request(&manifest.to_string_lossy()));
+
+    assert_eq!(response.status(), 403);
+    assert!(response.body().is_empty());
   }
 
   #[test]

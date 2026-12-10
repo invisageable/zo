@@ -6,6 +6,7 @@ use zo_span::Span;
 
 use ariadne::{Color, Fmt, Label, Report, ReportKind, Source};
 
+use std::borrow::Cow;
 use std::io;
 use std::io::Write;
 use std::ops::Range;
@@ -228,7 +229,12 @@ impl ErrorRenderer {
     //    color span, so `<reset>: ` is unique to these labels.
     let mut buf = Vec::new();
 
-    report.write((filename, Source::from(source)), &mut buf)?;
+    // The snippet is the program's own bytes. A hostile source can
+    // carry escape sequences that move the cursor, rewrite earlier
+    // output or set the clipboard, so none reach the terminal.
+    let shown_source = neutralize_control_chars(source);
+
+    report.write((filename, Source::from(shown_source.as_ref())), &mut buf)?;
 
     let rendered = String::from_utf8_lossy(&buf)
       .replacen(&format!("{kind_word}:"), &format!("{kind_word} •"), 1)
@@ -958,12 +964,65 @@ fn strip_ansi(input: &str) -> String {
   out
 }
 
-/// Extracts a display filename from a path.
+/// Extracts a display filename from a path. A file name is as
+/// untrusted as the source it holds, so it gets the same control
+/// character treatment.
 fn display_filename(path: &Path) -> String {
-  path
+  let name = path
     .file_name()
-    .map(|n| n.to_string_lossy().into_owned())
-    .unwrap_or_else(|| path.to_string_lossy().into_owned())
+    .map(|n| n.to_string_lossy())
+    .unwrap_or_else(|| path.to_string_lossy());
+
+  neutralize_control_chars(&name).into_owned()
+}
+
+/// Replace every control character except tab and the line endings
+/// with U+FFFD. The replacement is one character for one character,
+/// so char offsets computed on the original text stay valid.
+fn neutralize_control_chars(text: &str) -> Cow<'_, str> {
+  let is_unsafe = |c: char| c.is_control() && !matches!(c, '\t' | '\n' | '\r');
+
+  if !text.contains(is_unsafe) {
+    return Cow::Borrowed(text);
+  }
+
+  Cow::Owned(
+    text
+      .chars()
+      .map(|c| {
+        if is_unsafe(c) {
+          char::REPLACEMENT_CHARACTER
+        } else {
+          c
+        }
+      })
+      .collect(),
+  )
+}
+
+#[cfg(test)]
+mod neutralize_control_chars_tests {
+  use super::neutralize_control_chars;
+
+  use std::borrow::Cow;
+
+  #[test]
+  fn clean_text_is_borrowed() {
+    let text = "imu x := 1;\n\tshowln(x);\r\n";
+
+    assert!(matches!(neutralize_control_chars(text), Cow::Borrowed(_)));
+  }
+
+  #[test]
+  fn escape_sequences_lose_their_escape() {
+    let hostile = "x \u{1b}]52;c;AAAA\u{7} \u{1b}[2J \u{9b}31m";
+    let shown = neutralize_control_chars(hostile);
+
+    assert!(!shown.contains('\u{1b}'));
+    assert!(!shown.contains('\u{7}'));
+    assert!(!shown.contains('\u{9b}'));
+    assert_eq!(shown.chars().count(), hostile.chars().count());
+  }
 }
 
 #[cfg(test)]
