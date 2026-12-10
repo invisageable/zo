@@ -1,0 +1,46 @@
+-- tests-headless-pass: a reactive `Rng` draws the stream its seed
+-- gives. Its cell holds the generator's state, not the address of
+-- the frame that built it.
+
+load core::zsx::*;
+load core::random::*;
+
+fun main() {
+  mut rng: Rng = Rng::new(42);
+  mut draw: int = 0;
+
+  imu roll: Fn() = fn() => {
+    draw = rng.next();
+  };
+
+  imu app: </> ::= <>
+    <button @click={roll}>roll</button>
+    {draw}
+  </>;
+
+  #render app;
+}
+
+-- SCRIPT: click:0: ; click:0:
+-- EXPECTED RENDER:
+-- @@ZO_HEADLESS_STEP 0
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT roll
+-- /ELEM
+-- TEXT 0
+-- @@ZO_HEADLESS_END 0
+-- @@ZO_HEADLESS_STEP 1
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT roll
+-- /ELEM
+-- TEXT 11355432
+-- @@ZO_HEADLESS_END 1
+-- @@ZO_HEADLESS_STEP 2
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT roll
+-- /ELEM
+-- TEXT -1458948948
+-- @@ZO_HEADLESS_END 2

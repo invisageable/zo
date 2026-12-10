@@ -1,0 +1,78 @@
+-- tests-headless-pass: a struct built inside a handler and stored
+-- in a reactive cell is still whole in the next event, after the
+-- handler's frame is gone.
+
+load core::zsx::*;
+
+struct Pair {
+  left: s64,
+  right: s64,
+}
+
+fun main() {
+  mut pair: Pair = Pair { left = 1, right = 2 };
+  mut sum: s64 = 0;
+
+  imu replace: Fn() = fn() => {
+    pair = Pair { left = 30, right = 5000000000 };
+  };
+
+  imu read: Fn() = fn() => {
+    sum = pair.left + pair.right;
+  };
+
+  imu app: </> ::= <>
+    <button @click={replace}>replace</button>
+    <button @click={read}>read</button>
+    {sum}
+  </>;
+
+  #render app;
+}
+
+-- SCRIPT: click:1: ; click:0: ; click:1:
+-- EXPECTED RENDER:
+-- @@ZO_HEADLESS_STEP 0
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT replace
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT read
+-- /ELEM
+-- TEXT 0
+-- @@ZO_HEADLESS_END 0
+-- @@ZO_HEADLESS_STEP 1
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT replace
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT read
+-- /ELEM
+-- TEXT 3
+-- @@ZO_HEADLESS_END 1
+-- @@ZO_HEADLESS_STEP 2
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT replace
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT read
+-- /ELEM
+-- TEXT 3
+-- @@ZO_HEADLESS_END 2
+-- @@ZO_HEADLESS_STEP 3
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT replace
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT read
+-- /ELEM
+-- TEXT 5000000030
+-- @@ZO_HEADLESS_END 3

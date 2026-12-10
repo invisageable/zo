@@ -13,7 +13,7 @@ apply Rng {
   -! zero); folded to a non-zero golden-ratio constant in that case.
   pub fun new(seed: int) -> Self {
     if seed == 0 {
-      Self { bits = 0x1E3779B9 as uint }
+      Self { bits = 0x1E3779B9 }
     } else {
       Self { bits = seed as uint }
     }

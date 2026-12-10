@@ -22,9 +22,10 @@ use zo_ui_protocol::{
   Attr, ConditionalPayload, LIST_ITEM_SENTINEL, SlotKind, UiCommand,
 };
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::slice;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// The global reactive state, one `Vec<i64>` per program.
@@ -33,17 +34,39 @@ static STATE: OnceLock<Mutex<Vec<i64>>> = OnceLock::new();
 /// The string-typed reactive state.
 static STR_STATE: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
 
+/// String buffers a write replaced during the current dispatch.
+/// `zo_state_get_str` hands out a slot's own buffer, so a handler
+/// may still hold a `str` that points into one. They are freed by
+/// `drain_dirty`, which runs once the handler has returned.
+///
+/// This covers a `str` a handler keeps while it runs. One that
+/// outlives the dispatch, in a struct cell or in `main`'s frame,
+/// still dangles after its cell is written again.
+static RETIRED_STR: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+/// Whether a handler is running. Only then does a string write
+/// retire the buffer it replaces: outside a dispatch nothing ends
+/// to free it, and a loop in `main` that rewrites a string cell
+/// would keep every old value.
+static DISPATCHING: AtomicBool = AtomicBool::new(false);
+
+/// Mark the start of a handler dispatch. `drain_dirty` ends it.
+fn begin_dispatch() {
+  DISPATCHING.store(true, Ordering::Relaxed);
+}
+
 /// The array-typed reactive state — one `Vec<String>` per slot,
 /// backing a `mut []str` reactive list. Slots share one id space
 /// with the scalar stores; a slot is only ever one kind.
 static ARR_STATE: OnceLock<Mutex<Vec<Vec<String>>>> = OnceLock::new();
 
-/// The struct-typed reactive state — raw bytes of one struct per
-/// slot, backing a `mut S` a handler mutates through a `mut self`
-/// method. `zo_state_get_struct` returns a stable pointer into the
-/// slot, so the mutation persists into the next event. Shares the
-/// one id space; a slot is only ever one kind.
-static STRUCT_STATE: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
+/// The struct-typed reactive state: one cell of 8-byte words per
+/// slot, holding a struct's fields and, after them, the fields of
+/// each nested struct. Compiled code fills a cell in place and
+/// keeps pointers into it, so a cell is sized once and its buffer
+/// never moves afterwards. Shares the one id space; a slot is only
+/// ever one kind.
+static STRUCT_STATE: OnceLock<Mutex<Vec<Vec<u64>>>> = OnceLock::new();
 
 /// One typed field of a reactive struct row. Stored typed, not
 /// stringified, so the list formats it on demand and a per-row event
@@ -157,7 +180,7 @@ fn arr_state() -> &'static Mutex<Vec<Vec<String>>> {
   ARR_STATE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn struct_state() -> &'static Mutex<Vec<Vec<u8>>> {
+fn struct_state() -> &'static Mutex<Vec<Vec<u64>>> {
   STRUCT_STATE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
@@ -178,6 +201,14 @@ pub fn drain_dirty(into: &mut Vec<u32>) {
     .lock()
     .unwrap_or_else(|e| e.into_inner())
     .drain_into(into);
+
+  // The handler has returned: the `str` values it read are out of
+  // scope.
+  DISPATCHING.store(false, Ordering::Relaxed);
+  RETIRED_STR
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .clear();
 }
 
 /// Encode `bytes` into `[len: u64][bytes][null]` layout — mirrors
@@ -356,15 +387,31 @@ pub struct ZoRuntimeContext {
   pub computed_bindings_count: usize,
 }
 
-/// Send wrapper for a raw pointer or fn pointer. The exe's
-/// stack outlives the runtime call, so the pointers stay
-/// valid for the whole runtime lifetime; the runtime
-/// promises not to retain them past the call.
+/// Wrapper that lets the binding table pointer cross to the UI
+/// thread. The exe's stack outlives the runtime call, so the
+/// pointer stays valid for the whole runtime lifetime; the
+/// runtime promises not to retain it past the call.
+///
+/// Only the two types the runtime wraps are `Send + Sync` through
+/// it. A blanket `impl<T>` would let any `T` cross threads, `Rc`
+/// and `RefCell` included.
 #[derive(Clone, Copy)]
 pub struct SendPtr<T>(pub T);
 
-unsafe impl<T> Send for SendPtr<T> {}
-unsafe impl<T> Sync for SendPtr<T> {}
+/// The compiled dispatcher a zo executable hands the runtime.
+type Dispatch = unsafe extern "C" fn(u32, u32, *const u8);
+
+// SAFETY: the table is read-only data in the executable, never
+// written after the runtime starts.
+unsafe impl Send for SendPtr<*const TextBinding> {}
+// SAFETY: as above.
+unsafe impl Sync for SendPtr<*const TextBinding> {}
+// SAFETY: a function pointer is `Send + Sync` itself. It is
+// spelled out because an explicit impl for one instantiation
+// turns off the automatic one for every other.
+unsafe impl Send for SendPtr<Dispatch> {}
+// SAFETY: as above.
+unsafe impl Sync for SendPtr<Dispatch> {}
 
 /// Decode the context's embedded template payload into a
 /// command vec. Extracted so unit tests can exercise the
@@ -488,16 +535,24 @@ pub unsafe extern "C" fn zo_state_set_str(slot: u32, ptr: *const u8) {
       return;
     };
 
-    *slot_buf = encoded;
+    let replaced = std::mem::replace(slot_buf, encoded);
+
+    if DISPATCHING.load(Ordering::Relaxed) {
+      RETIRED_STR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(replaced);
+    }
   }
 
   dirty().lock().unwrap_or_else(|e| e.into_inner()).mark(slot);
 }
 
-/// Return a pointer to `slot`'s length-prefixed bytes; it dangles if
-/// a later `zo_state_set_str` overwrites the slot. Out-of-range reads
-/// return a static empty buffer (never null) so codegen can
-/// dereference unconditionally.
+/// Return a pointer to `slot`'s length-prefixed bytes. It stays
+/// valid until the dispatch that read it ends, even when a later
+/// `zo_state_set_str` overwrites the slot: the replaced buffer is
+/// kept until then. Out-of-range reads return a static empty buffer
+/// (never null) so codegen can dereference unconditionally.
 #[unsafe(no_mangle)]
 pub extern "C" fn zo_state_get_str(slot: u32) -> *const u8 {
   // Matches `encode_length_prefixed(b"")` byte-for-byte;
@@ -512,40 +567,109 @@ pub extern "C" fn zo_state_get_str(slot: u32) -> *const u8 {
   }
 }
 
-/// Seed-write the 8 bytes of `val` into struct slot `slot` — a
-/// reactive `mut S` up to 8 bytes (AAPCS64 returns it by value). The
-/// cell owns the bytes before any event reads the slot.
-#[unsafe(no_mangle)]
-pub extern "C" fn zo_state_set_struct_word(slot: u32, val: i64) {
-  {
-    let mut struct_state =
-      struct_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(slot_buf) = struct_state.get_mut(slot as usize) else {
-      return;
-    };
+/// The cell of struct slot `slot`, grown to at least `words` zeroed
+/// words. The store grows too when `slot` is past it, so the
+/// result is always writable and large enough for the struct.
+fn struct_cell(state: &mut Vec<Vec<u64>>, slot: u32, words: u64) -> *mut u64 {
+  let index = slot as usize;
+  let words = usize::try_from(words).unwrap_or(usize::MAX);
 
-    slot_buf.clear();
-    slot_buf.extend_from_slice(&val.to_le_bytes());
+  if state.len() <= index {
+    state.resize_with(index + 1, Vec::new);
   }
 
-  dirty().lock().unwrap_or_else(|e| e.into_inner()).mark(slot);
+  let cell = &mut state[index];
+
+  // Only the first sizing reallocates: a struct type has one
+  // size, so later calls ask for the same count and the buffer
+  // stays where compiled code already points.
+  if cell.len() < words {
+    cell.resize(words, 0);
+  }
+
+  cell.as_mut_ptr()
 }
 
-/// Return a stable pointer to struct slot `slot`'s bytes, so a `mut
-/// self` method mutates the struct in place and the next event sees
-/// the result. The slot Vec is never reallocated between events, so
-/// the pointer stays valid. Out-of-range reads return a static zeroed
-/// buffer.
+thread_local! {
+  // Words of a struct on their way into a cell. Compiled code
+  // reads the whole struct into here before any word of the cell
+  // changes, because the struct being stored may be built from the
+  // cell's own content (`p = P { left = p.right, right = p.left }`).
+  static STRUCT_STAGING: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Return a staging buffer of `words` zeroed words for the struct
+/// about to be stored. It is valid until this thread's next call.
 #[unsafe(no_mangle)]
-pub extern "C" fn zo_state_get_struct(slot: u32) -> *const u8 {
-  static EMPTY: [u8; 16] = [0; 16];
+pub extern "C" fn zo_state_stage_struct(words: u64) -> *mut u64 {
+  let words = usize::try_from(words).unwrap_or(usize::MAX);
 
-  let struct_state = struct_state().lock().unwrap_or_else(|e| e.into_inner());
+  STRUCT_STAGING.with(|staging| {
+    let mut staging = staging.borrow_mut();
 
-  match struct_state.get(slot as usize) {
-    Some(buf) if !buf.is_empty() => buf.as_ptr(),
-    _ => EMPTY.as_ptr(),
-  }
+    staging.clear();
+    staging.resize(words, 0);
+    staging.as_mut_ptr()
+  })
+}
+
+/// Copy the staged words to `cell`, which holds at least as many.
+fn commit_staged_struct(cell: *mut u64) {
+  STRUCT_STAGING.with(|staging| {
+    let staging = staging.borrow();
+
+    // SAFETY: the caller sized `cell` for the staged struct, and
+    // the staging buffer is this thread's own.
+    unsafe {
+      std::ptr::copy_nonoverlapping(staging.as_ptr(), cell, staging.len());
+    }
+  });
+}
+
+/// Size struct slot `slot` for a struct of `words` words, copy the
+/// staged struct into it, mark it dirty, and return its cell.
+/// Compiled code then points each nested struct field at its block
+/// inside the cell.
+///
+/// The cell is overwritten in place. Replacing its buffer would
+/// leave every `mut self` receiver and every alias of the struct
+/// pointing at freed memory.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_set_struct(slot: u32, words: u64) -> *mut u64 {
+  let cell = {
+    let mut struct_state =
+      struct_state().lock().unwrap_or_else(|e| e.into_inner());
+
+    struct_cell(&mut struct_state, slot, words)
+  };
+
+  commit_staged_struct(cell);
+  dirty().lock().unwrap_or_else(|e| e.into_inner()).mark(slot);
+
+  cell
+}
+
+/// Return the cell of struct slot `slot`, sized for a struct of
+/// `words` words. A `mut self` method or a field assignment
+/// mutates the struct through this pointer and the next event sees
+/// the result. A slot that was never seeded reads as zeros and is
+/// writable; its nested struct fields are null until a store fills
+/// them.
+///
+/// The slot is marked dirty: the caller holds a pointer it may
+/// write through, and nothing else tells the runtime that it did.
+#[unsafe(no_mangle)]
+pub extern "C" fn zo_state_get_struct(slot: u32, words: u64) -> *mut u64 {
+  let cell = {
+    let mut struct_state =
+      struct_state().lock().unwrap_or_else(|e| e.into_inner());
+
+    struct_cell(&mut struct_state, slot, words)
+  };
+
+  dirty().lock().unwrap_or_else(|e| e.into_inner()).mark(slot);
+
+  cell
 }
 
 /// Push the length-prefixed string at `ptr` onto array slot `slot`
@@ -2075,7 +2199,7 @@ pub struct RegistryInputs {
 /// slot instead rebuilds the whole stream (the splice shifts
 /// indices, so the fine-grained path can't apply there).
 pub fn build_registry(
-  dispatch: SendPtr<unsafe extern "C" fn(u32, u32, *const u8)>,
+  dispatch: SendPtr<Dispatch>,
   shared_cmds: Arc<Mutex<Vec<UiCommand>>>,
   inputs: RegistryInputs,
 ) -> EventRegistry {
@@ -2166,6 +2290,8 @@ pub fn build_registry(
     let conditionals = Arc::clone(&conditionals);
     let computed = Arc::clone(&computed);
     let cb: EventHandler = Box::new(move |payload| {
+      begin_dispatch();
+
       // RFC 2229 disjoint captures would otherwise pull
       // `dispatch_send.0` / `bindings_send.0` directly into the
       // closure type, defeating `SendPtr`'s wrapper-level `Send`.
@@ -2931,6 +3057,57 @@ mod tests {
   }
 
   #[test]
+  fn a_write_outside_a_dispatch_retires_nothing() {
+    let _serial = state_lock();
+    zo_state_init(214);
+
+    let mut scratch = Vec::new();
+
+    drain_dirty(&mut scratch);
+
+    for value in [&b"one"[..], b"two", b"three"] {
+      let encoded = encode_length_prefixed(value);
+
+      unsafe { zo_state_set_str(213, encoded.as_ptr()) };
+    }
+
+    assert!(RETIRED_STR.lock().unwrap().is_empty());
+  }
+
+  #[test]
+  fn a_str_read_survives_a_write_until_the_drain() {
+    let _serial = state_lock();
+    zo_state_init(212);
+
+    let first = encode_length_prefixed(b"first value");
+    let second = encode_length_prefixed(b"second value");
+
+    unsafe { zo_state_set_str(211, first.as_ptr()) };
+
+    let mut scratch = Vec::new();
+
+    drain_dirty(&mut scratch);
+
+    begin_dispatch();
+
+    let held = zo_state_get_str(211);
+
+    unsafe { zo_state_set_str(211, second.as_ptr()) };
+
+    // The handler still holds `held`: the replaced buffer is kept.
+    assert_eq!(unsafe { read_length_prefixed(held) }, b"first value");
+    assert_eq!(RETIRED_STR.lock().unwrap().len(), 1);
+    assert_eq!(
+      unsafe { read_length_prefixed(zo_state_get_str(211)) },
+      b"second value",
+    );
+
+    drain_dirty(&mut scratch);
+
+    assert!(RETIRED_STR.lock().unwrap().is_empty());
+  }
+
+  #[test]
   fn state_set_get_str_round_trip() {
     let _serial = state_lock();
     zo_state_init(202);
@@ -2953,38 +3130,133 @@ mod tests {
   }
 
   #[test]
-  fn state_struct_round_trip_and_in_place_mutation() {
+  fn struct_set_sizes_the_cell_marks_it_dirty_and_round_trips() {
     let _serial = state_lock();
     zo_state_init(303);
 
-    // Seed slot 302 with an 8-byte struct value (a single `i64`
-    // field, like `Rng { bits }`).
-    let seed: i64 = 20260616;
+    let mut scratch = Vec::new();
 
-    zo_state_set_struct_word(302, seed);
+    drain_dirty(&mut scratch);
 
-    // The read returns a stable pointer into the slot; mutating
-    // through it (as a `mut self` method does) must persist to the
-    // next read — that is what keeps a reactive `Rng` advancing
-    // across events.
-    let p = zo_state_get_struct(302) as *mut i64;
+    let staging = zo_state_stage_struct(2);
 
-    assert_eq!(unsafe { p.read_unaligned() }, seed);
+    unsafe {
+      staging.write(7);
+      staging.add(1).write(5_000_000_000);
+    }
 
-    let advanced = seed ^ (seed << 13);
+    zo_state_set_struct(302, 2);
 
-    unsafe { p.write_unaligned(advanced) };
+    let mut written = Vec::new();
 
-    let again = zo_state_get_struct(302) as *const i64;
+    drain_dirty(&mut written);
 
-    assert_eq!(
-      unsafe { again.read_unaligned() },
-      advanced,
-      "a mutation through the slot pointer must persist",
-    );
+    assert!(written.contains(&302));
 
-    // Out-of-range reads return a non-null zeroed buffer.
-    assert_eq!(unsafe { *zo_state_get_struct(99999) }, 0);
+    let read = zo_state_get_struct(302, 2);
+
+    assert_eq!(unsafe { read.read() }, 7);
+    assert_eq!(unsafe { read.add(1).read() }, 5_000_000_000);
+  }
+
+  #[test]
+  fn struct_cell_address_is_stable_across_writes() {
+    let _serial = state_lock();
+    zo_state_init(305);
+
+    unsafe { zo_state_stage_struct(4).add(3).write(9) };
+
+    let first = zo_state_set_struct(304, 4);
+
+    unsafe { zo_state_stage_struct(4).add(3).write(10) };
+
+    let second = zo_state_set_struct(304, 4);
+    let read = zo_state_get_struct(304, 4);
+
+    assert_eq!(first, second, "a second write must not move the cell");
+    assert_eq!(first, read);
+    assert_eq!(unsafe { read.add(3).read() }, 10);
+  }
+
+  #[test]
+  fn struct_staging_keeps_the_cell_readable_until_the_commit() {
+    let _serial = state_lock();
+    zo_state_init(311);
+
+    unsafe {
+      let staging = zo_state_stage_struct(2);
+
+      staging.write(1);
+      staging.add(1).write(2);
+    }
+
+    let cell = zo_state_set_struct(310, 2);
+
+    // A swap built from the cell's own words: both are read
+    // before either is written.
+    unsafe {
+      let staging = zo_state_stage_struct(2);
+
+      staging.write(cell.add(1).read());
+      staging.add(1).write(cell.read());
+    }
+
+    assert_eq!(unsafe { cell.read() }, 1, "staging leaves the cell alone");
+
+    zo_state_set_struct(310, 2);
+
+    assert_eq!(unsafe { cell.read() }, 2);
+    assert_eq!(unsafe { cell.add(1).read() }, 1);
+  }
+
+  #[test]
+  fn struct_get_marks_the_slot_dirty() {
+    let _serial = state_lock();
+    zo_state_init(313);
+
+    let mut scratch = Vec::new();
+
+    drain_dirty(&mut scratch);
+    zo_state_get_struct(312, 1);
+
+    let mut written = Vec::new();
+
+    drain_dirty(&mut written);
+
+    assert!(written.contains(&312));
+  }
+
+  #[test]
+  fn struct_get_of_an_unseeded_slot_is_zeroed_and_writable() {
+    let _serial = state_lock();
+    zo_state_init(307);
+
+    let in_range = zo_state_get_struct(306, 3);
+
+    for word in 0..3 {
+      assert_eq!(unsafe { in_range.add(word).read() }, 0);
+    }
+
+    unsafe { in_range.add(2).write(11) };
+
+    assert_eq!(unsafe { zo_state_get_struct(306, 3).add(2).read() }, 11);
+
+    // Past every declared slot: the store grows.
+    let past = zo_state_get_struct(40_000, 2);
+
+    unsafe { past.add(1).write(13) };
+
+    assert_eq!(unsafe { zo_state_get_struct(40_000, 2).add(1).read() }, 13);
+  }
+
+  #[test]
+  fn struct_cell_is_word_aligned() {
+    let _serial = state_lock();
+    zo_state_init(309);
+
+    let cell = zo_state_set_struct(308, 1);
+
+    assert_eq!(cell as usize % std::mem::align_of::<u64>(), 0);
   }
 
   #[test]

@@ -1,0 +1,43 @@
+-- tests-run-pass: a literal passed to a method takes the type of
+-- the parameter, as it does for a function, whether the method
+-- is called on a value or as `Type::name`. A literal in a struct
+-- field takes the type of the field.
+-- @cmd — zo run method_arg_typed_by_parameter.zo
+
+struct Counter { total: s64, step: u8 }
+
+apply Counter {
+  fun starting_at(total: s64) -> Self {
+    Self { total = total, step = 1 }
+  }
+
+  fun add(self, index: int, value: s64) -> s64 {
+    self.total + value + (index as s64)
+  }
+
+  fun scale(self, factor: float) -> float {
+    (self.total as float) * factor
+  }
+}
+
+fun main() {
+  imu counter: Counter = Counter { total = 5000000000, step = 255 };
+
+  showln(counter.total);
+  showln(counter.step);
+  showln(counter.add(2, 5000000000));
+  showln(counter.add(1, 7));
+  showln(counter.scale(0.5));
+
+  imu late: Counter = Counter::starting_at(6000000000);
+
+  showln(late.total);
+}
+
+-- EXPECTED OUTPUT:
+-- 5000000000
+-- 255
+-- 10000000002
+-- 5000000008
+-- 2500000000
+-- 6000000000

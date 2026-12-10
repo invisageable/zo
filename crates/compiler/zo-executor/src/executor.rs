@@ -1287,7 +1287,15 @@ impl<'a> Executor<'a> {
       return;
     };
 
-    let Some(fun_def) = self.find_fun(name) else {
+    // `Type::name(` names a function registered as `Type::name`.
+    // Looked up by `name` alone it is not found, and its literal
+    // arguments keep the default type.
+    let qualified = self.type_qualified_callee(ident_idx, name);
+
+    let Some(fun_def) = qualified
+      .and_then(|symbol| self.find_fun(symbol))
+      .or_else(|| self.find_fun(name))
+    else {
       return;
     };
 
@@ -1298,6 +1306,46 @@ impl<'a> Executor<'a> {
       return;
     }
 
+    self.open_call_ctx(lparen_idx, param_tys);
+  }
+
+  /// The symbol `Type::name` when the identifier at `ident_idx`
+  /// follows `Type ::`, where `Type` is a type name or `Self`.
+  fn type_qualified_callee(
+    &mut self,
+    ident_idx: usize,
+    name: Symbol,
+  ) -> Option<Symbol> {
+    if ident_idx < 2
+      || self.tree.nodes[ident_idx - 1].token != Token::ColonColon
+    {
+      return None;
+    }
+
+    let type_name = match self.tree.nodes[ident_idx - 2].token {
+      Token::Ident => match self.node_value(ident_idx - 2) {
+        Some(NodeValue::Symbol(symbol)) => symbol,
+        _ => return None,
+      },
+      Token::SelfUpper => self.apply_context?,
+      _ => return None,
+    };
+
+    let qualified = format!(
+      "{}::{}",
+      self.interner.get(type_name),
+      self.interner.get(name),
+    );
+
+    Some(self.interner.intern(&qualified))
+  }
+
+  /// Push a [`CallCtx`] for the call that opens at `lparen_idx`
+  /// and prime `expected_ty_stack` with its first parameter
+  /// type. With no `param_tys` every argument is evaluated with
+  /// no expected type, which keeps the type a surrounding
+  /// declaration expects from reaching the arguments.
+  fn open_call_ctx(&mut self, lparen_idx: usize, param_tys: Vec<TyId>) {
     // Scan forward from `lparen_idx + 1` to the matching
     // RParen. Track paren depth so only commas at the call's
     // own level advance the arg pointer.
@@ -2060,7 +2108,7 @@ impl<'a> Executor<'a> {
   fn ty_display_name(&self, ty_id: TyId) -> String {
     let resolved = self.ty_checker.kind_of_ro(ty_id);
 
-    if let Some(name) = Self::primitive_ty_name_str(&resolved) {
+    if let Some(name) = Self::primitive_ty_display_str(&resolved) {
       return name.to_owned();
     }
 
@@ -2081,7 +2129,7 @@ impl<'a> Executor<'a> {
         Some(arr) => {
           let elem = self.ty_checker.kind_of_ro(arr.elem_ty);
 
-          match Self::primitive_ty_name_str(&elem) {
+          match Self::primitive_ty_display_str(&elem) {
             Some(name) => format!("[]{name}"),
             None => "[]".to_owned(),
           }
@@ -2570,6 +2618,10 @@ impl<'a> Executor<'a> {
     let n = self.original_tree_len();
     let mut idx = 0;
     let mut seen_fun = false;
+    // Set once a function or an `apply` block is passed: a body
+    // above a type may build that type, so the type needs its
+    // fields before the main pass reaches its declaration.
+    let mut seen_body = false;
     // Track brace depth so we only register funs at the
     // top level — not funs inside `apply`, `struct`,
     // `abstract`, or a closure body.
@@ -2583,7 +2635,7 @@ impl<'a> Executor<'a> {
       // and return types resolve inside function bodies.
       if block_depth == 0
         && matches!(tok, Token::Struct | Token::Enum | Token::Abstract)
-        && seen_fun
+        && seen_body
       {
         let header = self.tree.nodes[idx];
         let children_end = (header.child_start + header.child_count()) as usize;
@@ -2613,6 +2665,7 @@ impl<'a> Executor<'a> {
 
         self.prescan_apply_header(idx, children_end);
 
+        seen_body = true;
         idx = children_end.max(idx + 1);
 
         continue;
@@ -2626,6 +2679,7 @@ impl<'a> Executor<'a> {
 
         self.prescan_apply_methods(idx, children_end);
 
+        seen_body = true;
         idx = children_end.max(idx + 1);
 
         continue;
@@ -2633,6 +2687,7 @@ impl<'a> Executor<'a> {
 
       if block_depth == 0 && tok == Token::Fun {
         seen_fun = true;
+        seen_body = true;
         let header = self.tree.nodes[idx];
         let children_end = (header.child_start + header.child_count()) as usize;
 
@@ -3585,7 +3640,12 @@ impl<'a> Executor<'a> {
         } else if idx > 0 && self.tree.nodes[idx - 1].token == Token::Dot {
           // Method call: receiver.method() — don't
           // enter tuple context. execute_potential_call
-          // will handle it at RParen.
+          // will handle it at RParen, where each argument is
+          // checked against its parameter. Until then an
+          // argument has no expected type: without this frame
+          // `imu n: s64 = row.column(1)` typed the `1` as an
+          // `s64`.
+          self.open_call_ctx(idx, Vec::new());
         } else {
           // Tuple literal or grouping.
           let depth = self.sir_values.len();
@@ -4966,33 +5026,16 @@ impl<'a> Executor<'a> {
           if let Some((value_id, ty_id, sir_value, local_kind, mutability, _)) =
             local_info
           {
-            // Closure call target: skip pushing if the
-            // closure is about to be called. Check both:
-            // - direct: Ident LParen (idx+1 is LParen)
-            // - operator-separated: Ident Op LParen (idx+2
-            //   is LParen, e.g. `5 + f(10)`)
-            // If neither, the closure is being passed as an
-            // argument — push it for the callee.
+            // Closure call target: skip pushing if the closure
+            // is about to be called. Otherwise it is passed as
+            // an argument, or it only shares its name with a
+            // method (`value.name()`): push it.
             if matches!(
               self.values.kinds.get(value_id.0 as usize),
               Some(Value::Closure)
-            ) {
-              let next_is_call = self
-                .tree
-                .nodes
-                .get(idx + 1)
-                .is_some_and(|n| n.token == Token::LParen);
-
-              let next2_is_call = !next_is_call
-                && self
-                  .tree
-                  .nodes
-                  .get(idx + 2)
-                  .is_some_and(|n| n.token == Token::LParen);
-
-              if next_is_call || next2_is_call {
-                return;
-              }
+            ) && self.ident_is_call_target(idx)
+            {
+              return;
             }
 
             // Compile-time constant: re-emit the literal as
@@ -12562,9 +12605,18 @@ impl<'a> Executor<'a> {
                   self.ty_stack.pop().unwrap_or(self.ty_checker.unit_type());
 
                 if let Some(fi) = field_idx {
-                  // Unify value type with field type.
+                  // Unify value type with field type. A literal
+                  // takes the field's type first, as it takes
+                  // the type of an annotated declaration.
                   let field_ty = field_defs[fi].ty_id;
                   let span = self.tree.spans[expr_start];
+
+                  let val_ty = if self.narrow_literal(sir_val, val_ty, field_ty)
+                  {
+                    field_ty
+                  } else {
+                    val_ty
+                  };
 
                   self.ty_checker.unify(field_ty, val_ty, span);
 
@@ -13039,7 +13091,13 @@ impl<'a> Executor<'a> {
       let params: Vec<TyId> =
         self.type_params.iter().map(|(_, ty)| *ty).collect();
 
-      self.struct_generic_params.insert(struct_ty_id.0, params);
+      // The prescan may have declared this struct already. Its
+      // stored fields name the type variables of that first
+      // pass, so those are the ones to keep.
+      self
+        .struct_generic_params
+        .entry(struct_ty_id.0)
+        .or_insert(params);
     }
 
     if self.prescan_only {
@@ -15206,6 +15264,35 @@ impl<'a> Executor<'a> {
     }
   }
 
+  /// The name a diagnostic gives a primitive type: the one the
+  /// user writes for it. `primitive_ty_name_str` folds every
+  /// width into `int`, `uint` or `float`, which reads "expected
+  /// `int`, found `int`" when an `s64` meets an `int`.
+  fn primitive_ty_display_str(ty: &Ty) -> Option<&'static str> {
+    match ty {
+      Ty::Int {
+        signed: true,
+        width,
+      } => Some(match width {
+        IntWidth::S8 => "s8",
+        IntWidth::S16 => "s16",
+        IntWidth::S64 => "s64",
+        _ => "int",
+      }),
+      Ty::Int {
+        signed: false,
+        width,
+      } => Some(match width {
+        IntWidth::U8 => "u8",
+        IntWidth::U16 => "u16",
+        IntWidth::U64 => "u64",
+        _ => "uint",
+      }),
+      Ty::Float(FloatWidth::F32) => Some("f32"),
+      _ => Self::primitive_ty_name_str(ty),
+    }
+  }
+
   /// Canonical mangling prefix for an array `Ty` — returns
   /// `arr_<elem>` when the element is a primitive. Mirrors
   /// `execute_apply`'s `apply []<primitive>` name synthesis
@@ -16178,6 +16265,80 @@ impl<'a> Executor<'a> {
     }
   }
 
+  /// Check the explicit arguments of a method call against the
+  /// method's parameters, past the receiver. A literal takes the
+  /// type of its parameter and an `f32` widens to `f64`, as at a
+  /// function call. A mismatch is reported at the argument.
+  fn check_method_args(
+    &mut self,
+    method: &FunDef,
+    lparen_idx: usize,
+    args: CallArgs,
+  ) -> CallArgs {
+    let CallArgs {
+      mut sirs,
+      mut types,
+    } = args;
+
+    for i in 0..types.len().min(sirs.len()) {
+      // `params[0]` is the receiver.
+      let Some(&(_, param_ty)) = method.params.get(i + 1) else {
+        break;
+      };
+
+      // Only a parameter of a plain type is checked here. A type
+      // variable is shared by every instantiation of a generic
+      // `apply`, so unifying it would bind it for all of them,
+      // and a `Fn` parameter takes a function of another
+      // signature on purpose in `Pool::run1`.
+      if !matches!(
+        self.ty_checker.kind_of(param_ty),
+        Ty::Int { .. }
+          | Ty::Float(_)
+          | Ty::Bool
+          | Ty::Char
+          | Ty::Str
+          | Ty::Bytes
+          | Ty::Struct(_)
+          | Ty::Enum(_)
+      ) {
+        continue;
+      }
+
+      if self.narrow_literal(sirs[i], types[i], param_ty) {
+        types[i] = param_ty;
+      }
+
+      let (sir, ty) = self.try_widen_f32_to_f64(sirs[i], types[i], param_ty);
+
+      sirs[i] = sir;
+      types[i] = ty;
+
+      if self.ty_checker.unify_silent(param_ty, ty).is_some() {
+        continue;
+      }
+
+      let span = self
+        .span_of_value(sir)
+        .unwrap_or_else(|| self.tree.spans[lparen_idx + 1 + i * 2]);
+
+      let error =
+        Error::with_file(ErrorKind::TypeMismatch, span, self.current_file_id);
+
+      report_error_with_detail(
+        error,
+        Detail::ArgType {
+          callee: self.interner.get(method.name).into(),
+          found: self.ty_display_name(ty).into(),
+          expected: self.ty_display_name(param_ty).into(),
+          signature: self.render_signature(method).into(),
+        },
+      );
+    }
+
+    CallArgs { sirs, types }
+  }
+
   /// Executes a dot-call `receiver.method(args)`.
   /// The receiver is already on the stack (left by the
   /// Dot handler). Injects it as the first argument.
@@ -16398,6 +16559,22 @@ impl<'a> Executor<'a> {
     arg_sirs.reverse();
     arg_types.reverse();
     args.reverse();
+
+    // A generic method unifies its arguments while it binds its
+    // type parameters, further down.
+    if func.type_params.is_empty() && func.kind != FunctionKind::Intrinsic {
+      let checked = self.check_method_args(
+        &func,
+        lparen_idx,
+        CallArgs {
+          sirs: arg_sirs,
+          types: arg_types,
+        },
+      );
+
+      arg_sirs = checked.sirs;
+      arg_types = checked.types;
+    }
 
     // A capturing closure is now a first-class boxed value, so it
     // passes where a `Fn()` param is expected — it flows as the
@@ -22019,10 +22196,13 @@ impl<'a> Executor<'a> {
       return Some(lparen_idx - 1);
     }
 
-    // Operator between: Ident Op LParen. A `(` in that place is
-    // the call's own parenthesis, which makes this one a group
-    // opening its first argument: `f((a + b) * c)`.
-    if lparen_idx >= 2 && prev != Token::LParen {
+    // Operator between: Ident Op LParen. Two tokens in that place
+    // are not operators. A `(` is the call's own parenthesis,
+    // which makes this one a group opening its first argument:
+    // `f((a + b) * c)`. A `.` makes the identifier a method name:
+    // `value.name()` calls the method, whatever local or function
+    // shares that name.
+    if lparen_idx >= 2 && !matches!(prev, Token::LParen | Token::Dot) {
       let prev2 = self.tree.nodes[lparen_idx - 2].token;
 
       if prev2 == Token::Ident {
@@ -22100,9 +22280,11 @@ impl<'a> Executor<'a> {
     }
 
     // Operator-separated: `Ident Op (` — mirror the LParen
-    // prev2 branch of `resolve_call_target`.
+    // prev2 branch of `resolve_call_target`. A `.` there makes
+    // this identifier a method name, not a callee.
     if ident_idx + 2 < n
       && self.tree.nodes[ident_idx + 2].token == Token::LParen
+      && self.tree.nodes[ident_idx + 1].token != Token::Dot
     {
       return true;
     }
@@ -28529,6 +28711,14 @@ struct MismatchValue<'a> {
   value: ValueId,
   /// Human display name of the value's type.
   ty_name: &'a str,
+}
+
+/// The explicit arguments of a call, in order.
+struct CallArgs {
+  /// SIR value of each argument.
+  sirs: Vec<ValueId>,
+  /// Type of each argument.
+  types: Vec<TyId>,
 }
 
 /// One bound of a range loop.

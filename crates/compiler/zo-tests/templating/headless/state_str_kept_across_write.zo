@@ -1,0 +1,44 @@
+-- tests-headless-pass: a `str` read from a reactive cell stays
+-- readable after the handler writes that cell again. The read
+-- hands out the cell's own buffer, which the write replaces.
+
+load core::zsx::*;
+
+fun main() {
+  mut name: str = "first value, long enough to own a heap buffer";
+  mut previous: str = "";
+
+  imu rename: Fn() = fn() => {
+    imu old: str = name;
+
+    name = "second";
+    name = "third value, as long as the first one was before";
+    previous = old;
+  };
+
+  imu app: </> ::= <>
+    <button @click={rename}>rename</button>
+    {name}
+    {previous}
+  </>;
+
+  #render app;
+}
+
+-- SCRIPT: click:0:
+-- EXPECTED RENDER:
+-- @@ZO_HEADLESS_STEP 0
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT rename
+-- /ELEM
+-- TEXT first value, long enough to own a heap buffer
+-- @@ZO_HEADLESS_END 0
+-- @@ZO_HEADLESS_STEP 1
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT rename
+-- /ELEM
+-- TEXT third value, as long as the first one was before
+-- TEXT first value, long enough to own a heap buffer
+-- @@ZO_HEADLESS_END 1

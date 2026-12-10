@@ -1,0 +1,70 @@
+-- tests-headless-pass: a reactive struct larger than one register
+-- keeps every field, and a `mut self` method called from a handler
+-- changes it in place.
+
+load core::zsx::*;
+
+struct Pair {
+  left: s64,
+  right: s64,
+}
+
+apply Pair {
+  fun swap(mut self) {
+    imu held: s64 = self.left;
+
+    self.left = self.right;
+    self.right = held;
+  }
+
+  fun sum(self) -> s64 {
+    self.left + self.right
+  }
+}
+
+fun main() {
+  mut pair: Pair = Pair { left = 7, right = 5000000000 };
+  mut total: s64 = 0;
+  mut first: s64 = 0;
+
+  imu exchange: Fn() = fn() => {
+    pair.swap();
+    total = pair.sum();
+    first = pair.left;
+  };
+
+  imu app: </> ::= <>
+    <button @click={exchange}>swap</button>
+    {total}
+    {first}
+  </>;
+
+  #render app;
+}
+
+-- SCRIPT: click:0: ; click:0:
+-- EXPECTED RENDER:
+-- @@ZO_HEADLESS_STEP 0
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT swap
+-- /ELEM
+-- TEXT 0
+-- TEXT 0
+-- @@ZO_HEADLESS_END 0
+-- @@ZO_HEADLESS_STEP 1
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT swap
+-- /ELEM
+-- TEXT 5000000007
+-- TEXT 5000000000
+-- @@ZO_HEADLESS_END 1
+-- @@ZO_HEADLESS_STEP 2
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT swap
+-- /ELEM
+-- TEXT 5000000007
+-- TEXT 7
+-- @@ZO_HEADLESS_END 2

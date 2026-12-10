@@ -239,6 +239,53 @@ const BYTE_BITS: u8 = 8;
 /// `TyChecker` id of `u64`.
 const U64_TYPE_ID: u32 = 14;
 
+/// Where the address of a struct value is when it is stored.
+#[derive(Clone, Copy)]
+enum StructSource {
+  /// In a register.
+  Register(Register),
+  /// At this offset of the frame, where a value with no register
+  /// is kept: a call result or a literal.
+  Frame(u32),
+}
+
+/// One step of copying a struct into its reactive state cell.
+enum CellCopy {
+  /// Copy one word. `path` is the word offset to follow at each
+  /// level, from the struct's address down to the word.
+  Leaf {
+    /// Word offsets from the struct's address to the word.
+    path: Vec<u32>,
+    /// Word of the cell that receives it.
+    dst_word: u32,
+  },
+  /// Point a nested struct's field at that struct's block inside
+  /// the cell.
+  Nested {
+    /// Word of the cell that holds the field.
+    field_word: u32,
+    /// First word of the nested struct's block in the cell.
+    block_word: u32,
+  },
+}
+
+/// How a struct is laid out in its reactive state cell.
+struct CellLayout {
+  /// The copy, in order.
+  steps: Vec<CellCopy>,
+  /// Size of the cell in 8-byte words.
+  words: u32,
+}
+
+/// A block of a state cell being planned.
+#[derive(Default)]
+struct CellBlock {
+  /// First word of the block in the cell.
+  word: u32,
+  /// Word offsets that lead from the root struct to this block.
+  path: Vec<u32>,
+}
+
 /// An integer type narrower than a 64-bit register. A value of
 /// such a type lives in a full register, extended by its own
 /// signedness.
@@ -535,7 +582,8 @@ impl ReactiveStore {
 // (the method's receiver); the set seeds the bytes from a by-value
 // (<= 8 byte) struct register.
 const SYM_STATE_GET_STRUCT: &str = "_zo_state_get_struct";
-const SYM_STATE_SET_STRUCT_WORD: &str = "_zo_state_set_struct_word";
+const SYM_STATE_SET_STRUCT: &str = "_zo_state_set_struct";
+const SYM_STATE_STAGE_STRUCT: &str = "_zo_state_stage_struct";
 // The list row currently dispatching — read by a per-row handler's
 // captured map index (`fn(t, i) => … todos[i] …`); `-1` outside a
 // per-row event. The platform sets it from the firing widget id.
@@ -4843,7 +4891,7 @@ impl<'a> ARM64Gen<'a> {
               }
             } else if let Some(dst_reg) = self.alloc_reg(*dst) {
               if self.is_struct_ty(*ty_id) {
-                self.emit_state_load_struct(dst_reg, state_slot);
+                self.emit_state_load_struct(dst_reg, state_slot, *ty_id);
               } else {
                 self.emit_state_load(
                   dst_reg,
@@ -6322,16 +6370,33 @@ impl<'a> ARM64Gen<'a> {
             return;
           }
 
+          if self.is_struct_ty(*ty_id) {
+            // A struct value is the address of its words, in a
+            // register or, for a call result, in the frame.
+            let source = match self.alloc_reg(*value) {
+              Some(reg) => Some(StructSource::Register(reg)),
+              None => self
+                .composite_value_slots
+                .get(value)
+                .map(|&offset| StructSource::Frame(offset)),
+            };
+
+            // Skipping the store would leave the cell empty with no
+            // word said: stop the compiler.
+            let source =
+              source.expect("a stored struct has a register or a frame slot");
+
+            self.emit_state_store_struct(slot, source, *ty_id);
+
+            return;
+          }
+
           let value_reg = match self.alloc_reg(*value) {
             Some(r) => r,
             None => return,
           };
 
-          if self.is_struct_ty(*ty_id) {
-            self.emit_state_store_struct(slot, value_reg);
-          } else {
-            self.emit_state_store(slot, value_reg, ty_id.0 == STR_TYPE_ID);
-          }
+          self.emit_state_store(slot, value_reg, ty_id.0 == STR_TYPE_ID);
 
           return;
         }
@@ -12097,37 +12162,214 @@ impl<'a> ARM64Gen<'a> {
     self.emit_extern_call(SYM_STATE_SET);
   }
 
-  /// Emit `mov w0, slot; bl _zo_state_get_struct; mov dst, x0` — the
-  /// read side of a reactive struct `mut`. Unlike a scalar, this
-  /// returns the slot's *address*: the value is handed to a `mut self`
-  /// method as its receiver (and to field reads as the base), so the
-  /// method mutates the cell in place. Mirrors how a struct local
-  /// loads its stack-slot address rather than a value.
-  fn emit_state_load_struct(&mut self, dst: Register, slot: u32) {
+  /// Emit the read side of a reactive struct `mut`:
+  /// `_zo_state_get_struct(slot, words)` returns the address of
+  /// the slot's cell. The value is handed to a `mut self` method as
+  /// its receiver (and to field reads as the base), so the method
+  /// mutates the cell in place. Mirrors how a struct local loads
+  /// its stack-slot address rather than a value.
+  ///
+  /// The arguments are set after the caller-save spill: set before
+  /// it, the reload would give X1 the argument in place of the
+  /// value that lived there.
+  fn emit_state_load_struct(&mut self, dst: Register, slot: u32, ty_id: TyId) {
+    let words = self.struct_cell_words(ty_id);
+
     self.ensure_runtime_dylib_registered();
+    self.emit_caller_save_spill();
+    self.emit_mov_imm_64(X1, u64::from(words));
     self.emitter.emit_mov_imm(X0, slot as u16);
-    self.emit_extern_call(SYM_STATE_GET_STRUCT);
+    self.emit_extern_bl(SYM_STATE_GET_STRUCT);
+    self.emit_caller_save_reload();
 
     if dst != X0 {
       self.emitter.emit_mov_reg(dst, X0);
     }
   }
 
-  /// Emit `mov x1, value; mov w0, slot; bl _zo_state_set_struct_word`
-  /// — the write side of a reactive struct `mut` whose value fits a
-  /// register (a struct up to 8 bytes, AAPCS64-returned by value, like
-  /// `Rng`). Seeds the cell from `main`'s initialiser so the slot owns
-  /// the bytes before any event reads them. Mirrors `emit_state_store`'s
-  /// X1-first ordering.
-  fn emit_state_store_struct(&mut self, slot: u32, value: Register) {
-    self.ensure_runtime_dylib_registered();
+  /// Emit the write side of a reactive struct `mut`: copy the
+  /// struct into the runtime's staging buffer, then have
+  /// `_zo_state_set_struct(slot, words)` move it into the slot's
+  /// cell.
+  ///
+  /// A struct value is the address of its words, and a nested
+  /// struct field is the address of another block. Both usually
+  /// point into the frame that built them, which is gone by the
+  /// next event when that frame is a handler's. So every word is
+  /// copied, and each nested field is pointed at the copy of its
+  /// block inside the cell.
+  fn emit_state_store_struct(
+    &mut self,
+    slot: u32,
+    source: StructSource,
+    ty_id: TyId,
+  ) {
+    let layout = self.struct_cell_layout(ty_id);
+    let scratch = self.array_push_scratch_base;
 
-    if value != X1 {
-      self.emitter.emit_mov_reg(X1, value);
+    let words = self.struct_cell_words(ty_id);
+
+    // The source address has to outlive the call. Its register
+    // may be X0, which the call returns in, and X16 / X17 belong
+    // to the linker's stubs during a `bl`.
+    match source {
+      StructSource::Register(reg) => self.emit_str_sp(reg, scratch),
+      StructSource::Frame(offset) => {
+        self.emit_add_sp_offset(X16, offset);
+        self.emit_str_sp(X16, scratch);
+      }
     }
 
+    self.ensure_runtime_dylib_registered();
+
+    // First every word is read into the runtime's staging buffer.
+    // The struct may be built from the cell's own content
+    // (`p = P { left = p.right, right = p.left }`), so the cell
+    // must not change before the last read.
+    self.emit_caller_save_spill();
+    self.emit_mov_imm_64(X0, u64::from(words));
+    self.emit_extern_bl(SYM_STATE_STAGE_STRUCT);
+    self.emit_caller_save_reload();
+    self.emit_ldr_sp(X17, scratch);
+
+    // X0 is the staging buffer, X17 the source, X16 the word in
+    // transit. Each leaf walks from the source again, so no
+    // register has to hold an inner block across the copy.
+    for step in &layout.steps {
+      let CellCopy::Leaf { path, dst_word } = step else {
+        continue;
+      };
+
+      let mut base = X17;
+
+      for word in path {
+        self
+          .emitter
+          .emit_ldr(X16, base, field_offset(word * STACK_SLOT_SIZE));
+
+        base = X16;
+      }
+
+      self
+        .emitter
+        .emit_str(X16, X0, field_offset(dst_word * STACK_SLOT_SIZE));
+    }
+
+    // Then the runtime copies the staged words into the cell, and
+    // each nested struct field is pointed at its block there.
+    self.emit_caller_save_spill();
+    self.emit_mov_imm_64(X1, u64::from(words));
     self.emitter.emit_mov_imm(X0, slot as u16);
-    self.emit_extern_call(SYM_STATE_SET_STRUCT_WORD);
+    self.emit_extern_bl(SYM_STATE_SET_STRUCT);
+    self.emit_caller_save_reload();
+
+    for step in &layout.steps {
+      let CellCopy::Nested {
+        field_word,
+        block_word,
+      } = step
+      else {
+        continue;
+      };
+
+      let block_offset = u16::try_from(block_word * STACK_SLOT_SIZE)
+        .expect("a struct cell offset has no encoding");
+
+      self.emitter.emit_add_imm(X16, X0, block_offset);
+      self.emitter.emit_str(
+        X16,
+        X0,
+        field_offset(field_word * STACK_SLOT_SIZE),
+      );
+    }
+  }
+
+  /// Size in words of the state cell of a struct of type `ty_id`.
+  /// The store and the load both ask the runtime for this size: a
+  /// larger one on a later call would grow the cell and move it
+  /// from under the pointers compiled code holds. It covers the
+  /// layout the store fills and the slots the frame budget counts
+  /// for the same type, whichever is larger.
+  fn struct_cell_words(&self, ty_id: TyId) -> u32 {
+    let budgeted = self
+      .type_view
+      .and_then(|view| flat_struct_slots_of(ty_id, view.tys, view.ty_table))
+      .unwrap_or(1);
+
+    budgeted.max(self.struct_cell_layout(ty_id).words)
+  }
+
+  /// How a struct of type `ty_id` is laid out in its state cell:
+  /// its own fields first, then the block of each nested struct,
+  /// in depth-first order.
+  fn struct_cell_layout(&self, ty_id: TyId) -> CellLayout {
+    let top_level = self.fields_of_struct(ty_id).map_or(1, |tys| tys.len());
+
+    let mut layout = CellLayout {
+      steps: Vec::new(),
+      words: top_level as u32,
+    };
+
+    self.plan_struct_cell(ty_id, CellBlock::default(), &mut layout);
+
+    layout
+  }
+
+  /// Add to `layout` the steps that copy the struct `ty_id` into
+  /// the cell block `block`.
+  fn plan_struct_cell(
+    &self,
+    ty_id: TyId,
+    block: CellBlock,
+    layout: &mut CellLayout,
+  ) {
+    let Some(field_tys) = self.fields_of_struct(ty_id) else {
+      layout.steps.push(CellCopy::Leaf {
+        path: [block.path.as_slice(), &[0]].concat(),
+        dst_word: block.word,
+      });
+
+      return;
+    };
+
+    for (index, field_ty) in field_tys.iter().enumerate() {
+      let index = index as u32;
+      let path = [block.path.as_slice(), &[index]].concat();
+      let field_word = block.word + index;
+
+      match self.fields_of_struct(*field_ty) {
+        Some(inner) => {
+          let block_word = layout.words;
+
+          layout.words += inner.len() as u32;
+          layout.steps.push(CellCopy::Nested {
+            field_word,
+            block_word,
+          });
+
+          self.plan_struct_cell(
+            *field_ty,
+            CellBlock {
+              word: block_word,
+              path,
+            },
+            layout,
+          );
+        }
+        None => layout.steps.push(CellCopy::Leaf {
+          path,
+          dst_word: field_word,
+        }),
+      }
+    }
+  }
+
+  /// The type of each field of `ty_id` when it is a struct, or
+  /// `None` when it is anything else.
+  fn fields_of_struct(&self, ty_id: TyId) -> Option<Vec<TyId>> {
+    self
+      .is_struct_ty(ty_id)
+      .then(|| self.struct_field_tys(ty_id))
   }
 
   /// Emit `mov x1, value; mov w0, slot; bl _zo_state_arr_push` —

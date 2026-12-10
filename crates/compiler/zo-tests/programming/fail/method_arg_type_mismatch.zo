@@ -1,0 +1,43 @@
+-! # how to errors: method_arg_type_mismatch.zo
+-!
+-! @cmd: `zo build method_arg_type_mismatch.zo`
+-!
+-! A method checks its arguments against its parameters, as a
+-! function does. An `s64` does not pass for an `int`, and a
+-! `str` does not pass for an `s64`.
+
+struct Counter { total: s64 }
+
+apply Counter {
+  fun add(self, index: int, value: s64) -> s64 {
+    self.total + value + (index as s64)
+  }
+}
+
+fun main() {
+  imu counter: Counter = Counter { total = 1 };
+  imu wide: s64 = 7;
+
+  showln(counter.add(wide, 2));
+  showln(counter.add(1, "two"));
+}
+
+-- EXPECTED OUTPUT:
+-- [E0304] Error • Type mismatch
+--     ╭─[ method_arg_type_mismatch.zo:21:22 ]
+--     │
+--  21 │   showln(counter.add(wide, 2));
+--     │                      ──┬─
+--     │                        ╰─── expected `int`, found `s64`
+--     │
+--     │ Help • match `Counter::add`'s signature: `Counter::add(self: Counter, index: int, value: s64) -> s64`
+-- ────╯
+-- [E0304] Error • Type mismatch
+--     ╭─[ method_arg_type_mismatch.zo:22:25 ]
+--     │
+--  22 │   showln(counter.add(1, "two"));
+--     │                         ──┬──
+--     │                           ╰──── expected `s64`, found `str`
+--     │
+--     │ Help • match `Counter::add`'s signature: `Counter::add(self: Counter, index: int, value: s64) -> s64`
+-- ────╯

@@ -1,0 +1,23 @@
+-- tests-run-pass: `value.name()` calls the method `name` of the
+-- value's type, even when a local closure is also called `name`.
+-- @cmd — zo run method_named_like_a_local.zo
+
+struct Counter { value: int }
+
+apply Counter {
+  fun bump(self) -> int {
+    self.value + 1
+  }
+}
+
+fun main() {
+  imu counter: Counter = Counter { value = 41 };
+  imu bump: Fn() -> int = fn() -> int => 100;
+
+  showln(counter.bump());
+  showln(bump());
+}
+
+-- EXPECTED OUTPUT:
+-- 42
+-- 100

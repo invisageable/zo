@@ -78,14 +78,16 @@ impl LibraryLoader {
     let entry: Symbol<UiEntryPoint> =
       unsafe { lib.get(b"_zo_ui_entry_point") }?;
 
-    if let Ok(handler) =
-      unsafe { lib.get::<Symbol<EventHandler>>(b"_zo_handle_event") }
+    if let Ok(handler) = unsafe { lib.get::<EventHandler>(b"_zo_handle_event") }
     {
       // Leak the symbol to 'static — its lifetime is tied
-      // to `self.library`, which we keep until Drop.
+      // to `self.library`, which we keep until Drop. Only the
+      // lifetime changes. `get` already wraps its type in a
+      // `Symbol`: asking it for a `Symbol<EventHandler>` would
+      // read the function's code as a `Symbol` struct.
       self.event_handler = Some(unsafe {
         std::mem::transmute::<
-          Symbol<'_, Symbol<'_, EventHandler>>,
+          Symbol<'_, EventHandler>,
           Symbol<'static, EventHandler>,
         >(handler)
       });

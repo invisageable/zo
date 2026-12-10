@@ -1,0 +1,34 @@
+-- tests-run-pass: a method may build a struct that the file
+-- declares further down, with no top-level `fun` in between.
+-- @cmd — zo run struct_literal_before_declaration.zo
+
+struct Database { handle: s64 }
+
+apply Database {
+  fun prepare(self, id: s64) -> Statement {
+    Statement { handle = self.handle + id, rows = 3 }
+  }
+}
+
+struct Statement { handle: s64, rows: int }
+
+apply Statement {
+  fun describe(self) -> s64 {
+    self.handle * 10 + (self.rows as s64)
+  }
+}
+
+fun main() {
+  imu forty: s64 = 40;
+  imu db: Database = Database { handle = forty };
+  imu statement: Statement = db.prepare(2);
+
+  showln(statement.handle);
+  showln(statement.rows);
+  showln(statement.describe());
+}
+
+-- EXPECTED OUTPUT:
+-- 42
+-- 3
+-- 423

@@ -1,0 +1,77 @@
+-- tests-headless-pass: a reactive struct that holds another struct
+-- keeps both, and a `mut self` method reaches the inner one.
+
+load core::zsx::*;
+
+struct Pair {
+  left: s64,
+  right: s64,
+}
+
+struct Outer {
+  tag: s64,
+  inner: Pair,
+  tail: s64,
+}
+
+apply Outer {
+  fun bump(mut self) {
+    self.tag = self.tag + 1;
+    self.tail = self.tail + 100;
+  }
+
+  fun total(self) -> s64 {
+    self.tag + self.inner.left + self.inner.right + self.tail
+  }
+}
+
+fun main() {
+  mut outer: Outer = Outer {
+    tag = 1,
+    inner = Pair { left = 20, right = 300 },
+    tail = 4000,
+  };
+  mut total: s64 = 0;
+  mut right: s64 = 0;
+
+  imu step: Fn() = fn() => {
+    outer.bump();
+    total = outer.total();
+    right = outer.inner.right;
+  };
+
+  imu app: </> ::= <>
+    <button @click={step}>step</button>
+    {total}
+    {right}
+  </>;
+
+  #render app;
+}
+
+-- SCRIPT: click:0: ; click:0:
+-- EXPECTED RENDER:
+-- @@ZO_HEADLESS_STEP 0
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT step
+-- /ELEM
+-- TEXT 0
+-- TEXT 0
+-- @@ZO_HEADLESS_END 0
+-- @@ZO_HEADLESS_STEP 1
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT step
+-- /ELEM
+-- TEXT 4422
+-- TEXT 300
+-- @@ZO_HEADLESS_END 1
+-- @@ZO_HEADLESS_STEP 2
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT step
+-- /ELEM
+-- TEXT 4523
+-- TEXT 300
+-- @@ZO_HEADLESS_END 2
