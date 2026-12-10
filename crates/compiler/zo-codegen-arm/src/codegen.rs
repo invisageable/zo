@@ -17,7 +17,7 @@ use zo_interner::{DenseMap, Interner, Sentinel, Symbol};
 use zo_module_resolver::{AbstractDef, AbstractImpl};
 use zo_register_allocation::{
   AllocInput, EmitTiming, EnumPayloadFields, FnKey, IO_RESULT_FRAME_SLOTS,
-  IO_SHARED_BUF_SLOTS, RegAlloc, RegisterClass, SpillKind,
+  IO_SHARED_BUF_SLOTS, RegAlloc, RegisterClass, SPAWN_ARGS_SLOTS, SpillKind,
   flat_struct_slots_of, resolve_ty,
 };
 use zo_sir::{BinOp, Insn, ListItemCmd, LoadSource, Sir, SpawnKind, UnOp};
@@ -127,6 +127,21 @@ const STR_TYPE_ID: u32 = 4; // TyChecker: Str @ index 4
 const FLOAT_TYPE_ID_MIN: u32 = 15; // TyChecker: F32  @ index 15
 const F64_TYPE_ID: u32 = 16; //         TyChecker: F64  @ index 16
 const FLOAT_TYPE_ID_MAX: u32 = 17; // TyChecker: Arch @ index 17 (range upper bound)
+
+/// One `spawn callee(args)` site that carries arguments.
+struct SpawnSite<'a> {
+  /// Green task or OS thread.
+  kind: SpawnKind,
+  /// The callee's name and owning pack: the key of its address
+  /// fixup.
+  callee: (Symbol, Option<Symbol>),
+  /// The arguments, in parameter order.
+  args: &'a [ValueId],
+  /// The instruction stream, to re-emit an argument that never
+  /// reached a register.
+  all_insns: &'a [Insn],
+}
+
 /// TyChecker: U8, U16, U32, U64 @ indices 11..=14.
 const UNSIGNED_TYPE_IDS: std::ops::RangeInclusive<u32> = 11..=14;
 /// Width of the W view of a general-purpose register.
@@ -3756,6 +3771,67 @@ impl<'a> ARM64Gen<'a> {
     }
   }
 
+  /// Spawn a callee that takes arguments. ABI:
+  /// `_zo_task_spawn_args(callee, block)`, where `block` is a
+  /// `zo_runtime::task::SpawnArgs` in this frame: one slot per
+  /// parameter position. The runtime copies the block and later
+  /// replays slot `i` into X_i and D_i, so the callee finds
+  /// parameter `i` in the register its type selects.
+  ///
+  /// Staging through memory, where register-to-register moves
+  /// would be shorter, keeps the arguments independent of each
+  /// other: an argument that lives in X1..X7 cannot be
+  /// overwritten by the move of an earlier one.
+  fn emit_spawn_with_args(&mut self, site: SpawnSite<'_>) {
+    let SpawnSite {
+      kind,
+      callee,
+      args,
+      all_insns,
+    } = site;
+
+    debug_assert!(
+      args.len() <= SPAWN_ARGS_SLOTS as usize,
+      "the executor rejects a spawn with more than {SPAWN_ARGS_SLOTS} arguments"
+    );
+
+    let block = self.struct_base + self.next_struct_slot;
+
+    self.next_struct_slot += SPAWN_ARGS_SLOTS * STACK_SLOT_SIZE;
+
+    for (i, arg) in args.iter().enumerate() {
+      let slot = block + i as u32 * STACK_SLOT_SIZE;
+
+      // The slot takes the argument's 8 bytes from whichever
+      // register file holds them. The runtime loads slot `i`
+      // into both X_i and D_i, so the value's class need not be
+      // known here.
+      if let Some(fp) = self.alloc_fp_reg(*arg) {
+        self.emit_str_fp_sp(fp, slot);
+      } else if self.materialize_value_into_x16(*arg, all_insns, 0) {
+        self.emit_str_sp(X16, slot);
+      } else if let Some(reg) = self.alloc_reg(*arg) {
+        self.emit_str_sp(reg, slot);
+      }
+    }
+
+    // Spill before X1 takes the block address: a reload after
+    // the call must restore the value that lived in X1, not the
+    // address.
+    self.emit_caller_save_spill();
+
+    let adr_pos = self.emitter.current_offset();
+
+    self.emitter.emit_adr(X0, 0);
+    self.function_addr_fixups.push((adr_pos, callee));
+    self.emit_add_sp_offset(X1, block);
+    self.emit_extern_bl(match kind {
+      SpawnKind::Green => "_zo_task_spawn_args",
+      SpawnKind::Thread => "_zo_task_spawn_thread_args",
+    });
+    self.emit_caller_save_reload();
+  }
+
   /// Convert the double in `src` to the integer type `to` in
   /// `dst`, truncating toward zero. The result saturates at the
   /// range of `to` and NaN becomes 0. Clobbers X16.
@@ -6984,46 +7060,29 @@ impl<'a> ARM64Gen<'a> {
         args,
         ..
       } => {
-        // Runtime exposes `_zo_task_spawn_N(callee,
-        // arg0, ..., arg(N-1))` for N in 0..=3. Order
-        // at the call site is exact C ABI: X0 =
-        // callee address, X1 = arg0, X2 = arg1,
-        // X3 = arg2. `function_addr_fixups` patches
-        // the ADR emitted for the callee once that
-        // function's final code offset is known.
-        let n_args = args.len().min(3);
+        if args.is_empty() {
+          // ABI: `_zo_task_spawn(callee)`. `function_addr_fixups`
+          // patches the ADR once the callee's final code offset
+          // is known.
+          let adr_pos = self.emitter.current_offset();
 
-        // Args land in X1..X(n). Emit in reverse so a
-        // later arg doesn't clobber an earlier arg's
-        // source register before it's moved.
-        for (i, arg) in args.iter().enumerate().take(3).rev() {
-          let dst_reg = Register::new((i + 1) as u8);
+          self.emitter.emit_adr(X0, 0);
+          self
+            .function_addr_fixups
+            .push((adr_pos, (*callee, *callee_pack)));
 
-          if let Some(src_reg) = self.alloc_reg(*arg)
-            && src_reg != dst_reg
-          {
-            self.emitter.emit_mov_reg(dst_reg, src_reg);
-          }
+          self.emit_extern_call(match kind {
+            SpawnKind::Green => "_zo_task_spawn",
+            SpawnKind::Thread => "_zo_task_spawn_thread",
+          });
+        } else {
+          self.emit_spawn_with_args(SpawnSite {
+            kind: *kind,
+            callee: (*callee, *callee_pack),
+            args,
+            all_insns,
+          });
         }
-
-        // Callee address in X0 — the runtime ABI's
-        // first parameter.
-        let adr_pos = self.emitter.current_offset();
-
-        self.emitter.emit_adr(X0, 0);
-        self
-          .function_addr_fixups
-          .push((adr_pos, (*callee, *callee_pack)));
-
-        let runtime_sym = match (kind, n_args) {
-          (SpawnKind::Thread, _) => "_zo_task_spawn_thread",
-          (SpawnKind::Green, 0) => "_zo_task_spawn",
-          (SpawnKind::Green, 1) => "_zo_task_spawn_1",
-          (SpawnKind::Green, 2) => "_zo_task_spawn_2",
-          _ => "_zo_task_spawn_3",
-        };
-
-        self.emit_extern_call(runtime_sym);
 
         if let Some(dst_reg) = self.alloc_reg(*dst)
           && dst_reg != X0

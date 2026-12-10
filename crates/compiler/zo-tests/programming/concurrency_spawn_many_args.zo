@@ -1,0 +1,79 @@
+-- tests-run-pass: a spawned callee receives every argument. A
+-- green spawn carries more than three integers and mixes floats
+-- with integers. A threaded spawn carries arguments at all. Each
+-- worker prints a sum where every argument sits in its own
+-- decimal position, so a dropped or reordered one shows.
+-- @cmd — zo run concurrency_spawn_many_args.zo
+
+fun five(a: int, b: int, c: int, d: int, e: int) {
+  imu folded: int = a + b * 10 + c * 100 + d * 1000 + e * 10000;
+
+  showln("five {folded}");
+}
+
+fun eight(
+  a: int,
+  b: int,
+  c: int,
+  d: int,
+  e: int,
+  f: int,
+  g: int,
+  h: int,
+) {
+  imu low: int = a + b * 10 + c * 100 + d * 1000;
+  imu high: int = e + f * 10 + g * 100 + h * 1000;
+
+  showln("eight {low} {high}");
+}
+
+fun mixed(count: int, ratio: float, offset: int, scale: float) {
+  imu ints: int = count + offset * 10;
+  imu floats: float = ratio + scale * 10.0;
+
+  showln("mixed {ints} {floats}");
+}
+
+fun one_float(value: float) {
+  showln("one_float {value}");
+}
+
+fun threaded(a: int, b: int, ratio: float) {
+  imu folded: int = a + b * 10;
+
+  showln("threaded {folded} {ratio}");
+}
+
+fun main() {
+  nursery {
+    imu t1: Task<unit> = spawn five(1, 2, 3, 4, 5);
+
+    await t1;
+
+    imu t2: Task<unit> = spawn eight(1, 2, 3, 4, 5, 6, 7, 8);
+
+    await t2;
+
+    imu t3: Task<unit> = spawn mixed(3, 0.5, 4, 0.25);
+
+    await t3;
+
+    imu t4: Task<unit> = spawn one_float(1.5);
+
+    await t4;
+
+    imu t5: Task<unit> = spawn thread threaded(7, 8, 2.5);
+
+    await t5;
+  }
+
+  showln("DONE");
+}
+
+-- EXPECTED OUTPUT:
+-- five 54321
+-- eight 4321 8765
+-- mixed 43 3
+-- one_float 1.5
+-- threaded 87 2.5
+-- DONE

@@ -1,0 +1,45 @@
+-! # how to errors: spawn_too_many_arguments.zo
+-!
+-! @cmd: `zo build spawn_too_many_arguments.zo`
+-!
+-! A spawned function starts on a fresh stack with its arguments
+-! already in the argument registers, and there are eight of them.
+-! A plain call has no such limit: it passes a ninth argument on
+-! the caller's stack. A new task has no caller, so a spawn
+-! carries at most eight arguments.
+
+fun worker(
+  a: int,
+  b: int,
+  c: int,
+  d: int,
+  e: int,
+  f: int,
+  g: int,
+  h: int,
+  i: int,
+) {
+  showln(a + b + c + d + e + f + g + h + i);
+}
+
+fun main() {
+  nursery {
+    -- Mistake: nine integer arguments.
+    spawn worker(1, 2, 3, 4, 5, 6, 7, 8, 9);
+  }
+}
+
+-- EXPECTED OUTPUT:
+-- [E0713] Error • `spawn` passes more arguments than a task can receive
+--     ╭─[ spawn_too_many_arguments.zo:28:5 ]
+--     │
+--  28 │     spawn worker(1, 2, 3, 4, 5, 6, 7, 8, 9);
+--     │     ──┬──
+--     │       ╰──── this spawn
+--     │
+--     │ Help • Group the values in a struct and pass the struct: it counts as one argument
+--     │
+--     │ Note • A spawned function starts with its arguments in the 8 argument
+--     │       registers. A plain call passes the rest on the caller's stack,
+--     │       and a new task has no caller
+-- ────╯

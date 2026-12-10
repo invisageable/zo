@@ -79,6 +79,12 @@ pub struct ExecuteOutput {
 /// `CircularComponent` with the chain.
 const MAX_COMPONENT_DEPTH: usize = 64;
 
+/// Arguments a spawned callee can receive. zo passes parameter
+/// `i` in the `i`-th argument register of its class, and the
+/// runtime replays a spawn's arguments into those eight
+/// positions. Mirrors `zo_runtime::task::SPAWN_REGISTER_ARGS`.
+const SPAWN_REGISTER_ARGS: usize = 8;
+
 /// dyld's prefix for a library that sits next to the executable.
 /// Mirrors `zo_writer_macho::EXECUTABLE_PATH_PREFIX`: a local copy
 /// keeps the executor free of a Mach-O dependency for one string.
@@ -23487,12 +23493,24 @@ impl<'a> Executor<'a> {
       // redirect `Call` → `TaskSpawn` with that kind;
       // `None` means emit the normal `Call`.
       let spawned = match self.pending_spawn {
-        Some((_, rp, kind)) if rp == rparen_idx => Some(kind),
+        Some((spawn_idx, rp, kind)) if rp == rparen_idx => {
+          Some((spawn_idx, kind))
+        }
         _ => None,
       };
 
-      let result_sir = if let Some(kind) = spawned {
+      let result_sir = if let Some((spawn_idx, kind)) = spawned {
         self.pending_spawn = None;
+
+        // A spawned callee starts with its arguments already in
+        // the argument registers. A ninth parameter is read from
+        // the caller's stack frame, and a task has no caller.
+        if arg_sirs.len() > SPAWN_REGISTER_ARGS {
+          self.report(
+            ErrorKind::SpawnTooManyArguments,
+            self.tree.spans[spawn_idx],
+          );
+        }
 
         let task_ty = self.ty_checker.task_type(resolved_ret);
 

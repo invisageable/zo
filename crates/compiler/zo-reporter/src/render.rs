@@ -491,6 +491,9 @@ pub(crate) fn error_message(kind: ErrorKind) -> &'static str {
     ErrorKind::SpawnOutsideNursery => {
       "`spawn` requires an enclosing `nursery { }` scope"
     }
+    ErrorKind::SpawnTooManyArguments => {
+      "`spawn` passes more arguments than a task can receive"
+    }
     ErrorKind::AwaitOnNonTask => "`await` expects a `Task<T>` value",
     ErrorKind::ChannelCapacityNotLiteral => {
       "`channel(N)` capacity must be an integer literal"
@@ -654,6 +657,7 @@ fn error_label(kind: ErrorKind) -> &'static str {
 
     // Structured-concurrency errors.
     ErrorKind::SpawnOutsideNursery => "no enclosing `nursery` for this spawn",
+    ErrorKind::SpawnTooManyArguments => "this spawn",
     ErrorKind::AwaitOnNonTask => "this is not a `Task<T>`",
     ErrorKind::ChannelCapacityNotLiteral => "expected an integer literal here",
     ErrorKind::CapturingClosureAsFnPointer => {
@@ -807,6 +811,9 @@ fn error_help(kind: ErrorKind) -> Option<&'static str> {
     ErrorKind::SpawnOutsideNursery => Some(
       "Wrap the call in `nursery { spawn ... }` so the task's lifetime is bound to a parent scope",
     ),
+    ErrorKind::SpawnTooManyArguments => Some(
+      "Group the values in a struct and pass the struct: it counts as one argument",
+    ),
     ErrorKind::AwaitOnNonTask => Some(
       "`await` only unwraps values produced by `spawn`. Check that the awaited expression returns a task handle",
     ),
@@ -891,6 +898,9 @@ pub(crate) fn error_note(kind: ErrorKind) -> Option<&'static str> {
     // Structured-concurrency notes.
     ErrorKind::SpawnOutsideNursery => Some(
       "Per zo's structured-concurrency model, every spawned task\nmust have a lexical parent nursery. Orphan spawns are rejected\nat compile time.",
+    ),
+    ErrorKind::SpawnTooManyArguments => Some(
+      "A spawned function starts with its arguments in the 8 argument\nregisters. A plain call passes the rest on the caller's stack,\nand a new task has no caller",
     ),
 
     _ => None,

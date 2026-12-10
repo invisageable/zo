@@ -424,7 +424,10 @@ pub enum ErrorKind {
   // of the enum to preserve the numeric error codes of
   // variants above.
   SpawnOutsideNursery, // `spawn` without enclosing `nursery { }`
-  AwaitOnNonTask,      // `await expr` where expr is not `Ty::Task(_)`
+  // A `spawn` passes more arguments of one register class than
+  // the eight a task starts with.
+  SpawnTooManyArguments,
+  AwaitOnNonTask, // `await expr` where expr is not `Ty::Task(_)`
   ChannelCapacityNotLiteral, // `channel(N)` with non-literal N
   // A capturing closure cannot become a bare function
   // pointer — the runtime ABI carries no environment, so

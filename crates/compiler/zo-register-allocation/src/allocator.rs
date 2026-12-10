@@ -1,6 +1,6 @@
 use crate::{
   ALLOCATABLE_FP, ALLOCATABLE_GP, EmitTiming, FnKey, FunctionInfo, RegAlloc,
-  RegisterClass, SpillKind, SpillOp, flat_struct_slots_of,
+  RegisterClass, SPAWN_ARGS_SLOTS, SpillKind, SpillOp, flat_struct_slots_of,
 };
 
 use zo_interner::{Interner, Symbol};
@@ -698,6 +698,11 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
       // One scratch slot per capture holds each across the call.
       Insn::MakeClosure { captures, .. } => {
         struct_slots += captures.len() as u32;
+      }
+      // A spawn with arguments stages them in a block the
+      // runtime copies: one slot per parameter position.
+      Insn::TaskSpawn { args, .. } if !args.is_empty() => {
+        struct_slots += SPAWN_ARGS_SLOTS;
       }
       // IO ext functions need extra stack slots for
       // syscall buffers and Result construction.

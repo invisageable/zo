@@ -24,6 +24,11 @@ pub use zo_liveness::{compute_value_ids, visit_uses};
 /// the other's call sites.
 pub type FnKey = (Symbol, Option<Symbol>);
 
+/// Frame slots one `spawn` with arguments reserves: the argument
+/// block the runtime copies, with one slot per parameter
+/// position. Mirrors `zo_runtime::task::SPAWN_REGISTER_ARGS`.
+pub const SPAWN_ARGS_SLOTS: u32 = 8;
+
 /// Slots reserved per IO Result frame
 /// (`Result tag + heap ptr + scratch`).
 pub const IO_RESULT_FRAME_SLOTS: u32 = 3;

@@ -115,13 +115,11 @@ pub struct ZoTask {
   /// supervisor already holds a `*mut ZoTask` handle
   /// and writes through it directly; no Arc overhead.
   pub cancelled: AtomicBool,
-  /// Arguments stashed by `zo_task_spawn_N` and
-  /// replayed into `X0..X(N-1)` by the matching
-  /// `task_shim_N` before jumping to the user
-  /// callee. `0` for the zero-arg spawn. Green-only.
-  user_arg0: u64,
-  user_arg1: u64,
-  user_arg2: u64,
+  /// The callee's register arguments, by parameter position.
+  /// `zo_task_spawn_N` fills the first `N`; `zo_task_spawn_args`
+  /// fills all eight. The matching shim replays them before
+  /// jumping to the user callee. Green-only.
+  user_args: SpawnArgs,
   /// Return value captured by the task shim when the
   /// user callee completes normally. Read back by
   /// `zo_task_await` and returned through X0. For
@@ -134,6 +132,69 @@ pub struct ZoTask {
   /// owns a pthread running the user callee; `None`
   /// for the common green-task case.
   threaded: Option<Box<ThreadedData>>,
+}
+
+/// Number of arguments the C ABI passes in general-purpose
+/// registers, and again in floating-point registers.
+pub const SPAWN_REGISTER_ARGS: usize = 8;
+
+/// The register arguments of a spawned callee, indexed by
+/// parameter position. zo passes parameter `i` in `X_i` when it
+/// is integer-class and in `D_i` when it is a float, so one slot
+/// per position covers both: the shim loads slot `i` into `X_i`
+/// and, reinterpreted as a double, into `D_i`, and the callee
+/// reads the one its type selects.
+///
+/// Generated code fills one on its stack and passes its address
+/// to [`zo_task_spawn_args`] or [`zo_task_spawn_thread_args`],
+/// which copy it before they return. A slot past the callee's
+/// last parameter may hold anything.
+#[repr(transparent)]
+#[derive(Clone, Copy, Default)]
+pub struct SpawnArgs(pub [u64; SPAWN_REGISTER_ARGS]);
+
+impl SpawnArgs {
+  /// Call the function at `entry_addr` with every argument
+  /// register loaded from `self`, and return what it leaves in
+  /// the integer return register.
+  ///
+  /// # Safety
+  ///
+  /// `entry_addr` must be the address of a live zo function that
+  /// takes at most eight parameters.
+  unsafe fn call(&self, entry_addr: u64) -> u64 {
+    type Entry = extern "C-unwind" fn(
+      u64,
+      u64,
+      u64,
+      u64,
+      u64,
+      u64,
+      u64,
+      u64,
+      f64,
+      f64,
+      f64,
+      f64,
+      f64,
+      f64,
+      f64,
+      f64,
+    ) -> u64;
+
+    // SAFETY: caller contract. Passing more register arguments
+    // than the callee declares is sound under the C ABI: the
+    // callee never reads them, and they are caller-saved.
+    let entry = unsafe {
+      std::mem::transmute::<*const (), Entry>(entry_addr as *const ())
+    };
+    let [g0, g1, g2, g3, g4, g5, g6, g7] = self.0;
+    let [f0, f1, f2, f3, f4, f5, f6, f7] = self.0.map(f64::from_bits);
+
+    entry(
+      g0, g1, g2, g3, g4, g5, g6, g7, f0, f1, f2, f3, f4, f5, f6, f7,
+    )
+  }
 }
 
 /// Extra state for a threaded task. The `join` handle
@@ -209,9 +270,7 @@ impl ZoTask {
       user_entry_addr: user_entry as *const () as u64,
       waiters: Vec::new(),
       cancelled: AtomicBool::new(false),
-      user_arg0: 0,
-      user_arg1: 0,
-      user_arg2: 0,
+      user_args: SpawnArgs::default(),
       ret_value: 0,
       threaded: None,
     });
@@ -247,9 +306,7 @@ impl ZoTask {
       user_entry_addr: user_entry as *const () as u64,
       waiters: Vec::new(),
       cancelled: AtomicBool::new(false),
-      user_arg0: arg0,
-      user_arg1: 0,
-      user_arg2: 0,
+      user_args: SpawnArgs([arg0, 0, 0, 0, 0, 0, 0, 0]),
       ret_value: 0,
       threaded: None,
     });
@@ -280,9 +337,7 @@ impl ZoTask {
       user_entry_addr: user_entry as *const () as u64,
       waiters: Vec::new(),
       cancelled: AtomicBool::new(false),
-      user_arg0: arg0,
-      user_arg1: arg1,
-      user_arg2: 0,
+      user_args: SpawnArgs([arg0, arg1, 0, 0, 0, 0, 0, 0]),
       ret_value: 0,
       threaded: None,
     });
@@ -292,6 +347,35 @@ impl ZoTask {
     let task_addr = &mut *task as *mut ZoTask as u64;
 
     task.ctx.bootstrap(stack_top, task_shim_2, task_addr);
+
+    task
+  }
+
+  /// Variant for a callee that takes its arguments from the full
+  /// register set — the bootstrapped context enters
+  /// [`task_shim_args`], which replays `args`.
+  fn new_green_args(user_entry_addr: u64, args: SpawnArgs) -> Box<Self> {
+    let stack = TaskStack::reserve();
+    let stack_top = stack.top();
+
+    let mut task = Box::new(Self {
+      ctx: Context::zeroed(),
+      state: TaskState::Ready,
+      outcome: TaskOutcome::Running,
+      _stack: Some(stack),
+      user_entry_addr,
+      waiters: Vec::new(),
+      cancelled: AtomicBool::new(false),
+      user_args: args,
+      ret_value: 0,
+      threaded: None,
+    });
+
+    register_task_stack(&task);
+
+    let task_addr = &mut *task as *mut ZoTask as u64;
+
+    task.ctx.bootstrap(stack_top, task_shim_args, task_addr);
 
     task
   }
@@ -314,9 +398,7 @@ impl ZoTask {
       user_entry_addr: user_entry as *const () as u64,
       waiters: Vec::new(),
       cancelled: AtomicBool::new(false),
-      user_arg0: arg0,
-      user_arg1: arg1,
-      user_arg2: arg2,
+      user_args: SpawnArgs([arg0, arg1, arg2, 0, 0, 0, 0, 0]),
       ret_value: 0,
       threaded: None,
     });
@@ -344,9 +426,7 @@ impl ZoTask {
       user_entry_addr: 0,
       waiters: Vec::new(),
       cancelled: AtomicBool::new(false),
-      user_arg0: 0,
-      user_arg1: 0,
-      user_arg2: 0,
+      user_args: SpawnArgs::default(),
       ret_value: 0,
       threaded: Some(Box::new(ThreadedData {
         join: Mutex::new(None),
@@ -448,8 +528,8 @@ extern "C-unwind" fn task_shim_1(task_addr: u64) {
   let task = task_addr as *mut ZoTask;
   // SAFETY: `task_addr` carries a live `*mut ZoTask` —
   // the box outlives this shim's call frame.
-  let (user_entry_addr, arg0) =
-    unsafe { ((*task).user_entry_addr, (*task).user_arg0) };
+  let (user_entry_addr, [arg0, ..]) =
+    unsafe { ((*task).user_entry_addr, (*task).user_args.0) };
 
   // SAFETY: `user_entry_addr` was built from a valid
   // `extern "C-unwind" fn(u64)` pointer; the arm64 ABI
@@ -481,13 +561,8 @@ extern "C-unwind" fn task_shim_1(task_addr: u64) {
 /// 2-arg shim — same pattern as `task_shim_1`.
 extern "C-unwind" fn task_shim_2(task_addr: u64) {
   let task = task_addr as *mut ZoTask;
-  let (user_entry_addr, arg0, arg1) = unsafe {
-    (
-      (*task).user_entry_addr,
-      (*task).user_arg0,
-      (*task).user_arg1,
-    )
-  };
+  let (user_entry_addr, [arg0, arg1, ..]) =
+    unsafe { ((*task).user_entry_addr, (*task).user_args.0) };
 
   let user_entry: extern "C-unwind" fn(u64, u64) -> u64 = unsafe {
     std::mem::transmute::<*const (), extern "C-unwind" fn(u64, u64) -> u64>(
@@ -515,14 +590,8 @@ extern "C-unwind" fn task_shim_2(task_addr: u64) {
 /// 3-arg shim — same pattern as `task_shim_1`.
 extern "C-unwind" fn task_shim_3(task_addr: u64) {
   let task = task_addr as *mut ZoTask;
-  let (user_entry_addr, arg0, arg1, arg2) = unsafe {
-    (
-      (*task).user_entry_addr,
-      (*task).user_arg0,
-      (*task).user_arg1,
-      (*task).user_arg2,
-    )
-  };
+  let (user_entry_addr, [arg0, arg1, arg2, ..]) =
+    unsafe { ((*task).user_entry_addr, (*task).user_args.0) };
 
   let user_entry: extern "C-unwind" fn(u64, u64, u64) -> u64 = unsafe {
     std::mem::transmute::<*const (), extern "C-unwind" fn(u64, u64, u64) -> u64>(
@@ -531,6 +600,37 @@ extern "C-unwind" fn task_shim_3(task_addr: u64) {
   };
 
   let result = catch_unwind(AssertUnwindSafe(|| user_entry(arg0, arg1, arg2)));
+
+  unsafe {
+    match result {
+      Ok(v) => {
+        (*task).ret_value = v;
+        (*task).outcome = TaskOutcome::Completed;
+      }
+      Err(_) => {
+        (*task).outcome = TaskOutcome::Panicked;
+      }
+    }
+  }
+
+  exit_current();
+}
+
+/// Full-register shim — reads `user_entry_addr` and `user_args`
+/// from the task and calls the callee with every argument
+/// register loaded, under `catch_unwind`.
+extern "C-unwind" fn task_shim_args(task_addr: u64) {
+  let task = task_addr as *mut ZoTask;
+  // SAFETY: `task_addr` carries a live `*mut ZoTask` — the box
+  // outlives this shim's call frame.
+  let (user_entry_addr, args) =
+    unsafe { ((*task).user_entry_addr, (*task).user_args) };
+
+  // SAFETY: `user_entry_addr` is the callee address generated
+  // code passed to `zo_task_spawn_args`, whose contract bounds
+  // the callee's parameters.
+  let result =
+    catch_unwind(AssertUnwindSafe(|| unsafe { args.call(user_entry_addr) }));
 
   unsafe {
     match result {
@@ -707,6 +807,59 @@ pub unsafe fn spawn_thread(user_entry: extern "C-unwind" fn()) -> *mut ZoTask {
 
     *outcome.lock().expect("zo-task threaded outcome poisoned") = match result {
       Ok(()) => TaskOutcome::Completed,
+      Err(_) => TaskOutcome::Panicked,
+    };
+  });
+
+  *threaded
+    .join
+    .lock()
+    .expect("zo-task threaded join poisoned") = Some(join);
+
+  task
+}
+
+/// Spawn a green task whose callee takes its arguments from the
+/// full register set. See [`SpawnArgs`].
+///
+/// # Safety
+///
+/// `user_entry_addr` must satisfy the contract of
+/// [`SpawnArgs::call`].
+pub unsafe fn spawn_args(user_entry_addr: u64, args: SpawnArgs) -> *mut ZoTask {
+  let task = Box::into_raw(ZoTask::new_green_args(user_entry_addr, args));
+
+  scheduler::with(|s| s.enqueue(task));
+
+  task
+}
+
+/// Spawn a threaded task whose callee takes its arguments from
+/// the full register set. The OS thread owns a copy of `args`.
+///
+/// # Safety
+///
+/// `user_entry_addr` must satisfy the contract of
+/// [`SpawnArgs::call`].
+pub unsafe fn spawn_thread_args(
+  user_entry_addr: u64,
+  args: SpawnArgs,
+) -> *mut ZoTask {
+  let task = Box::into_raw(ZoTask::new_threaded_shell());
+
+  // SAFETY: `task` was just Box::into_raw'd, pointer is valid
+  // until the await consumes it; `threaded` is Some by
+  // construction of `new_threaded_shell`.
+  let threaded = unsafe { (*task).threaded.as_ref().unwrap() };
+  let outcome = Arc::clone(&threaded.outcome);
+
+  let join = thread::spawn(move || {
+    // SAFETY: caller contract on `user_entry_addr`.
+    let result =
+      catch_unwind(AssertUnwindSafe(|| unsafe { args.call(user_entry_addr) }));
+
+    *outcome.lock().expect("zo-task threaded outcome poisoned") = match result {
+      Ok(_) => TaskOutcome::Completed,
       Err(_) => TaskOutcome::Panicked,
     };
   });
@@ -921,6 +1074,37 @@ pub unsafe extern "C-unwind" fn zo_task_spawn_thread(
   callee: extern "C-unwind" fn(),
 ) -> *mut ZoTask {
   unsafe { spawn_thread(callee) }
+}
+
+/// Spawn a green task and pass it the arguments in `args`.
+/// Generated code uses this entry for every `spawn` that carries
+/// arguments.
+///
+/// # Safety
+///
+/// `callee` must be a live zo function that takes at most eight
+/// parameters. `args` must point to a readable [`SpawnArgs`]; it
+/// is copied before this function returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn zo_task_spawn_args(
+  callee: *const (),
+  args: *const SpawnArgs,
+) -> *mut ZoTask {
+  unsafe { spawn_args(callee as u64, *args) }
+}
+
+/// Spawn an OS-thread-backed task (`spawn thread f(a, b)` in
+/// source) and pass it the arguments in `args`.
+///
+/// # Safety
+///
+/// Same contract as [`zo_task_spawn_args`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn zo_task_spawn_thread_args(
+  callee: *const (),
+  args: *const SpawnArgs,
+) -> *mut ZoTask {
+  unsafe { spawn_thread_args(callee as u64, *args) }
 }
 
 /// Await a task. Blocks the caller until the task
@@ -1144,6 +1328,85 @@ mod tests {
     }
 
     assert_eq!(DEPTH_REACHED.load(Ordering::SeqCst), 1000);
+  }
+
+  // ===== full-register-argument spawn tests =====
+
+  use std::sync::atomic::AtomicU64;
+
+  static GREEN_ARGS_SEEN: AtomicU64 = AtomicU64::new(0);
+  static THREAD_ARGS_SEEN: AtomicU64 = AtomicU64::new(0);
+
+  /// Folds three integers and one float into a value where every
+  /// argument sits in its own decimal position, so a dropped or
+  /// reordered argument changes the result.
+  fn fold_args(ints: [u64; 3], float: f64) -> u64 {
+    let [a, b, c] = ints;
+
+    a + b * 10 + c * 100 + (float as u64) * 1_000
+  }
+
+  /// A callee with the layout zo gives `(int, int, float, int)`:
+  /// X0, X1, D2, X3. The C ABI numbers integer and float
+  /// registers on their own, so `_x2` stands in for the unused
+  /// X2 and `_d0`, `_d1` for the unused D0 and D1.
+  extern "C-unwind" fn record_green_args(
+    a: u64,
+    b: u64,
+    _x2: u64,
+    c: u64,
+    _d0: f64,
+    _d1: f64,
+    x: f64,
+  ) {
+    GREEN_ARGS_SEEN.store(fold_args([a, b, c], x), Ordering::SeqCst);
+  }
+
+  /// Same layout as [`record_green_args`], for the threaded test.
+  extern "C-unwind" fn record_thread_args(
+    a: u64,
+    b: u64,
+    _x2: u64,
+    c: u64,
+    _d0: f64,
+    _d1: f64,
+    x: f64,
+  ) {
+    THREAD_ARGS_SEEN.store(fold_args([a, b, c], x), Ordering::SeqCst);
+  }
+
+  /// Arguments for `(int, int, float, int)`, by position.
+  fn two_ints_a_float_an_int() -> SpawnArgs {
+    SpawnArgs([1, 2, 4.0_f64.to_bits(), 3, 0, 0, 0, 0])
+  }
+
+  #[test]
+  fn green_spawn_passes_every_register_argument() {
+    let args = two_ints_a_float_an_int();
+
+    unsafe {
+      let task = zo_task_spawn_args(record_green_args as *const (), &args);
+
+      zo_task_await(task);
+    }
+
+    assert_eq!(GREEN_ARGS_SEEN.load(Ordering::SeqCst), 4_321);
+  }
+
+  #[test]
+  fn threaded_spawn_passes_every_register_argument() {
+    let args = two_ints_a_float_an_int();
+
+    unsafe {
+      let task =
+        zo_task_spawn_thread_args(record_thread_args as *const (), &args);
+
+      assert!((*task).is_threaded());
+
+      zo_task_await(task);
+    }
+
+    assert_eq!(THREAD_ARGS_SEEN.load(Ordering::SeqCst), 4_321);
   }
 
   // ===== threaded-spawn tests =====

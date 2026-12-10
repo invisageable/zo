@@ -27,7 +27,10 @@
 
 use zo_runtime::scheduler;
 use zo_runtime::stack::TaskStack;
-use zo_runtime::task::{ZoTask, zo_task_await, zo_task_spawn};
+use zo_runtime::task::{
+  SpawnArgs, ZoTask, zo_task_await, zo_task_spawn, zo_task_spawn_1,
+  zo_task_spawn_args,
+};
 
 use criterion::{Criterion, criterion_group, criterion_main};
 
@@ -164,12 +167,52 @@ fn bench_spawn_to_entry_latency(c: &mut Criterion) {
   group.finish();
 }
 
+// ===== 5. spawn + await with one argument =====
+//
+// Generated code uses the block entry for every spawn with
+// arguments. This pair measures what copying the eight-slot
+// `SpawnArgs` costs against the fixed one-argument entry.
+
+extern "C-unwind" fn one_arg_entry(value: u64) {
+  black_box(value);
+}
+
+fn bench_spawn_one_arg(c: &mut Criterion) {
+  let mut group = c.benchmark_group("spawn_await_one_arg");
+
+  group.bench_function("fixed_entry", |b| {
+    scheduler::reset_for_test();
+
+    b.iter(|| unsafe {
+      let task = zo_task_spawn_1(one_arg_entry, black_box(7));
+
+      zo_task_await(task);
+    });
+  });
+
+  group.bench_function("block_entry", |b| {
+    scheduler::reset_for_test();
+
+    let args = SpawnArgs([7, 0, 0, 0, 0, 0, 0, 0]);
+
+    b.iter(|| unsafe {
+      let task =
+        zo_task_spawn_args(one_arg_entry as *const (), black_box(&args));
+
+      zo_task_await(task);
+    });
+  });
+
+  group.finish();
+}
+
 criterion_group!(
   benches,
   bench_task_stack_reserve_commit,
   bench_zotask_construct_drop,
   bench_ctxsw_roundtrip,
   bench_spawn_to_entry_latency,
+  bench_spawn_one_arg,
 );
 
 criterion_main!(benches);
