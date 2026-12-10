@@ -3,7 +3,7 @@
 //! in any opcode, REX prefix, or ModRM byte fails loudly here
 //! rather than downstream in codegen.
 
-use crate::{COND_NE, R8, RAX, RCX, RBP, X64Emitter};
+use crate::{COND_NE, R8, RAX, RBP, RCX, X64Emitter};
 
 #[test]
 fn ret_is_single_byte_c3() {

@@ -14,6 +14,7 @@ zo-codegen-arm = { workspace = true }
 zo-codegen-backend = { workspace = true }
 zo-codegen-clif = { workspace = true }
 zo-codegen-web = { workspace = true }
+zo-codegen-x86 = { workspace = true }
 zo-error = { workspace = true }
 zo-interner = { workspace = true }
 zo-module-resolver = { workspace = true }
