@@ -157,17 +157,18 @@ fn main() {
     println!("mode: --all (windowed programs will launch)");
   }
 
-  let tmp =
-    env::temp_dir().join(format!("zo-test-runner-{}", std::process::id()));
-
-  fs::create_dir_all(&tmp).expect("failed to create temp dir");
+  let tmp_dir = tempfile::Builder::new()
+    .prefix("zo-test-runner-")
+    .tempdir()
+    .expect("failed to create temp dir");
+  let tmp = tmp_dir.path();
 
   let start = Instant::now();
   let mut results = Vec::new();
 
   let ctx = RunnerCtx {
     zo: &zo,
-    tmp: &tmp,
+    tmp,
     filter,
     target,
     run_all,
@@ -333,11 +334,11 @@ fn main() {
     let fail_dir = usecases_dir.join("fail");
 
     if pass_dir.exists() {
-      run_projects(&pass_dir, &zo, &tmp, filter, target, &mut results);
+      run_projects(&pass_dir, &zo, tmp, filter, target, &mut results);
     }
 
     if fail_dir.exists() {
-      run_projects_fail(&fail_dir, &zo, &tmp, filter, target, &mut results);
+      run_projects_fail(&fail_dir, &zo, tmp, filter, target, &mut results);
     }
 
     // build/ — windowed multi-file projects (#render): build
@@ -349,8 +350,9 @@ fn main() {
     }
   }
 
-  // Cleanup.
-  let _ = fs::remove_dir_all(&tmp);
+  // The summary below ends in `process::exit`, which skips
+  // destructors.
+  drop(tmp_dir);
 
   // Summary.
   let elapsed = start.elapsed();

@@ -32,3 +32,4 @@ zo-value = { workspace = true }
 clap = { workspace = true }
 notify-debouncer-mini = { workspace = true }
 num_cpus = { workspace = true }
+tempfile = { workspace = true }

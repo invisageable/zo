@@ -59,7 +59,8 @@ impl Build {
 
   /// A compiler carrying this command's search paths and diagnostics settings.
   fn configured_compiler(&self, source: &Path) -> Compiler {
-    let mut compiler = Compiler::with_search_paths(cmd::search_paths(source));
+    let mut compiler =
+      Compiler::with_search_paths(cmd::search_paths(source, self.args.quiet));
 
     compiler.configure_diagnostics(DiagnosticsConfig {
       format: self.args.format.into(),
@@ -133,15 +134,12 @@ pub(crate) fn bundle_webview_app(
     file_table,
   };
 
-  let staging = std::env::temp_dir()
-    .join(format!("zo_build_webview_{}", std::process::id()));
-  let binary = staging.join(name);
-
-  let _ = std::fs::create_dir_all(&staging);
+  let staging = cmd::private_temp_dir("zo_build_webview_");
+  let binary = staging.path().join(name);
 
   compiler.compile_analyzed(&analyzed, args.target.into(), &binary)?;
 
-  let runtime_dylib = staging.join("deps").join("libzo_runtime.dylib");
+  let runtime_dylib = staging.path().join("deps").join("libzo_runtime.dylib");
   let bundle_id = zo_bundler::bundle_id(name);
 
   let spec = macos::BundleSpec {
@@ -153,13 +151,17 @@ pub(crate) fn bundle_webview_app(
     assets: &assets,
   };
 
-  if let Err(error) = macos::bundle(&spec) {
+  let bundled = macos::bundle(&spec);
+
+  // `process::exit` below skips destructors, so remove the staging
+  // directory before the result is inspected.
+  drop(staging);
+
+  if let Err(error) = bundled {
     eprintln!("Error bundling webview app: {error}");
 
     std::process::exit(crate::constants::EXIT_CODE_BUNDLE);
   }
-
-  let _ = std::fs::remove_dir_all(&staging);
 
   Ok(app)
 }

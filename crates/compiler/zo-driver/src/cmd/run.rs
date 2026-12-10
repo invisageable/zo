@@ -1,7 +1,8 @@
 use crate::args;
+use crate::cmd;
 use crate::cmd::Handle;
 use crate::cmd::build::bundle_webview_app;
-use crate::constants::{EXIT_CODE_ERROR, EXIT_CODE_USAGE};
+use crate::constants::{EXIT_CODE_ERROR, EXIT_CODE_IO, EXIT_CODE_USAGE};
 
 use zo_bundler::ios::simulator::Simulator;
 use zo_compiler::{Analyzed, Compiler};
@@ -29,7 +30,7 @@ impl Run {
 
     let input_path = &self.args.files[0];
     let source = crate::cmd::read_source(input_path);
-    let search_paths = crate::cmd::search_paths(input_path);
+    let search_paths = cmd::search_paths(input_path, self.args.quiet);
 
     let mut compiler = Compiler::with_search_paths(search_paths);
     compiler.configure_diagnostics(zo_compiler::DiagnosticsConfig {
@@ -79,12 +80,8 @@ impl Run {
     // dyld-stuck zombie) still holds it open — wedging the new run in
     // `dyld3::MachOFile::compatibleSlice` indefinitely. A fresh
     // subdirectory per run sidesteps the whole class.
-    let run_dir =
-      std::env::temp_dir().join(format!("zo_run_{}", std::process::id()));
-
-    let _ = std::fs::create_dir_all(&run_dir);
-
-    let temp_path = run_dir.join("a.out");
+    let run_dir = cmd::private_temp_dir("zo_run_");
+    let temp_path = run_dir.path().join("a.out");
 
     compiler.compile_analyzed(
       &analyzed,
@@ -110,7 +107,9 @@ impl Run {
 
     let status = cmd.status();
 
-    let _ = std::fs::remove_dir_all(&run_dir);
+    // `process::exit` below skips destructors, so remove the
+    // directory before the status is inspected.
+    drop(run_dir);
 
     match status {
       Ok(s) if !s.success() => {
@@ -176,12 +175,8 @@ impl Run {
 
     // Build the `.app` into a per-run directory so its path is stable
     // and isolated from concurrent runs.
-    let out_dir =
-      std::env::temp_dir().join(format!("zo_run_ios_{}", std::process::id()));
-
-    let _ = std::fs::create_dir_all(&out_dir);
-
-    let output_path = out_dir.join(name);
+    let out_dir = cmd::private_temp_dir("zo_run_ios_");
+    let output_path = out_dir.path().join(name);
 
     compiler.compile_analyzed(
       analyzed,
@@ -200,7 +195,13 @@ impl Run {
       );
     }
 
-    if let Err(error) = simulator.launch(&app, &bundle_id) {
+    let launched = simulator.launch(&app, &bundle_id);
+
+    // The Simulator copied the `.app` into the device at install, so
+    // the build directory is done. Remove it before any exit below.
+    drop(out_dir);
+
+    if let Err(error) = launched {
       eprintln!("Error launching Simulator: {error}");
 
       std::process::exit(EXIT_CODE_ERROR);
@@ -219,16 +220,25 @@ impl Run {
   ) -> Result<(), Error> {
     // Build into a per-run `public/` dir so its path is stable and
     // isolated from concurrent runs.
-    let public = std::env::temp_dir()
-      .join(format!("zo_run_web_{}", std::process::id()))
-      .join("public");
+    let run_dir = cmd::private_temp_dir("zo_run_web_");
+    let public = run_dir.path().join("public");
 
-    let _ = std::fs::create_dir_all(&public);
+    if let Err(error) = std::fs::create_dir(&public) {
+      eprintln!("Error creating {}: {error}", public.display());
+
+      std::process::exit(EXIT_CODE_IO);
+    }
 
     compiler.compile_analyzed(analyzed, self.args.target.into(), &public)?;
 
     let server = Server::new(&public).with_quiet(self.args.quiet.into());
-    if let Err(error) = server.serve() {
+    let served = server.serve();
+
+    // Reached only when the server fails: Ctrl-C ends the process
+    // inside `serve`, and the directory then stays behind.
+    drop(run_dir);
+
+    if let Err(error) = served {
       eprintln!("Error serving web bundle: {error}");
 
       std::process::exit(EXIT_CODE_ERROR);

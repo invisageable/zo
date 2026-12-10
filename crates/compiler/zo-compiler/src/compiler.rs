@@ -1496,7 +1496,7 @@ impl Compiler {
     // serializes the cascade it just ran as the distribution
     // artifact. Guarded to a pure state — user loads would leak
     // into the blob.
-    if std::env::var_os(crate::preload_blob::WRITE_BLOB_ENV).is_some() {
+    if crate::preload_blob::capture_requested() {
       if user_top_loads.is_empty() {
         ctx.write_preload_blob(&session, &preload_exported, &module_paths);
       } else {

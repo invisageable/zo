@@ -50,10 +50,19 @@ pub(crate) fn handle_with_watch(
 /// Build search paths for module resolution: ZO_CORE_PATH
 /// env, installed/dev system-pack layout (`core` + `provider`),
 /// and the input file's parent directory.
-pub(crate) fn search_paths(input: &Path) -> Vec<PathBuf> {
+///
+/// `ZO_CORE_PATH` replaces the whole standard library, prelude
+/// included, and an environment variable can be set by something
+/// other than the person at the keyboard. Unless `quiet`, the
+/// override is announced so it never applies unseen.
+pub(crate) fn search_paths(input: &Path, quiet: bool) -> Vec<PathBuf> {
   let mut paths = Vec::new();
 
   if let Ok(core_path) = env::var("ZO_CORE_PATH") {
+    if !quiet {
+      eprintln!("zo: standard library overridden by ZO_CORE_PATH={core_path}");
+    }
+
     paths.push(PathBuf::from(core_path));
   } else {
     paths.extend(zo_host_paths::existing_lib_dirs(
@@ -80,6 +89,22 @@ pub(crate) fn read_source(path: &Path) -> String {
     Ok(c) => c,
     Err(error) => {
       eprintln!("Error reading file {}: {error}", path.display());
+
+      process::exit(EXIT_CODE_IO);
+    }
+  }
+}
+
+/// Creates a fresh directory under the system temp directory,
+/// exiting on error. The name carries a random suffix and only the
+/// current user can enter it, so no other local user can guess the
+/// path or plant files in it before the compiler writes and runs a
+/// binary there. The directory is removed when the handle drops.
+pub(crate) fn private_temp_dir(prefix: &str) -> tempfile::TempDir {
+  match tempfile::Builder::new().prefix(prefix).tempdir() {
+    Ok(dir) => dir,
+    Err(error) => {
+      eprintln!("Error: cannot create a temporary directory: {error}");
 
       process::exit(EXIT_CODE_IO);
     }

@@ -32,7 +32,16 @@ const BLOB_FILE: &str = "preload.blob";
 
 /// Capture gate: when set, the compile of a load-free program
 /// writes the blob after its cascade instead of loading one.
-pub(crate) const WRITE_BLOB_ENV: &str = "ZO_WRITE_PRELOAD_BLOB";
+const WRITE_BLOB_ENV: &str = "ZO_WRITE_PRELOAD_BLOB";
+
+/// `true` when this compile captures the blob. Only a development
+/// build honours the gate. An environment variable is ambient: a
+/// project can set one through a shell hook, and an installed
+/// compiler that obeyed it would rewrite the artifact every later
+/// compile loads.
+pub(crate) fn capture_requested() -> bool {
+  cfg!(debug_assertions) && std::env::var_os(WRITE_BLOB_ENV).is_some()
+}
 
 /// Escape hatch: when set, loading is skipped and the live
 /// cascade always runs (testing / bisection).
@@ -161,9 +170,7 @@ pub(crate) fn core_digest() -> Option<u64> {
 /// means the caller runs the live cascade instead. The loaded
 /// interner arrives rehydrated.
 pub(crate) fn load() -> Option<PreloadBlob> {
-  if std::env::var_os(NO_BLOB_ENV).is_some()
-    || std::env::var_os(WRITE_BLOB_ENV).is_some()
-  {
+  if std::env::var_os(NO_BLOB_ENV).is_some() || capture_requested() {
     return None;
   }
 

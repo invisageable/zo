@@ -23,7 +23,7 @@ impl Test {
       .collect();
 
     let first_path = &source_files[0].0;
-    let search_paths = cmd::search_paths(first_path);
+    let search_paths = cmd::search_paths(first_path, self.args.quiet);
     let mut compiler = Compiler::with_search_paths(search_paths);
 
     compiler.configure_diagnostics(DiagnosticsConfig {
@@ -36,12 +36,8 @@ impl Test {
 
     compiler.set_test_mode(true);
 
-    let temp_dir =
-      std::env::temp_dir().join(format!("zo_test_{}", std::process::id()));
-
-    std::fs::create_dir_all(&temp_dir).ok();
-
-    let binary_path = temp_dir.join("test_binary");
+    let temp_dir = cmd::private_temp_dir("zo_test_");
+    let binary_path = temp_dir.path().join("test_binary");
 
     compiler.compile_test(
       &source_files,
@@ -61,7 +57,7 @@ impl Test {
       .stderr(std::process::Stdio::inherit())
       .status();
 
-    let _ = std::fs::remove_dir_all(&temp_dir);
+    drop(temp_dir);
 
     match status {
       Ok(exit) if exit.success() => Ok(()),
