@@ -23,6 +23,7 @@ fn empty_result(n: usize) -> RegAlloc {
     function_info: HashMap::default(),
     struct_return_fns: HashMap::default(),
     enum_payload_struct_fields: HashMap::default(),
+    stack_operands: HashMap::default(),
   }
 }
 
@@ -610,4 +611,177 @@ fn inlined_early_return_loop_no_clobber() {
     const_reg, increment_reg,
     "pre-loop %15 clobbered by the in-loop increment load",
   );
+}
+
+/// Runs the allocator over one function's instructions.
+fn allocate(insns: &[Insn], num_values: u32, interner: &Interner) -> RegAlloc {
+  let value_ids = compute_value_ids(insns);
+  let n = insns.len();
+  let mut result = empty_result(n);
+
+  result.value_ids = value_ids.clone();
+
+  let struct_return_fns = HashMap::default();
+  let vec_elem_tys = std::collections::HashMap::new();
+
+  let ctx = AllocCtx {
+    insns,
+    start: 0,
+    end: n,
+    value_ids: &value_ids,
+    num_values,
+    interner,
+    struct_return_fns: &struct_return_fns,
+    vec_elem_tys: &vec_elem_tys,
+    type_view: None,
+  };
+
+  allocate_function(&ctx, &mut result);
+
+  result
+}
+
+/// Every operand of a call has exactly one place: a register
+/// no other operand shares, or a declared stack slot.
+///
+/// Regression: `fun forward(a..h) { sink(a..h) }`. Parameters
+/// hold x0..x7 until the first call, which leaves seven
+/// registers for eight loads. The eighth evicted the first, the
+/// call branch never reloaded it, and codegen read the evicted
+/// value from the register that had since been given away.
+#[test]
+fn call_operands_have_a_register_or_a_declared_slot() {
+  const PARAMS: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"];
+
+  let mut interner = Interner::new();
+  let sink = interner.intern("sink");
+  let mut insns = vec![fundef(&mut interner, "forward", &PARAMS, 1)];
+
+  for i in 0..PARAMS.len() as u32 {
+    insns.push(Insn::Load {
+      dst: ValueId(i),
+      src: zo_sir::LoadSource::Param(i),
+      ty_id: INT_TY,
+    });
+  }
+
+  let call_idx = insns.len();
+
+  insns.push(Insn::Call {
+    dst: ValueId(8),
+    name: sink,
+    callee_pack: None,
+    args: (0..8).map(ValueId).collect(),
+    ty_id: INT_TY,
+  });
+  insns.push(Insn::Return {
+    value: Some(ValueId(8)),
+    ty_id: INT_TY,
+  });
+
+  let result = allocate(&insns, 9, &interner);
+  let mut taken = Vec::new();
+  let mut on_stack = 0;
+
+  for arg in (0..8).map(ValueId) {
+    match (
+      result.get_at(call_idx, arg),
+      result.stack_operand_at(call_idx, arg),
+    ) {
+      (Some(reg), None) => {
+        assert!(!taken.contains(&reg), "x{reg} holds two operands");
+
+        taken.push(reg);
+      }
+      (None, Some(_)) => on_stack += 1,
+      placed => panic!("operand {arg:?} is placed as {placed:?}"),
+    }
+  }
+
+  assert_eq!(on_stack, 1, "seven registers for eight operands");
+}
+
+/// A value that finds no register after a call stays spilled.
+///
+/// Regression: fourteen pool values and one in x0, all live
+/// across a call. The fourteen reclaim their registers after
+/// it, and the reload of the fifteenth used to abort with "out
+/// of GP regs for reload".
+#[test]
+fn more_live_values_than_registers_across_a_call() {
+  const LIVE: u32 = 16;
+
+  let mut interner = Interner::new();
+  let one = interner.intern("one");
+  let mut insns = vec![fundef(&mut interner, "many", &[], 1)];
+
+  // v0 = one(); v1..=v16 = constants; v17 = one(); then every
+  // value is read after the second call.
+  insns.push(Insn::Call {
+    dst: ValueId(0),
+    name: one,
+    callee_pack: None,
+    args: Vec::new(),
+    ty_id: INT_TY,
+  });
+
+  for i in 1..=LIVE {
+    insns.push(Insn::ConstInt {
+      dst: ValueId(i),
+      value: i as u64,
+      ty_id: INT_TY,
+    });
+  }
+
+  insns.push(Insn::Call {
+    dst: ValueId(LIVE + 1),
+    name: one,
+    callee_pack: None,
+    args: Vec::new(),
+    ty_id: INT_TY,
+  });
+
+  let mut sum = ValueId(LIVE + 1);
+  let mut next = LIVE + 2;
+
+  for i in 0..=LIVE {
+    insns.push(Insn::BinOp {
+      dst: ValueId(next),
+      op: zo_sir::BinOp::Add,
+      lhs: sum,
+      rhs: ValueId(i),
+      ty_id: INT_TY,
+    });
+
+    sum = ValueId(next);
+    next += 1;
+  }
+
+  insns.push(Insn::Return {
+    value: Some(sum),
+    ty_id: INT_TY,
+  });
+
+  let result = allocate(&insns, next, &interner);
+
+  // Looks an operand up the way codegen does: the instruction's
+  // snapshot first, then the flat map. An operand that dies at
+  // the instruction leaves the snapshot when the result takes
+  // over its register, and is found through the flat map.
+  let register_of = |idx: usize, vid: ValueId| {
+    result.get_at(idx, vid).or_else(|| result.get(0, vid))
+  };
+
+  // Every operand of every add has a register when the add is
+  // emitted: the reload pass brought back whatever was spilled.
+  for (idx, insn) in insns.iter().enumerate() {
+    if let Insn::BinOp { lhs, rhs, .. } = insn {
+      let lhs_reg = register_of(idx, *lhs);
+      let rhs_reg = register_of(idx, *rhs);
+
+      assert!(lhs_reg.is_some(), "lhs of insn {idx}");
+      assert!(rhs_reg.is_some(), "rhs of insn {idx}");
+      assert_ne!(lhs_reg, rhs_reg, "operands of insn {idx} share a register");
+    }
+  }
 }

@@ -128,6 +128,40 @@ const FLOAT_TYPE_ID_MIN: u32 = 15; // TyChecker: F32  @ index 15
 const F64_TYPE_ID: u32 = 16; //         TyChecker: F64  @ index 16
 const FLOAT_TYPE_ID_MAX: u32 = 17; // TyChecker: Arch @ index 17 (range upper bound)
 
+/// How one function body's codegen uses x19..x28. See
+/// `ARM64Gen::scan_callee_saved_use`.
+#[derive(Clone, Copy)]
+struct CalleeSavedUse {
+  /// Some instruction uses x19..x28 as scratch: nothing may be
+  /// promoted into them.
+  clobbers_promotion_regs: bool,
+  /// Some instruction runs the aggregate pretty-printer: the
+  /// function has to preserve x19..x22 for its caller.
+  prints_aggregate: bool,
+}
+
+/// The callee-saved registers the aggregate pretty-printer keeps
+/// its cursor in: x19..x22.
+const PRINTER_REGS: [Register; 4] = [
+  Register::new(19),
+  Register::new(20),
+  Register::new(21),
+  Register::new(22),
+];
+
+/// Where the value of a call operand sits when the call is
+/// emitted.
+#[derive(Clone, Copy)]
+enum OperandLoc {
+  /// A general-purpose register.
+  Gp(Register),
+  /// A floating-point register.
+  Fp(FpRegister),
+  /// A spill slot, as a frame offset from the resting SP. The
+  /// call reads more values than its class has registers.
+  Slot(u32),
+}
+
 /// One `spawn callee(args)` site that carries arguments.
 struct SpawnSite<'a> {
   /// Green task or OS thread.
@@ -812,6 +846,11 @@ pub struct ARM64Gen<'a> {
   /// local's read/write is a register move instead of stack
   /// memory traffic. See `promotion.rs`.
   promotion: Promotion,
+  /// Whether this function prints an aggregate. The printer
+  /// keeps its cursor in x19..x22, which the caller owns, so
+  /// such a function saves them on entry and restores them on
+  /// return. Rebuilt per FunDef in `enter_function`.
+  prints_aggregate: bool,
   /// SSA values whose register IS a promotion register: a
   /// `Load { LoadSource::Local(promoted) }` binds its `dst`
   /// here instead of emitting a memory load, so downstream
@@ -1281,6 +1320,7 @@ impl<'a> ARM64Gen<'a> {
       pending_fma: None,
       mutable_slots: HashMap::default(),
       promotion: Promotion::default(),
+      prints_aggregate: false,
       promo_value_reg: HashMap::default(),
       param_promo_reg: HashMap::default(),
       promo_value_fp_reg: HashMap::default(),
@@ -1393,6 +1433,13 @@ impl<'a> ARM64Gen<'a> {
       .and_then(|a| a.get_at(self.current_emit_idx, vid))
       .map(Register::new)
       .or_else(|| {
+        // A declared stack operand has no register here. The
+        // flat map below would name the one it held earlier,
+        // which by now carries another value.
+        if self.stack_slot_of(vid).is_some() {
+          return None;
+        }
+
         let fn_start = self.current_fn_start? as u32;
         let key = (fn_start, vid.0);
 
@@ -1418,6 +1465,40 @@ impl<'a> ARM64Gen<'a> {
       .and_then(|vid| self.alloc_reg(vid))
   }
 
+  /// Frame offset, from the resting SP, of the spill slot the
+  /// allocator left `vid` in for the call being emitted. `None`
+  /// when the value has a register, or was never an operand the
+  /// allocator had to leave on the stack.
+  fn stack_slot_of(&self, vid: ValueId) -> Option<u32> {
+    // A promoted value lives in a callee-saved register for the
+    // whole function and is never left in a slot.
+    if self.promo_value_reg.contains_key(&vid.0)
+      || self.promo_value_fp_reg.contains_key(&vid.0)
+    {
+      return None;
+    }
+
+    self
+      .reg_alloc
+      .as_ref()
+      .and_then(|a| a.stack_operand_at(self.current_emit_idx, vid))
+      .map(|slot| slot * STACK_SLOT_SIZE)
+  }
+
+  /// Where a call operand is right now: a register of either
+  /// file, or a spill slot.
+  fn operand_loc(&self, vid: ValueId) -> Option<OperandLoc> {
+    if let Some(fp) = self.alloc_fp_reg(vid) {
+      return Some(OperandLoc::Fp(fp));
+    }
+
+    if let Some(reg) = self.alloc_reg(vid) {
+      return Some(OperandLoc::Gp(reg));
+    }
+
+    self.stack_slot_of(vid).map(OperandLoc::Slot)
+  }
+
   /// Look up the allocated FP register for a ValueId.
   fn alloc_fp_reg(&self, vid: ValueId) -> Option<FpRegister> {
     // A value loaded from a promoted `float` local lives in its
@@ -1433,6 +1514,10 @@ impl<'a> ARM64Gen<'a> {
       .and_then(|a| a.get_fp_at(self.current_emit_idx, vid))
       .map(FpRegister::new)
       .or_else(|| {
+        if self.stack_slot_of(vid).is_some() {
+          return None;
+        }
+
         let fn_start = self.current_fn_start? as u32;
         let key = (fn_start, vid.0);
 
@@ -1598,9 +1683,33 @@ impl<'a> ARM64Gen<'a> {
   /// Single source of truth for the prologue's save loop and
   /// the epilogue's restore loop.
   fn promo_save_size(&self) -> u32 {
-    let n = self.promotion.used_count() as u32;
+    let n = self.saved_gp_count() as u32;
 
     (n * STACK_SLOT_SIZE + FRAME_ALIGN_MASK) & !FRAME_ALIGN_MASK
+  }
+
+  /// Number of callee-saved general-purpose registers this
+  /// function writes and so has to preserve: the ones its
+  /// promotion plan claimed, or the aggregate printer's working
+  /// set. The two never mix: a body that prints an aggregate is
+  /// not promotion-safe, and its plan claims no GP register.
+  fn saved_gp_count(&self) -> usize {
+    if self.prints_aggregate {
+      debug_assert_eq!(self.promotion.used_count(), 0);
+
+      PRINTER_REGS.len()
+    } else {
+      self.promotion.used_count()
+    }
+  }
+
+  /// The `i`-th register counted by `saved_gp_count`.
+  fn saved_gp_reg_at(&self, i: usize) -> Register {
+    if self.prints_aggregate {
+      PRINTER_REGS[i]
+    } else {
+      self.promotion.used_reg_at(i)
+    }
   }
 
   /// Bytes the promoted-FP-register save area occupies: one
@@ -1729,7 +1838,11 @@ impl<'a> ARM64Gen<'a> {
     self.caller_save_reserve =
       self.compute_caller_save_reserve(&all_insns[idx..fn_end]);
 
-    self.promotion = self.build_promotion(&all_insns[idx..fn_end]);
+    let body = &all_insns[idx..fn_end];
+    let callee_saved = self.scan_callee_saved_use(body);
+
+    self.prints_aggregate = callee_saved.prints_aggregate;
+    self.promotion = self.build_promotion(body, callee_saved);
 
     for (offset, ins) in all_insns[idx..fn_end].iter().enumerate() {
       let widx = InsnIdx((idx + offset) as u32);
@@ -1764,10 +1877,14 @@ impl<'a> ARM64Gen<'a> {
   ///
   /// Promotion is disabled outright for any function whose
   /// body clobbers x19..x28 (see
-  /// `body_clobbers_promotion_regs`).
-  fn build_promotion(&self, body: &[Insn]) -> Promotion {
+  /// `scan_callee_saved_use`).
+  fn build_promotion(
+    &self,
+    body: &[Insn],
+    callee_saved: CalleeSavedUse,
+  ) -> Promotion {
     let view = self.type_view;
-    let regs_safe = !self.body_clobbers_promotion_regs(body);
+    let regs_safe = !callee_saved.clobbers_promotion_regs;
 
     Promotion::plan(
       body,
@@ -1989,11 +2106,14 @@ impl<'a> ARM64Gen<'a> {
     candidates
   }
 
-  /// Whether `body` contains an instruction whose codegen
-  /// uses x19..x28 as ad-hoc scratch. Those registers double
-  /// as the promotion pool, so any such instruction would
-  /// stomp a promoted local — the function must promote
-  /// nothing.
+  /// How the codegen of `body` uses the callee-saved registers
+  /// x19..x28, found in one walk.
+  ///
+  /// `clobbers_promotion_regs`: the body contains an instruction
+  /// whose codegen uses x19..x28 as ad-hoc scratch. Those
+  /// registers double as the promotion pool, so any such
+  /// instruction would stomp a promoted local — the function
+  /// must promote nothing.
   ///
   /// This is a WHITELIST: a function is safe only when every
   /// instruction is one we have verified never touches
@@ -2006,32 +2126,108 @@ impl<'a> ARM64Gen<'a> {
   /// targets (tight numeric loops) consist entirely of the
   /// safe set, so they still promote; aggregate-heavy code
   /// keeps its memory locals.
-  fn body_clobbers_promotion_regs(&self, body: &[Insn]) -> bool {
+  ///
+  /// `prints_aggregate`: the body prints an aggregate, which
+  /// runs the x19..x22 pretty-printer. See the field of the same
+  /// name. It implies `clobbers_promotion_regs`.
+  fn scan_callee_saved_use(&self, body: &[Insn]) -> CalleeSavedUse {
     // Value id → producing type, scoped to this body. Lets a
     // `show*` call recover whether its argument is an
     // aggregate; the per-emit `value_types` map isn't
     // populated yet at promotion-analysis time.
     let mut value_ty: HashMap<u32, TyId> = HashMap::default();
+    let mut clobbers_promotion_regs = false;
 
-    body.iter().any(|insn| {
-      match insn {
-        Insn::Load { dst, ty_id, .. }
-        | Insn::Call { dst, ty_id, .. }
-        | Insn::StructConstruct { dst, ty_id, .. }
-        | Insn::EnumConstruct { dst, ty_id, .. }
-        | Insn::TupleLiteral { dst, ty_id, .. }
-        | Insn::ArrayLiteral { dst, ty_id, .. } => {
-          value_ty.insert(dst.0, *ty_id);
-        }
-        _ => {}
+    for insn in body {
+      Self::record_value_ty(insn, &mut value_ty);
+
+      if self.insn_prints_aggregate(insn, &value_ty) {
+        return CalleeSavedUse {
+          clobbers_promotion_regs: true,
+          prints_aggregate: true,
+        };
       }
 
-      !self.insn_is_promotion_safe(insn, &value_ty)
-    })
+      // Once one instruction clobbers, the rest are walked only
+      // for an aggregate print.
+      clobbers_promotion_regs = clobbers_promotion_regs
+        || !self.insn_is_promotion_safe(insn, &value_ty);
+    }
+
+    CalleeSavedUse {
+      clobbers_promotion_regs,
+      prints_aggregate: false,
+    }
+  }
+
+  /// Note the type of the value `insn` produces, for the body
+  /// scans that have to type a `show*` argument before codegen
+  /// has built its own value-type map.
+  fn record_value_ty(insn: &Insn, value_ty: &mut HashMap<u32, TyId>) {
+    match insn {
+      Insn::Load { dst, ty_id, .. }
+      | Insn::Call { dst, ty_id, .. }
+      | Insn::CallIndirect { dst, ty_id, .. }
+      | Insn::StructConstruct { dst, ty_id, .. }
+      | Insn::EnumConstruct { dst, ty_id, .. }
+      | Insn::TupleLiteral { dst, ty_id, .. }
+      | Insn::ArrayLiteral { dst, ty_id, .. }
+      | Insn::ArrayIndex { dst, ty_id, .. }
+      | Insn::ArrayPop { dst, ty_id, .. }
+      | Insn::ArrayLen { dst, ty_id, .. }
+      | Insn::TupleIndex { dst, ty_id, .. }
+      | Insn::BinOp { dst, ty_id, .. }
+      | Insn::UnOp { dst, ty_id, .. }
+      | Insn::ConstInt { dst, ty_id, .. }
+      | Insn::ConstFloat { dst, ty_id, .. }
+      | Insn::ConstBool { dst, ty_id, .. }
+      | Insn::ConstString { dst, ty_id, .. }
+      | Insn::StringFormat { dst, ty_id, .. }
+      | Insn::ChannelRecv { dst, ty_id, .. }
+      | Insn::TaskAwait { dst, ty_id, .. }
+      | Insn::TaskCancelled { dst, ty_id, .. }
+      | Insn::SelectRecv { dst, ty_id, .. }
+      | Insn::StrSlice { dst, ty_id, .. } => {
+        value_ty.insert(dst.0, *ty_id);
+      }
+      Insn::Cast { dst, to_ty, .. } => {
+        value_ty.insert(dst.0, *to_ty);
+      }
+      Insn::ToStr { dst, .. } => {
+        value_ty.insert(dst.0, TyId(STR_TYPE_ID));
+      }
+      _ => {}
+    }
+  }
+
+  /// Whether `insn` is a `show*` call that routes into the
+  /// aggregate pretty-printer. An argument whose type the scan
+  /// could not establish counts as an aggregate: the printer
+  /// decides from codegen's own type map, which may know more.
+  fn insn_prints_aggregate(
+    &self,
+    insn: &Insn,
+    value_ty: &HashMap<u32, TyId>,
+  ) -> bool {
+    let Insn::Call { name, args, .. } = insn else {
+      return false;
+    };
+
+    let is_print = matches!(
+      self.interner.get(*name),
+      "show" | "showln" | "eshow" | "eshowln"
+    );
+
+    is_print
+      && args.first().is_some_and(|arg| {
+        value_ty
+          .get(&arg.0)
+          .is_none_or(|ty| self.is_aggregate_print_ty(*ty))
+      })
   }
 
   /// Whether one instruction's codegen is known to leave
-  /// x19..x28 untouched. See `body_clobbers_promotion_regs`.
+  /// x19..x28 untouched. See `scan_callee_saved_use`.
   fn insn_is_promotion_safe(
     &self,
     insn: &Insn,
@@ -2111,19 +2307,8 @@ impl<'a> ARM64Gen<'a> {
       | Insn::PackDecl { .. }
       | Insn::PackLink { .. } => true,
       // A plain call is safe; a `show*` of an aggregate routes
-      // into the x19..x28 pretty-printer and is not.
-      Insn::Call { name, args, .. } => {
-        let is_print = matches!(
-          self.interner.get(*name),
-          "show" | "showln" | "eshow" | "eshowln"
-        );
-
-        !(is_print
-          && args
-            .first()
-            .and_then(|arg| value_ty.get(&arg.0).copied())
-            .is_some_and(|ty| self.is_aggregate_print_ty(ty)))
-      }
+      // into the x19..x22 pretty-printer and is not.
+      Insn::Call { .. } => !self.insn_prints_aggregate(insn, value_ty),
       // Everything else (arrays, channels, tasks, dynamic
       // dispatch, templates, IO scratch, …) may use x19..x28.
       _ => false,
@@ -2140,9 +2325,27 @@ impl<'a> ARM64Gen<'a> {
       return true;
     };
 
+    // The printer picks its writer from these tables, keyed by
+    // type id, so an id found there is an aggregate whatever the
+    // type view says about it.
+    if self.enum_metas.contains_key(&ty_id.0)
+      || self.struct_metas.contains_key(&ty_id.0)
+      || self.array_metas.contains_key(&ty_id.0)
+    {
+      return true;
+    }
+
+    // An id the view cannot resolve tells nothing: stay on the
+    // side that saves the registers.
     matches!(
       resolve_ty(view.tys, ty_id),
-      Ty::Struct(_) | Ty::Enum(_) | Ty::Tuple(_) | Ty::Array(_)
+      Ty::Struct(_)
+        | Ty::Enum(_)
+        | Ty::Tuple(_)
+        | Ty::Array(_)
+        | Ty::Error
+        | Ty::Infer(_)
+        | Ty::Param(_)
     )
   }
 
@@ -4114,8 +4317,8 @@ impl<'a> ARM64Gen<'a> {
           self.promo_save_base =
             self.string_format_scratch_base + string_format_scratch_size;
 
-          for i in 0..self.promotion.used_count() {
-            let reg = self.promotion.used_reg_at(i);
+          for i in 0..self.saved_gp_count() {
+            let reg = self.saved_gp_reg_at(i);
             let off = self.promo_save_base + i as u32 * STACK_SLOT_SIZE;
 
             self.emit_str_sp(reg, off);
@@ -5482,11 +5685,41 @@ impl<'a> ARM64Gen<'a> {
         // intra-procedure scratch, never arg/return regs.
         let stack_arg_bytes = self.marshal_user_call_args(args);
 
+        // A capturing closure takes its environment as one more
+        // argument after the declared ones. Past the eighth that
+        // is a stack argument, and whether the callee is such a
+        // closure is only known at run time, so the room for it
+        // is made here for every indirect call that could need
+        // it. A bare function never reads the extra slot.
+        let env_stack_bytes = if args.len() >= MAX_REG_ARGS {
+          let used = (args.len() - MAX_REG_ARGS) as u32 * STACK_SLOT_SIZE;
+          let needed = (used + STACK_SLOT_SIZE + 15) & !15;
+
+          needed - stack_arg_bytes
+        } else {
+          0
+        };
+
+        if env_stack_bytes > 0 {
+          self.emitter.emit_sub_imm(SP, SP, env_stack_bytes as u16);
+
+          // The arguments already on the stack sit above the new
+          // room: move each down to keep them at `[SP + i * 8]`.
+          for i in 0..args.len() - MAX_REG_ARGS {
+            let offset = i as u32 * STACK_SLOT_SIZE;
+
+            self.emit_ldr_sp(X16, env_stack_bytes + offset);
+            self.emit_str_sp(X16, offset);
+          }
+        }
+
+        let stack_arg_bytes = stack_arg_bytes + env_stack_bytes;
+
         // Bring the callee VALUE into X16: a bare code pointer (a
         // `fun` / non-capturing closure) or a tagged capturing-closure
         // box (bit 0 set). The materializer adds the `stack_arg_bytes`
-        // SP bias for a spill reload; the `alloc_reg` fallback needs
-        // none.
+        // SP bias to a frame load, spill slot included; the `alloc_reg`
+        // fallback needs none.
         if !self.materialize_value_into_x16(*callee, all_insns, stack_arg_bytes)
           && let Some(reg) = self.alloc_reg(*callee)
           && reg != X16
@@ -5511,10 +5744,14 @@ impl<'a> ARM64Gen<'a> {
         self.emitter.bind_here(to_tagged);
         self.emitter.emit_sub_imm(X16, X16, closure_box::TAG as u16);
 
-        if args.len() < 8 {
+        if args.len() < MAX_REG_ARGS {
           self
             .emitter
             .emit_mov_reg(Register::new(args.len() as u8), X16);
+        } else {
+          let offset = (args.len() - MAX_REG_ARGS) as u32 * STACK_SLOT_SIZE;
+
+          self.emit_str_sp(X16, offset);
         }
 
         self
@@ -5632,8 +5869,8 @@ impl<'a> ARM64Gen<'a> {
           // the top-of-frame save area before tearing the
           // frame down — `promo_save_base` is still valid (the
           // SP hasn't moved since the prologue saved them).
-          for index in 0..self.promotion.used_count() {
-            let reg = self.promotion.used_reg_at(index);
+          for index in 0..self.saved_gp_count() {
+            let reg = self.saved_gp_reg_at(index);
             let off = self.promo_save_base + index as u32 * STACK_SLOT_SIZE;
 
             self.emit_ldr_sp(reg, off);
@@ -7327,9 +7564,12 @@ impl<'a> ARM64Gen<'a> {
         let base = self.string_format_scratch_base;
 
         for (i, seg) in segments.iter().enumerate() {
-          if let Some(reg) = self.alloc_reg(*seg) {
-            let off = base + (i as u32) * STACK_SLOT_SIZE;
+          let off = base + (i as u32) * STACK_SLOT_SIZE;
 
+          if let Some(slot) = self.stack_slot_of(*seg) {
+            self.emit_ldr_sp(X16, slot);
+            self.emit_str_sp(X16, off);
+          } else if let Some(reg) = self.alloc_reg(*seg) {
             self.emit_str_sp(reg, off);
           }
         }
@@ -7439,7 +7679,9 @@ impl<'a> ARM64Gen<'a> {
             break;
           };
 
-          if let Some(arg_reg) = self.alloc_reg(*arg)
+          if let Some(slot) = self.stack_slot_of(*arg) {
+            self.emit_ldr_sp(target, slot);
+          } else if let Some(arg_reg) = self.alloc_reg(*arg)
             && arg_reg != target
           {
             self.emitter.emit_mov_reg(target, arg_reg);
@@ -8785,15 +9027,29 @@ impl<'a> ARM64Gen<'a> {
     // FP-move source can't be clobbered by a materialize
     // that writes the same physical register first.
     let mut fp_materializes: Vec<(FpRegister, ValueId)> = Vec::new();
+    // Arguments the allocator left in a spill slot, as
+    // (destination, frame offset). Loaded after the register
+    // moves of their file, when no destination is still needed
+    // as a source. SP is already lowered by `abi.stack_bytes`,
+    // so each offset carries that bias.
+    let mut gp_slot_loads: Vec<(Register, u32)> = Vec::new();
+    let mut fp_slot_loads: Vec<(FpRegister, u32)> = Vec::new();
 
     for (i, abi_arg) in abi.args.iter().enumerate() {
       let arg_value = args[i];
+      let slot = self
+        .stack_slot_of(arg_value)
+        .map(|offset| offset + abi.stack_bytes);
 
       match abi_arg {
-        AbiArg::Gp(dst_reg) => {
-          let src = self.alloc_reg(arg_value).unwrap_or(*dst_reg);
-          gp_moves.push((*dst_reg, src));
-        }
+        AbiArg::Gp(dst_reg) => match slot {
+          Some(offset) => gp_slot_loads.push((*dst_reg, offset)),
+          None => {
+            let src = self.alloc_reg(arg_value).unwrap_or(*dst_reg);
+
+            gp_moves.push((*dst_reg, src));
+          }
+        },
 
         AbiArg::Fp { reg: dst_reg, .. } => {
           // When the value is already in an FP register, queue
@@ -8804,6 +9060,8 @@ impl<'a> ARM64Gen<'a> {
           // the arg register holding garbage.
           if let Some(src) = self.alloc_fp_reg(arg_value) {
             fp_moves.push((*dst_reg, src));
+          } else if let Some(offset) = slot {
+            fp_slot_loads.push((*dst_reg, offset));
           } else {
             fp_materializes.push((*dst_reg, arg_value));
           }
@@ -8813,7 +9071,14 @@ impl<'a> ARM64Gen<'a> {
           // zo stores struct fields at successive
           // 8-byte slots. The argument's source register
           // holds the struct's base address.
-          let v_base = self.alloc_reg(arg_value).unwrap_or(X0);
+          let v_base = match slot {
+            Some(offset) => {
+              self.emit_ldr_sp(X16, offset);
+
+              X16
+            }
+            None => self.alloc_reg(arg_value).unwrap_or(X0),
+          };
           let narrow = matches!(
             abi_arg,
             AbiArg::Hfa {
@@ -8844,8 +9109,15 @@ impl<'a> ARM64Gen<'a> {
           // order so the final `ldr regs[0], [regs[0], 0]`
           // safely overwrites the base after every other
           // field has been read.
-          let v_base = self.alloc_reg(arg_value).unwrap_or(regs[0]);
-          gp_moves.push((regs[0], v_base));
+          match slot {
+            Some(offset) => gp_slot_loads.push((regs[0], offset)),
+            None => {
+              let v_base = self.alloc_reg(arg_value).unwrap_or(regs[0]);
+
+              gp_moves.push((regs[0], v_base));
+            }
+          }
+
           composite_loads.push(regs.clone());
         }
 
@@ -8878,6 +9150,10 @@ impl<'a> ARM64Gen<'a> {
       self.emit_safe_int_arg_moves(&gp_moves);
     }
 
+    for (dst, offset) in gp_slot_loads {
+      self.emit_ldr_sp(dst, offset);
+    }
+
     // Step 3a: composite-arg field loads. `regs[0]` now
     // holds `v_base` (placed there by the safe-move pass).
     // Load fields in reverse order so the final write to
@@ -8892,6 +9168,10 @@ impl<'a> ARM64Gen<'a> {
     // Step 3b: clobber-safe FP moves all at once.
     if !fp_moves.is_empty() {
       self.emit_safe_fp_arg_moves(&fp_moves);
+    }
+
+    for (dst, offset) in fp_slot_loads {
+      self.emit_ldr_fp_sp(dst, offset);
     }
 
     // Step 3c: memory-sourced FP args. Runs after the
@@ -10229,10 +10509,19 @@ impl<'a> ARM64Gen<'a> {
         continue;
       }
 
-      if let Some(src_reg) = self.alloc_reg(*arg) {
-        let stage_off =
-          overflow_staging_base + (i - MAX_REG_ARGS) as u32 * STACK_SLOT_SIZE;
-        self.emit_str_sp(src_reg, stage_off);
+      let stage_off =
+        overflow_staging_base + (i - MAX_REG_ARGS) as u32 * STACK_SLOT_SIZE;
+
+      // The callee reads an overflow parameter as 8 raw bytes,
+      // so a float is staged from its own register file.
+      match self.operand_loc(*arg) {
+        Some(OperandLoc::Fp(src)) => self.emit_str_fp_sp(src, stage_off),
+        Some(OperandLoc::Gp(src)) => self.emit_str_sp(src, stage_off),
+        Some(OperandLoc::Slot(offset)) => {
+          self.emit_ldr_sp(X16, offset);
+          self.emit_str_sp(X16, stage_off);
+        }
+        None => {}
       }
     }
 
@@ -10240,25 +10529,38 @@ impl<'a> ARM64Gen<'a> {
     let mut gp_moves: [(Register, Register); MAX_REG_ARGS] =
       [(X0, X0); MAX_REG_ARGS];
     let mut gp_moves_len: usize = 0;
+    // Register arguments that sit in a spill slot: (position,
+    // frame offset). Loaded after every register move, when no
+    // argument register is still needed as a source.
+    let mut slot_args: [(usize, u32); MAX_REG_ARGS] = [(0, 0); MAX_REG_ARGS];
+    let mut slot_args_len: usize = 0;
 
     for (i, arg) in args.iter().enumerate() {
       if i >= MAX_REG_ARGS {
         continue;
       }
 
-      if let Some(fp_src) = self.alloc_fp_reg(*arg) {
-        let fp_dst = FpRegister::new(i as u8);
+      match self.operand_loc(*arg) {
+        Some(OperandLoc::Fp(fp_src)) => {
+          let fp_dst = FpRegister::new(i as u8);
 
-        if fp_src != fp_dst {
-          self.emitter.emit_fmov_fp(fp_dst, fp_src);
+          if fp_src != fp_dst {
+            self.emitter.emit_fmov_fp(fp_dst, fp_src);
+          }
         }
-      } else if let Some(src_reg) = self.alloc_reg(*arg) {
-        let dst_reg = Register::new(i as u8);
+        Some(OperandLoc::Gp(src_reg)) => {
+          let dst_reg = Register::new(i as u8);
 
-        if src_reg != dst_reg {
-          gp_moves[gp_moves_len] = (dst_reg, src_reg);
-          gp_moves_len += 1;
+          if src_reg != dst_reg {
+            gp_moves[gp_moves_len] = (dst_reg, src_reg);
+            gp_moves_len += 1;
+          }
         }
+        Some(OperandLoc::Slot(offset)) => {
+          slot_args[slot_args_len] = (i, offset);
+          slot_args_len += 1;
+        }
+        None => {}
       }
     }
 
@@ -10299,6 +10601,14 @@ impl<'a> ARM64Gen<'a> {
         .unwrap_or(*src);
 
       self.emitter.emit_mov_reg(*dst, actual_src);
+    }
+
+    // zo passes parameter `i` in X_i or D_i by position and the
+    // callee reads the one its type selects, so a slot's 8 bytes
+    // go to both: the class of the value is not needed here.
+    for &(position, offset) in &slot_args[..slot_args_len] {
+      self.emit_ldr_sp(Register::new(position as u8), offset);
+      self.emit_ldr_fp_sp(FpRegister::new(position as u8), offset);
     }
 
     // No blanket caller-save here. The register allocator
@@ -10362,7 +10672,7 @@ impl<'a> ARM64Gen<'a> {
   ///
   /// `sp_bias` is added to every SP-relative load this emits.
   /// The frame slot offsets are computed against the function's
-  /// resting SP, but `Insn::CallIndirect` with 9+ args lowers
+  /// resting SP, but `Insn::CallIndirect` with 8+ args lowers
   /// SP by `stack_arg_bytes` (overflow args) BEFORE loading the
   /// callee pointer. Without the bias the load reads
   /// `[lowered_sp + offset]` — the wrong address. Callers whose
@@ -10374,6 +10684,14 @@ impl<'a> ARM64Gen<'a> {
     all_insns: &[Insn],
     sp_bias: u32,
   ) -> bool {
+    // The allocator left this operand in its spill slot: the
+    // slot is the one place that holds its value right now.
+    if let Some(offset) = self.stack_slot_of(elem) {
+      self.emit_ldr_sp(X16, offset + sp_bias);
+
+      return true;
+    }
+
     let Some(InsnIdx(def_pos)) = self.value_def_idx.get(elem) else {
       return false;
     };

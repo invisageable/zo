@@ -130,31 +130,22 @@ impl AllocState {
     slot
   }
 
-  fn evict(
-    &mut self,
-    vid: u32,
-    insn_idx: usize,
-    liveness: &LivenessInfo,
-    local_idx: usize,
-    result: &mut RegAlloc,
-  ) -> u8 {
+  /// Take `vid` out of its register, storing it to its spill
+  /// slot first when it is still needed after `site`.
+  fn evict(&mut self, vid: u32, site: &Site<'_>, result: &mut RegAlloc) -> u8 {
     let fp = self.is_fp(ValueId(vid));
     let reg = self.pool_mut(fp).val_to_reg[&vid];
 
-    if liveness.is_live_out_raw(local_idx, vid) {
+    if site.liveness.is_live_out_raw(site.local_idx, vid) {
       let slot = self.spill_slot(vid);
 
       result.spill_ops.push(SpillOp {
-        insn_idx,
+        insn_idx: site.insn_idx,
         timing: EmitTiming::Before,
         kind: SpillKind::Store {
           reg,
           slot,
-          class: if fp {
-            RegisterClass::FP
-          } else {
-            RegisterClass::GP
-          },
+          class: register_class(fp),
         },
       });
     }
@@ -163,23 +154,23 @@ impl AllocState {
 
     pool.val_to_reg.remove(&vid);
     pool.reg_to_val.remove(&reg);
-    self.is_fp_value.remove(&vid);
 
     reg
   }
 
+  /// A register of the wanted class: a free one, else one taken
+  /// from a value the `victims` policy allows. `None` when the
+  /// policy rules out every bound register.
   fn alloc_or_spill(
     &mut self,
-    insn_idx: usize,
-    liveness: &LivenessInfo,
-    local_idx: usize,
+    site: &Site<'_>,
     result: &mut RegAlloc,
-    fp: bool,
-  ) -> u8 {
-    let pool = self.pool_mut(fp);
+    want: Want,
+  ) -> Option<u8> {
+    let pool = self.pool_mut(want.fp);
 
     if let Some(reg) = pool.alloc_free() {
-      return reg;
+      return Some(reg);
     }
 
     // Spill from the correct pool. Walk `allocatable` in
@@ -194,17 +185,188 @@ impl AllocState {
     let victim = pool
       .allocatable
       .iter()
-      .find_map(|r| pool.reg_to_val.get(r).copied())
-      .expect("register pool exhausted");
+      .filter_map(|r| pool.reg_to_val.get(r).copied())
+      .find(|&vid| match want.victims {
+        Victims::Any => true,
+        Victims::NotReadHere => !reads(site.insn, vid),
+      })?;
 
-    self.evict(victim, insn_idx, liveness, local_idx, result)
+    Some(self.evict(victim, site, result))
   }
 
+  /// A register for a value `site` defines. An operand of the
+  /// instruction is evicted only when nothing else can be: the
+  /// instruction reads its operands before it writes its result,
+  /// so sharing the register is sound, but it costs a store.
+  fn alloc_for_def(
+    &mut self,
+    site: &Site<'_>,
+    result: &mut RegAlloc,
+    fp: bool,
+  ) -> u8 {
+    let spare_operands = Want {
+      fp,
+      victims: Victims::NotReadHere,
+    };
+    let any = Want {
+      fp,
+      victims: Victims::Any,
+    };
+
+    self
+      .alloc_or_spill(site, result, spare_operands)
+      .or_else(|| self.alloc_or_spill(site, result, any))
+      .expect("register pool exhausted")
+  }
+
+  /// Unbind every register. A value keeps its class: one that
+  /// leaves its register here is reloaded later, and the reload
+  /// has to pick the pool it came from.
   fn clear_all(&mut self) {
     self.gp.clear(&ALLOCATABLE_GP);
     self.fp.clear(&ALLOCATABLE_FP);
-    self.is_fp_value.clear();
   }
+}
+
+/// The instruction the allocator is working on.
+struct Site<'a> {
+  /// The instruction itself, to tell which values it reads.
+  insn: &'a Insn,
+  /// Its index in the whole instruction stream: where spill
+  /// operations and stack operands are recorded.
+  insn_idx: usize,
+  /// Its index inside the current function: the liveness key.
+  local_idx: usize,
+  /// Index of the function's first instruction: the key of the
+  /// flat assignment maps.
+  fn_start: u32,
+  /// Liveness of the current function.
+  liveness: &'a LivenessInfo,
+}
+
+/// A request for a register.
+#[derive(Clone, Copy)]
+struct Want {
+  /// Floating-point pool when `true`, general-purpose otherwise.
+  fp: bool,
+  /// Which bound values may lose their register.
+  victims: Victims,
+}
+
+/// Which bound values an allocation may evict.
+#[derive(Clone, Copy)]
+enum Victims {
+  /// Any value.
+  Any,
+  /// Only values the current instruction does not read. Evicting
+  /// an operand to make room for another operand of the same
+  /// instruction leaves one of the two in the wrong place.
+  NotReadHere,
+}
+
+fn register_class(fp: bool) -> RegisterClass {
+  if fp {
+    RegisterClass::FP
+  } else {
+    RegisterClass::GP
+  }
+}
+
+/// `true` when `insn` reads the value `vid`.
+fn reads(insn: &Insn, vid: u32) -> bool {
+  let mut found = false;
+
+  zo_liveness::visit_uses(insn, |used| found |= used.0 == vid);
+
+  found
+}
+
+/// `true` for an instruction whose codegen can read an operand
+/// from its spill slot. These are the instructions that take an
+/// open-ended list of operands, so they are the ones that can
+/// read more values than a class has registers.
+fn reads_operands_from_slots(insn: &Insn) -> bool {
+  matches!(
+    insn,
+    Insn::Call { .. }
+      | Insn::CallIndirect { .. }
+      | Insn::DynDispatch { .. }
+      | Insn::TaskSpawn { .. }
+      | Insn::MakeClosure { .. }
+      | Insn::StringFormat { .. }
+      | Insn::StructConstruct { .. }
+      | Insn::EnumConstruct { .. }
+      | Insn::TupleLiteral { .. }
+      | Insn::ArrayLiteral { .. }
+  )
+}
+
+/// Bring every spilled operand of `site.insn` back into a
+/// register, ahead of the instruction.
+///
+/// An instruction may read more values than a class has
+/// registers. When every register of the class already holds an
+/// operand of this instruction, the remaining operand stays in
+/// its slot and is recorded in `result.stack_operands` for
+/// codegen to load from there. Instructions with a fixed, short
+/// operand list never reach that point.
+fn reload_spilled_uses(
+  state: &mut AllocState,
+  site: &Site<'_>,
+  result: &mut RegAlloc,
+) {
+  let slot_aware = reads_operands_from_slots(site.insn);
+
+  zo_liveness::visit_uses(site.insn, |use_vid| {
+    if use_vid.0 == u32::MAX || state.get(use_vid).is_some() {
+      return;
+    }
+
+    let Some(&slot) = state.spill_slots.get(&use_vid.0) else {
+      return;
+    };
+
+    let fp = state.is_fp(use_vid);
+    let spare_operands = Want {
+      fp,
+      victims: Victims::NotReadHere,
+    };
+
+    let reg = match state.alloc_or_spill(site, result, spare_operands) {
+      Some(reg) => reg,
+      None if slot_aware => {
+        result
+          .stack_operands
+          .insert((site.insn_idx, use_vid.0), slot);
+
+        return;
+      }
+      None => state
+        .alloc_or_spill(
+          site,
+          result,
+          Want {
+            fp,
+            victims: Victims::Any,
+          },
+        )
+        .expect("register pool exhausted"),
+    };
+
+    result.spill_ops.push(SpillOp {
+      insn_idx: site.insn_idx,
+      timing: EmitTiming::Before,
+      kind: SpillKind::Load {
+        reg,
+        slot,
+        class: register_class(fp),
+        vid: use_vid.0,
+      },
+    });
+
+    state.assign(use_vid, reg, fp);
+    insert_assignment(result, site.fn_start, use_vid, reg, fp);
+  });
 }
 
 /// Read-only inputs threaded through `allocate_function`.
@@ -317,6 +479,13 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
     let gi = start + i;
     let insn = &insns[gi];
     let fp = insn_is_fp(insn);
+    let site = Site {
+      insn,
+      insn_idx: gi,
+      local_idx: i,
+      fn_start: start as u32,
+      liveness: &liveness,
+    };
 
     // --- Handle Load (parameter or mutable) ---
     if let Insn::Load { dst, src, .. } = insn {
@@ -334,7 +503,7 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
         LoadSource::Param(_)
         | LoadSource::Local(_)
         | LoadSource::Capture(_) => {
-          let reg = state.alloc_or_spill(gi, &liveness, i, result, fp);
+          let reg = state.alloc_for_def(&site, result, fp);
 
           state.assign(*dst, reg, fp);
           insert_assignment(result, start as u32, *dst, reg, fp);
@@ -415,16 +584,15 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
 
     // --- Handle Call (clobbers all caller-saved) ---
     // `CallIndirect` is a call through a pointer value — same
-    // caller-save clobber discipline; its `callee` is reloaded
-    // from a spill slot by codegen via the pre-call snapshot,
-    // just like the direct call's args.
+    // caller-save clobber discipline.
     if matches!(insn, Insn::Call { .. } | Insn::CallIndirect { .. }) {
-      // Snapshot the pre-call register state. The codegen's
-      // staging code for overflow args (>8) and the arg-move
-      // loop both call `alloc_reg` at this instruction's
-      // index. The physical registers still hold their
-      // values at that point — spill Stores write to stack
-      // but don't clear registers.
+      // An operand evicted earlier comes back first, into a
+      // register or, when the call reads more values than the
+      // class has registers, as a declared stack operand.
+      reload_spilled_uses(&mut state, &site, result);
+
+      // Snapshot the pre-call register state: where codegen's
+      // argument staging finds each operand that has a register.
       snapshot_state(&state, gi, result);
 
       has_calls = true;
@@ -512,7 +680,15 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
           let slot = state.spill_slots[&vid];
 
           let reload_reg = if orig_reg == 0 {
-            state.gp.alloc_free().expect("out of GP regs for reload")
+            // Every register may be reclaimed by a value that
+            // sat in it before the call. This one then stays in
+            // the slot the pre-call store wrote, and its next use
+            // reloads it.
+            let Some(reg) = state.gp.alloc_free() else {
+              continue;
+            };
+
+            reg
           } else {
             state.gp.free.retain(|&r| r != orig_reg);
             orig_reg
@@ -545,7 +721,11 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
           let slot = state.spill_slots[&vid];
 
           let reload_reg = if orig_reg == 0 {
-            state.fp.alloc_free().expect("out of FP regs for reload")
+            let Some(reg) = state.fp.alloc_free() else {
+              continue;
+            };
+
+            reg
           } else {
             state.fp.free.retain(|&r| r != orig_reg);
             orig_reg
@@ -584,38 +764,7 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
     // two-pass split is load-of-bearing — the second
     // pass below must not free any value the first pass
     // is still about to reload.
-    zo_liveness::visit_uses(insn, |use_vid| {
-      if use_vid.0 == u32::MAX {
-        return;
-      }
-
-      if state.get(use_vid).is_some() {
-        return;
-      }
-
-      if let Some(&slot) = state.spill_slots.get(&use_vid.0) {
-        let ufp = state.is_fp(use_vid);
-        let reg = state.alloc_or_spill(gi, &liveness, i, result, ufp);
-
-        result.spill_ops.push(SpillOp {
-          insn_idx: gi,
-          timing: EmitTiming::Before,
-          kind: SpillKind::Load {
-            reg,
-            slot,
-            class: if ufp {
-              RegisterClass::FP
-            } else {
-              RegisterClass::GP
-            },
-            vid: use_vid.0,
-          },
-        });
-
-        state.assign(use_vid, reg, ufp);
-        insert_assignment(result, start as u32, use_vid, reg, ufp);
-      }
-    });
+    reload_spilled_uses(&mut state, &site, result);
 
     // Snapshot after reloads, before freeing dead uses.
     // All uses are in registers, all live values visible.
@@ -638,7 +787,7 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
     });
 
     if let Some(vid) = value_ids[gi] {
-      let reg = state.alloc_or_spill(gi, &liveness, i, result, fp);
+      let reg = state.alloc_for_def(&site, result, fp);
 
       state.assign(vid, reg, fp);
       insert_assignment(result, start as u32, vid, reg, fp);

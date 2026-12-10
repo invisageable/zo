@@ -1,0 +1,96 @@
+-- tests-run-pass: more values live across a call than there are
+-- registers. The allocator used to abort the compiler here. A
+-- value that finds no register after the call stays in its spill
+-- slot and comes back at its next use.
+-- @cmd — zo run call_many_live_values.zo
+
+fun one() -> int {
+  return 1;
+}
+
+fun half() -> float {
+  return 0.5;
+}
+
+fun two_calls(a: int) -> int {
+  imu t1: int = a + 1;
+  imu t2: int = a + 2;
+  imu t3: int = a + 3;
+  imu t4: int = a + 4;
+  imu t5: int = a + 5;
+  imu t6: int = a + 6;
+  imu t7: int = a + 7;
+  imu t8: int = a + 8;
+  imu t9: int = a + 9;
+  imu t10: int = a + 10;
+  imu t11: int = a + 11;
+  imu t12: int = a + 12;
+  imu t13: int = a + 13;
+  imu t14: int = a + 14;
+  imu t15: int = a + 15;
+  imu t16: int = a + 16;
+
+  return one() + (t1 + (t2 + (t3 + (t4 + (t5 + (t6 + (t7 + (t8 + (t9 + (t10 + (t11 + (t12 + (t13 + (t14 + (t15 + (t16 + one()))))))))))))))));
+}
+
+fun three_calls(a: int) -> int {
+  return one() + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (one() + (a + one()))))))))))))))))) ;
+}
+
+fun no_call(a: int) -> int {
+  return (a + 1) + ((a + 2) + ((a + 3) + ((a + 4) + ((a + 5) + ((a + 6) + ((a + 7) + ((a + 8) + ((a + 9) + ((a + 10) + ((a + 11) + ((a + 12) + ((a + 13) + ((a + 14) + ((a + 15) + ((a + 16) + (a + 17))))))))))))))));
+}
+
+fun call_in_loop(a: int) -> int {
+  mut total: int = 0;
+
+  for _ := 0..3 {
+    total += one() + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + one()))))))))))))))));
+  }
+
+  return total;
+}
+
+fun call_in_one_arm(a: int, take: bool) -> int {
+  imu t1: int = a + 1;
+  imu t2: int = a + 2;
+  imu t3: int = a + 3;
+  imu t4: int = a + 4;
+  imu t5: int = a + 5;
+  imu t6: int = a + 6;
+  imu t7: int = a + 7;
+  imu t8: int = a + 8;
+  mut extra: int = 0;
+
+  if take {
+    extra = one() + (t1 + (t2 + (t3 + (t4 + (t5 + (t6 + (t7 + (t8 + one()))))))));
+  }
+
+  return extra + t1 + t2 + t3 + t4 + t5 + t6 + t7 + t8;
+}
+
+fun float_calls(a: float) -> float {
+  return half() + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + half())))))))))))))))))))))))));
+}
+
+fun main() {
+  check(two_calls(0) == 138);
+  check(two_calls(10) == 298);
+  check(three_calls(2) == 35);
+  check(no_call(0) == 153);
+  check(call_in_loop(1) == 54);
+  check(call_in_one_arm(0, true) == 74);
+  check(call_in_one_arm(0, false) == 36);
+  check(float_calls(1.0) == 26.0);
+
+  showln(two_calls(0));
+  showln(call_in_one_arm(0, true));
+  showln(call_in_one_arm(0, false));
+  showln("DONE");
+}
+
+-- EXPECTED OUTPUT:
+-- 138
+-- 74
+-- 36
+-- DONE

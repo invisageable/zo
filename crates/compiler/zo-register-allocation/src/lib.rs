@@ -185,6 +185,12 @@ pub struct RegAlloc {
   /// unsubstituted generic placeholders (zo doesn't
   /// intern monomorphized enum TyIds).
   pub enum_payload_struct_fields: EnumPayloadFields,
+  /// Operands that have no register at their instruction:
+  /// `(global_insn_idx, ValueId.0)` → spill slot. A call or an
+  /// aggregate literal can read more values than a class has
+  /// registers, so the allocator leaves the excess in their
+  /// spill slots and codegen loads each one from there.
+  pub stack_operands: HashMap<(usize, u32), u32>,
 }
 
 /// `(field_index, substituted_struct_ty_id)` for one
@@ -248,6 +254,7 @@ impl RegAlloc {
       function_info: HashMap::default(),
       struct_return_fns: HashMap::default(),
       enum_payload_struct_fields: HashMap::default(),
+      stack_operands: HashMap::default(),
     };
 
     let functions = find_functions(insns);
@@ -327,6 +334,14 @@ impl RegAlloc {
       .insn_fp
       .get(insn_idx)
       .and_then(|m| m.get(&vid.0).copied())
+  }
+
+  /// The spill slot of `vid` when the instruction at `insn_idx`
+  /// has to read it from the stack. `None` for an operand that
+  /// sits in a register.
+  #[inline]
+  pub fn stack_operand_at(&self, insn_idx: usize, vid: ValueId) -> Option<u32> {
+    self.stack_operands.get(&(insn_idx, vid.0)).copied()
   }
 
   /// Flat GP fallback — covers values the per-insn

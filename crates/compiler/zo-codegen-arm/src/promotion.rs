@@ -251,7 +251,7 @@ impl Promotion {
   /// (aggregate pretty-printing, array literal/push/pop), since
   /// promotion claims those same registers. The FP bank d8..d15
   /// is never scratch, so the float plan is built regardless.
-  /// See `ARM64Gen::body_clobbers_promotion_regs`.
+  /// See `ARM64Gen::scan_callee_saved_use`.
   pub fn plan(
     body: &[Insn],
     classify: impl Fn(u32) -> LocalKind,

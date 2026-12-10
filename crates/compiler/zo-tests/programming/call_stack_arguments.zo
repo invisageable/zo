@@ -1,0 +1,80 @@
+-- tests-run-pass: arguments past the eighth go on the stack. A
+-- float there is staged from its own register file, and a
+-- capturing closure with eight or more parameters receives its
+-- environment as one more stack argument.
+-- @cmd — zo run call_stack_arguments.zo
+
+fun ninth_float(
+  a: int,
+  b: int,
+  c: int,
+  d: int,
+  e: int,
+  f: int,
+  g: int,
+  h: int,
+  x: float,
+) -> float {
+  return x + 1.0;
+}
+
+fun mixed_overflow(
+  a: int,
+  b: int,
+  c: int,
+  d: int,
+  e: int,
+  f: int,
+  g: int,
+  h: int,
+  x: float,
+  i: int,
+  y: float,
+) -> float {
+  return x * 10.0 + y + (i as float) * 100.0;
+}
+
+fun plain9(
+  a: int,
+  b: int,
+  c: int,
+  d: int,
+  e: int,
+  f: int,
+  g: int,
+  h: int,
+  i: int,
+) -> int {
+  return a + b + c + d + e + f + g + h + i * 100;
+}
+
+fun main() {
+  check(ninth_float(1, 2, 3, 4, 5, 6, 7, 8, 2.5) == 3.5);
+  check(mixed_overflow(1, 2, 3, 4, 5, 6, 7, 8, 1.5, 3, 0.25) == 315.25);
+
+  imu base: int = 1000;
+  imu add8 := fn(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int) -> int => base + a + b + c + d + e + f + g + h;
+  imu add9 := fn(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int) -> int => base + a + b + c + d + e + f + g + h + i * 100;
+  imu add7 := fn(a: int, b: int, c: int, d: int, e: int, f: int, g: int) -> int => base + a + b + c + d + e + f + g;
+
+  check(add7(1, 2, 3, 4, 5, 6, 7) == 1028);
+  check(add8(1, 2, 3, 4, 5, 6, 7, 8) == 1036);
+  check(add9(1, 2, 3, 4, 5, 6, 7, 8, 9) == 1936);
+
+  imu bare9: Fn(int, int, int, int, int, int, int, int, int) -> int = plain9;
+
+  check(bare9(1, 2, 3, 4, 5, 6, 7, 8, 9) == 936);
+
+  showln(ninth_float(1, 2, 3, 4, 5, 6, 7, 8, 2.5));
+  showln(add8(1, 2, 3, 4, 5, 6, 7, 8));
+  showln(add9(1, 2, 3, 4, 5, 6, 7, 8, 9));
+  showln(bare9(1, 2, 3, 4, 5, 6, 7, 8, 9));
+  showln("DONE");
+}
+
+-- EXPECTED OUTPUT:
+-- 3.5
+-- 1036
+-- 1936
+-- 936
+-- DONE

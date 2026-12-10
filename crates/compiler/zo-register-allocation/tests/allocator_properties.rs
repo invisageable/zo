@@ -25,6 +25,7 @@ fn empty_result(n: usize) -> RegAlloc {
     function_info: HashMap::default(),
     struct_return_fns: HashMap::default(),
     enum_payload_struct_fields: HashMap::default(),
+    stack_operands: HashMap::default(),
   }
 }
 

@@ -1,0 +1,262 @@
+-- tests-run-pass: a call whose operands outnumber the free
+-- registers. A function's parameters hold their registers until
+-- its first call, so loading eight of them evicts the first, and
+-- the call has to read that one from its spill slot. Every sink
+-- folds its arguments so that each sits in its own decimal
+-- position: a dropped, repeated or reordered argument changes the
+-- result.
+-- @cmd — zo run call_spilled_operands.zo
+
+fun sink8(
+  a: int,
+  b: int,
+  c: int,
+  d: int,
+  e: int,
+  f: int,
+  g: int,
+  h: int,
+) -> int {
+  imu low: int = a + b * 10 + c * 100 + d * 1000;
+  imu high: int = e + f * 10 + g * 100 + h * 1000;
+
+  return low + high * 10000;
+}
+
+fun forward8(
+  a: int,
+  b: int,
+  c: int,
+  d: int,
+  e: int,
+  f: int,
+  g: int,
+  h: int,
+) -> int {
+  return sink8(a, b, c, d, e, f, g, h);
+}
+
+fun reverse8(
+  a: int,
+  b: int,
+  c: int,
+  d: int,
+  e: int,
+  f: int,
+  g: int,
+  h: int,
+) -> int {
+  return sink8(h, g, f, e, d, c, b, a);
+}
+
+fun repeat8(
+  a: int,
+  b: int,
+  c: int,
+  d: int,
+  e: int,
+  f: int,
+  g: int,
+  h: int,
+) -> int {
+  return sink8(a, a, c, d, e, f, g, h) + b;
+}
+
+fun forward8_plus(
+  a: int,
+  b: int,
+  c: int,
+  d: int,
+  e: int,
+  f: int,
+  g: int,
+  h: int,
+) -> int {
+  return sink8(a, b, c, d, e, f, g, h) + a + h;
+}
+
+fun sink10(
+  a: int,
+  b: int,
+  c: int,
+  d: int,
+  e: int,
+  f: int,
+  g: int,
+  h: int,
+  i: int,
+  j: int,
+) -> int {
+  return sink8(a, b, c, d, e, f, g, h) + i * 100000000 + j * 1000000000;
+}
+
+fun forward10(
+  a: int,
+  b: int,
+  c: int,
+  d: int,
+  e: int,
+  f: int,
+  g: int,
+  h: int,
+  i: int,
+  j: int,
+) -> int {
+  return sink10(a, b, c, d, e, f, g, h, i, j);
+}
+
+fun fsink8(
+  a: float,
+  b: float,
+  c: float,
+  d: float,
+  e: float,
+  f: float,
+  g: float,
+  h: float,
+) -> float {
+  imu low: float = a + b * 10.0 + c * 100.0 + d * 1000.0;
+  imu high: float = e + f * 10.0 + g * 100.0 + h * 1000.0;
+
+  return low + high * 10000.0;
+}
+
+fun fforward8(
+  a: float,
+  b: float,
+  c: float,
+  d: float,
+  e: float,
+  f: float,
+  g: float,
+  h: float,
+) -> float {
+  return fsink8(a, b, c, d, e, f, g, h);
+}
+
+fun mixed_sink(
+  a: int,
+  x: float,
+  b: int,
+  y: float,
+  c: int,
+  z: float,
+  d: int,
+  w: float,
+) -> float {
+  imu ints: int = a + b * 10 + c * 100 + d * 1000;
+
+  return (ints as float) + x * 0.1 + y * 0.01 + z * 0.001 + w * 0.0001;
+}
+
+fun mixed_forward(
+  a: int,
+  x: float,
+  b: int,
+  y: float,
+  c: int,
+  z: float,
+  d: int,
+  w: float,
+) -> float {
+  return mixed_sink(a, x, b, y, c, z, d, w);
+}
+
+fun forward8_in_loop(
+  a: int,
+  b: int,
+  c: int,
+  d: int,
+  e: int,
+  f: int,
+  g: int,
+  h: int,
+) -> int {
+  mut total: int = 0;
+
+  for _ := 0..3 {
+    total += sink8(a, b, c, d, e, f, g, h);
+  }
+
+  return total;
+}
+
+fun forward8_indirect(
+  a: int,
+  b: int,
+  c: int,
+  d: int,
+  e: int,
+  f: int,
+  g: int,
+  h: int,
+) -> int {
+  imu target: Fn(int, int, int, int, int, int, int, int) -> int = sink8;
+
+  return target(a, b, c, d, e, f, g, h);
+}
+
+struct Eight {
+  a: int,
+  b: int,
+  c: int,
+  d: int,
+  e: int,
+  f: int,
+  g: int,
+  h: int,
+}
+
+-- Eight computed fields with seven registers free: one field
+-- value has to be read from its spill slot.
+fun make_struct(
+  a: int,
+  b: int,
+  c: int,
+  d: int,
+  e: int,
+  f: int,
+  g: int,
+  h: int,
+) -> Eight {
+  return Eight { a = a + 1, b = b + 1, c = c + 1, d = d + 1, e = e + 1, f = f + 1, g = g + 1, h = h + 1 };
+}
+
+fun make_array(
+  a: int,
+  b: int,
+  c: int,
+  d: int,
+  e: int,
+  f: int,
+  g: int,
+  h: int,
+) -> []int {
+  return [a + 1, b + 1, c + 1, d + 1, e + 1, f + 1, g + 1, h + 1];
+}
+
+fun main() {
+  check(forward8(1, 2, 3, 4, 5, 6, 7, 8) == 87654321);
+  check(reverse8(1, 2, 3, 4, 5, 6, 7, 8) == 12345678);
+  check(repeat8(1, 2, 3, 4, 5, 6, 7, 8) == 87654311 + 2);
+  check(forward8_plus(1, 2, 3, 4, 5, 6, 7, 8) == 87654321 + 9);
+  check(forward10(1, 2, 3, 4, 5, 6, 7, 8, 9, 1) == 1987654321);
+  check(fforward8(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0) == 87654321.0);
+  check(forward8_in_loop(1, 2, 3, 4, 5, 6, 7, 8) == 87654321 * 3);
+  check(forward8_indirect(1, 2, 3, 4, 5, 6, 7, 8) == 87654321);
+
+  showln(make_struct(1, 2, 3, 4, 5, 6, 7, 8));
+  showln(make_array(1, 2, 3, 4, 5, 6, 7, 8));
+  showln(forward8(1, 2, 3, 4, 5, 6, 7, 8));
+  showln(forward10(1, 2, 3, 4, 5, 6, 7, 8, 9, 1));
+  showln(mixed_forward(1, 2.0, 3, 4.0, 5, 6.0, 7, 8.0));
+  showln("DONE");
+}
+
+-- EXPECTED OUTPUT:
+-- Eight { a = 2, b = 3, c = 4, d = 5, e = 6, f = 7, g = 8, h = 9 }
+-- [2, 3, 4, 5, 6, 7, 8, 9]
+-- 87654321
+-- 1987654321
+-- 7531.2468
+-- DONE
