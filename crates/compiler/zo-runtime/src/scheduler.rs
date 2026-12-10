@@ -18,11 +18,13 @@
 use crate::channel::PthreadPark;
 use crate::ctxsw::{Context, ctx_switch};
 use crate::net::Selector;
-use crate::task::{TaskState, ZoTask};
+use crate::task::{TaskPtr, TaskState, ZoTask};
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::os::raw::c_int;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 /// Opportunistic Selector poll fires once every N
@@ -35,6 +37,115 @@ use std::time::Duration;
 /// (64 × ~50 ns per ctx_switch) while eliminating 98%
 /// of the syscall traffic.
 const SELECTOR_POLL_INTERVAL: u32 = 64;
+
+/// How long an idle scheduler thread sleeps before it looks at
+/// its Selector again. A wake from another thread ends the sleep
+/// at once; only I/O readiness waits for the next look.
+const IDLE_WAIT: Duration = Duration::from_millis(50);
+
+/// [`IDLE_WAIT`] as the millisecond count `Selector::poll` takes.
+const IDLE_WAIT_MS: c_int = 50;
+
+/// Set once any other OS thread that can run zo code has been
+/// started (a `spawn thread`, a pool). Never cleared. While it is
+/// unset, an awaited task that is blocked with nothing runnable is
+/// a certain deadlock. Once set, another thread may still wake
+/// it, so the awaiter waits.
+static REMOTE_THREADS_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Record that another OS thread able to wake this one's tasks is
+/// about to exist. Called by the spawner, before the thread
+/// starts, so the flag is set by the time the new thread can send.
+pub(crate) fn note_remote_thread() {
+  REMOTE_THREADS_STARTED.store(true, Ordering::Release);
+}
+
+// ===== Wake inbox =====
+
+/// Tasks of one scheduler thread that another OS thread has
+/// woken. A task that has started running belongs to the thread
+/// that runs it: its stack and saved context are only consistent
+/// from there. So a waker on another thread never touches the
+/// task. It leaves the pointer here and the owner picks it up
+/// from its scheduler loop, by which point the task has switched
+/// out.
+///
+/// One per OS thread that parks a task or blocks in a scheduler
+/// loop, allocated on first use and never freed: wait lists hold
+/// `&'static` references to it, and the count is bounded by the
+/// number of threads.
+pub(crate) struct WakeInbox {
+  state: Mutex<InboxState>,
+  wakeup: Condvar,
+  /// Mirrors `!state.tasks.is_empty()`. Lets the owner skip the
+  /// lock on every dispatch where nothing arrived.
+  has_tasks: AtomicBool,
+}
+
+struct InboxState {
+  /// Woken tasks, in arrival order.
+  tasks: Vec<TaskPtr>,
+  /// Latched by `push` and `signal`, cleared by `wait`: a wakeup
+  /// that lands before the owner sleeps is not lost.
+  signaled: bool,
+}
+
+impl WakeInbox {
+  pub(crate) fn new() -> Self {
+    Self {
+      state: Mutex::new(InboxState {
+        tasks: Vec::new(),
+        signaled: false,
+      }),
+      wakeup: Condvar::new(),
+      has_tasks: AtomicBool::new(false),
+    }
+  }
+
+  /// Hand `task` to the owner thread. Callable from any thread.
+  pub(crate) fn push(&self, task: *mut ZoTask) {
+    let mut state = self.state.lock().expect("wake inbox poisoned");
+
+    state.tasks.push(TaskPtr(task));
+    state.signaled = true;
+    self.has_tasks.store(true, Ordering::Release);
+    self.wakeup.notify_one();
+  }
+
+  /// End the owner's current or next [`wait`](Self::wait) without
+  /// handing it a task. Callable from any thread.
+  pub(crate) fn signal(&self) {
+    let mut state = self.state.lock().expect("wake inbox poisoned");
+
+    state.signaled = true;
+    self.wakeup.notify_one();
+  }
+
+  /// Sleep until a `push` or `signal`, or for `timeout`. Returns
+  /// at once when one already arrived. Owner thread only.
+  pub(crate) fn wait(&self, timeout: Duration) {
+    let mut state = self.state.lock().expect("wake inbox poisoned");
+
+    if !state.signaled {
+      state = self
+        .wakeup
+        .wait_timeout(state, timeout)
+        .expect("wake inbox poisoned")
+        .0;
+    }
+
+    state.signaled = false;
+  }
+
+  /// Take every woken task. Owner thread only.
+  fn take(&self) -> Vec<TaskPtr> {
+    let mut state = self.state.lock().expect("wake inbox poisoned");
+
+    self.has_tasks.store(false, Ordering::Release);
+
+    std::mem::take(&mut state.tasks)
+  }
+}
 
 // ===== Scheduler state (thread-local) =====
 
@@ -71,6 +182,9 @@ pub struct SchedulerState {
   /// tick — eliminates ~98% of the kernel transitions
   /// (kevent / epoll_wait) on the hot scheduling path.
   tick: Cell<u32>,
+  /// Where other threads leave this thread's tasks when they
+  /// wake them. `None` until this thread first needs one.
+  inbox: Cell<Option<&'static WakeInbox>>,
 }
 
 impl SchedulerState {
@@ -82,7 +196,70 @@ impl SchedulerState {
       selector: RefCell::new(None),
       poll_batch: RefCell::new(Vec::new()),
       tick: Cell::new(0),
+      inbox: Cell::new(None),
     }
+  }
+
+  /// This thread's wake inbox, created on first use.
+  pub(crate) fn inbox(&self) -> &'static WakeInbox {
+    match self.inbox.get() {
+      Some(inbox) => inbox,
+      None => {
+        let inbox: &'static WakeInbox = Box::leak(Box::new(WakeInbox::new()));
+
+        self.inbox.set(Some(inbox));
+
+        inbox
+      }
+    }
+  }
+
+  /// Make `inbox` this thread's wake inbox. A pool creates its
+  /// workers' inboxes up front so it can signal a worker before
+  /// the worker has run anything.
+  pub(crate) fn adopt_inbox(&self, inbox: &'static WakeInbox) {
+    self.inbox.set(Some(inbox));
+  }
+
+  /// `true` when `inbox` belongs to this thread.
+  pub(crate) fn owns(&self, inbox: &WakeInbox) -> bool {
+    self
+      .inbox
+      .get()
+      .is_some_and(|mine| std::ptr::eq(mine, inbox))
+  }
+
+  /// Move every task another thread woke onto the run queue.
+  /// Returns `true` when there was one.
+  fn drain_inbox(&self) -> bool {
+    let Some(inbox) = self.inbox.get() else {
+      return false;
+    };
+
+    if !inbox.has_tasks.load(Ordering::Acquire) {
+      return false;
+    }
+
+    for task in inbox.take() {
+      // SAFETY: the task parked on this thread and switched out
+      // before this loop could run, and its waker gave up the
+      // pointer when it pushed it.
+      unsafe { (*task.0).state = TaskState::Ready };
+
+      self.enqueue(task.0);
+    }
+
+    true
+  }
+
+  /// The next task to run: one another thread woke, if any, then
+  /// the head of the run queue. Every scheduler loop takes its
+  /// tasks through here, so a remote wake is seen on the next
+  /// dispatch and cannot starve behind local tasks that keep
+  /// yielding.
+  fn next_ready(&self) -> Option<*mut ZoTask> {
+    self.drain_inbox();
+    self.pop_ready()
   }
 
   /// Returns the currently running task pointer, if a
@@ -116,7 +293,7 @@ impl SchedulerState {
   /// workers (`pool.rs`) to drain re-queued yielded /
   /// woken tasks from the thread-local run queue.
   pub fn pop_local(&self) -> Option<*mut ZoTask> {
-    self.pop_ready()
+    self.next_ready()
   }
 
   /// Whether the thread-local run queue has any ready
@@ -222,7 +399,7 @@ pub fn drain_all() {
   let nested = with(|s| s.current().is_some());
 
   loop {
-    let next = with(|s| s.pop_ready());
+    let next = with(|s| s.next_ready());
 
     match next {
       Some(task) => {
@@ -244,10 +421,13 @@ pub fn drain_all() {
         });
       }
       None => {
-        let timeout = if nested { 0 } else { -1 };
-        let woke = with(|s| drain_ready(s, timeout));
+        let woke = if nested {
+          with(|s| drain_ready(s, 0)) > 0
+        } else {
+          with(wait_for_io)
+        };
 
-        if woke == 0 {
+        if !woke {
           return;
         }
       }
@@ -271,7 +451,7 @@ pub unsafe fn drain_until_dead(until_dead: *mut ZoTask) {
       return;
     }
 
-    let next = with(|s| s.pop_ready());
+    let next = with(|s| s.next_ready());
 
     match next {
       Some(task) => {
@@ -281,16 +461,26 @@ pub unsafe fn drain_until_dead(until_dead: *mut ZoTask) {
       None => {
         // Idle-poll before declaring deadlock — the
         // awaited task may be parked on I/O.
-        let woke = with(|s| drain_ready(s, -1));
-        if woke == 0 {
-          // No one runnable AND no one parked on I/O,
-          // yet the awaited task isn't Dead — genuine
-          // deadlock. Loud abort beats a silent stall.
-          panic!(
-            "zo-scheduler deadlock: awaited task is Blocked \
-             but run queue is empty",
-          );
+        if with(wait_for_io) {
+          continue;
         }
+
+        // Nothing runnable and nothing parked on I/O. With
+        // another thread around, one of them may still wake
+        // the awaited task, so wait for it.
+        if REMOTE_THREADS_STARTED.load(Ordering::Acquire) {
+          with(|s| s.inbox()).wait(IDLE_WAIT);
+
+          continue;
+        }
+
+        // This thread is the only one that ever ran zo code,
+        // so nobody is left to wake the task — genuine
+        // deadlock. Loud abort beats a silent stall.
+        panic!(
+          "zo-scheduler deadlock: awaited task is Blocked \
+           but run queue is empty",
+        );
       }
     }
   }
@@ -458,6 +648,26 @@ fn drain_ready(s: &SchedulerState, timeout_ms: c_int) -> usize {
   n
 }
 
+/// Block until a task parked on I/O is ready, or until another
+/// thread wakes one of this thread's tasks. Returns `false`, at
+/// once, when no task waits on I/O: the caller then has nothing
+/// to block on here.
+///
+/// The Selector sleeps in the kernel, where a push to the wake
+/// inbox cannot reach it, so the sleep is cut into [`IDLE_WAIT`]
+/// slices and the inbox is checked between them.
+fn wait_for_io(s: &SchedulerState) -> bool {
+  loop {
+    if !s.selector_has_waiters() {
+      return false;
+    }
+
+    if drain_ready(s, IDLE_WAIT_MS) > 0 || s.drain_inbox() {
+      return true;
+    }
+  }
+}
+
 /// Non-blocking Selector poll — wake any I/O-parked
 /// tasks whose fds are ready and enqueue them. Returns
 /// the number of tasks woken. Exposed for `select.rs`'s
@@ -490,11 +700,10 @@ pub fn poll_io_nonblocking() -> usize {
 ///    I/O-parked task gets its turn before we loop.
 /// 3. Local queue empty — non-blocking Selector poll. If
 ///    it woke anything, loop.
-/// 4. Truly idle — block on `cv.wait_timeout` so we
-///    re-check both `notified` and the Selector every
-///    50 ms. A waker on another OS thread (future
-///    multi-scheduler) or an I/O readiness event will
-///    unblock us no later than the next tick.
+/// 4. Truly idle — sleep on this thread's wake inbox. A
+///    notification or a task woken by another OS thread ends
+///    the sleep at once; I/O readiness is seen no later than
+///    the next [`IDLE_WAIT`].
 pub(crate) fn park_thread_cooperative(park: &PthreadPark) {
   loop {
     // 1. Fast path: notification already arrived.
@@ -507,7 +716,7 @@ pub(crate) fn park_thread_cooperative(park: &PthreadPark) {
     }
 
     // 2. Dispatch a local task if any.
-    let next = with(|s| s.pop_ready());
+    let next = with(|s| s.next_ready());
 
     if let Some(task) = next {
       // SAFETY: pointer came from the run queue; the
@@ -538,21 +747,14 @@ pub(crate) fn park_thread_cooperative(park: &PthreadPark) {
       continue;
     }
 
-    // 4. Truly idle. Re-check `notified` under the lock
-    //    to close the race where `unpark()` fired
-    //    between the fast-path read and acquiring the
-    //    lock, then wait with a short timeout so we
-    //    keep polling the Selector for I/O wakes.
-    let guard = park.notified.lock().expect("PthreadPark poisoned");
-
-    if *guard {
-      return;
-    }
-
-    let _ = park
-      .cv
-      .wait_timeout(guard, Duration::from_millis(50))
-      .expect("PthreadPark wait poisoned");
+    // 4. Truly idle. Sleep on this thread's inbox, which both
+    //    kinds of wakeup reach: `PthreadPark::unpark` signals it
+    //    after latching `notified`, and a thread that wakes one
+    //    of our tasks pushes to it. The signal is latched too,
+    //    so one that lands between the checks above and this
+    //    wait ends the wait at once. The timeout keeps the
+    //    Selector polled for I/O wakes.
+    with(|s| s.inbox()).wait(IDLE_WAIT);
   }
 }
 
@@ -585,6 +787,32 @@ mod tests {
   use super::*;
   use crate::task::{zo_task_await, zo_task_spawn_2};
   use std::os::unix::io::RawFd;
+
+  /// A wakeup that arrives before the owner sleeps must end the
+  /// sleep: `signal` and `push` latch, `wait` consumes.
+  #[test]
+  fn wake_inbox_latches_a_wakeup_until_the_next_wait() {
+    let inbox = WakeInbox::new();
+    let long = Duration::from_secs(30);
+    let started = std::time::Instant::now();
+
+    inbox.signal();
+    inbox.wait(long);
+
+    inbox.push(std::ptr::null_mut());
+    inbox.wait(long);
+
+    assert!(started.elapsed() < long);
+    assert_eq!(inbox.take().len(), 1);
+
+    // Consumed: the next wait runs out its timeout.
+    let short = Duration::from_millis(20);
+    let started = std::time::Instant::now();
+
+    inbox.wait(short);
+
+    assert!(started.elapsed() >= short);
+  }
 
   /// Green task body: parks on `read_fd` via the
   /// Selector, yields with state `Blocked`, then reads

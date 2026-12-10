@@ -23,22 +23,21 @@
 //! send / recv and be woken by another green task on
 //! the same scheduler.
 //!
-//! Cross-OS-thread wake of a parked green task (e.g.
-//! `std::thread::spawn`ed helper sending to a channel
-//! whose receiver is a parked green task on the
-//! scheduler thread) is not supported — it would need
-//! a cross-scheduler wake primitive beyond the single-
-//! scheduler green-task model.
+//! A green task may also be woken from another OS thread (a
+//! `spawn thread` helper or a pool worker sending to a channel
+//! whose receiver is parked on the scheduler thread). The waker
+//! then hands the task to its owner's [`WakeInbox`] and never
+//! touches it: only the thread a task runs on resumes it.
 //!
 //! The `#[unsafe(no_mangle)] extern "C-unwind"` exports carry
 //! the ABI that the ARM codegen's `BL zo_chan_*`
 //! placeholders resolve against.
 
-use crate::scheduler;
-use crate::task::{TaskState, ZoTask};
+use crate::scheduler::{self, WakeInbox};
+use crate::task::{TaskPtr, TaskState};
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 
 /// Per-channel runtime state. Heap-allocated; zo code
 /// holds only the opaque `*mut ZoChan` handle.
@@ -65,31 +64,15 @@ struct ChannelInner {
 /// A parked caller on a channel wait list.
 #[derive(Clone)]
 enum Waiter {
-  /// Green task parked on the scheduler. On wake,
-  /// `state` transitions to `Ready` and the task is
-  /// re-enqueued.
-  Green(TaskPtr),
+  /// Green task parked on the scheduler, with the wake inbox of
+  /// the thread it parked on. On wake, `state` transitions to
+  /// `Ready` and the task is re-enqueued on that thread.
+  Green(TaskPtr, &'static WakeInbox),
   /// Non-task OS thread parked on a personal Condvar.
   /// On wake, the Condvar is signalled and the thread
   /// resumes.
   Pthread(Arc<PthreadPark>),
 }
-
-/// `*mut ZoTask` wrapper giving it `Send` — needed so
-/// `Waiter` can live in `Mutex<ChannelInner>` which
-/// requires `Send + Sync` for cross-thread access.
-///
-/// # Safety
-///
-/// Only one OS thread (the scheduler thread)
-/// dereferences the pointer at a time — the single-
-/// owner invariant. A multi-scheduler design would
-/// either keep this invariant (ship-the-box) or swap
-/// to task-ID lookup.
-#[derive(Copy, Clone)]
-struct TaskPtr(*mut ZoTask);
-
-unsafe impl Send for TaskPtr {}
 
 /// Per-wait parking primitive for non-task callers.
 /// Pair of `Mutex<bool>` + `Condvar` implements a
@@ -102,25 +85,27 @@ unsafe impl Send for TaskPtr {}
 pub(crate) struct PthreadPark {
   /// `true` once `unpark()` has been called.
   pub(crate) notified: Mutex<bool>,
-  pub(crate) cv: Condvar,
+  /// Wake inbox of the thread that parks here. That thread
+  /// sleeps on its inbox while it waits, so `unpark` signals it.
+  inbox: &'static WakeInbox,
 }
 
 impl PthreadPark {
+  /// A park for the calling thread.
   fn new() -> Self {
     Self {
       notified: Mutex::new(false),
-      cv: Condvar::new(),
+      inbox: scheduler::with(|s| s.inbox()),
     }
   }
 
-  /// Wake the parked thread. Latches the flag so a
-  /// subsequent `park()` returns immediately.
+  /// Wake the parked thread. Latches the flag first, so the
+  /// thread sees it whether the signal finds it asleep or about
+  /// to sleep.
   fn unpark(&self) {
-    let mut guard = self.notified.lock().expect("PthreadPark poisoned");
+    *self.notified.lock().expect("PthreadPark poisoned") = true;
 
-    *guard = true;
-
-    self.cv.notify_one();
+    self.inbox.signal();
   }
 }
 
@@ -168,8 +153,9 @@ fn park_and_register(waitlist: &mut VecDeque<Waiter>) -> ParkHandle {
   match scheduler::with(|s| s.current()) {
     Some(task) => {
       let ptr = TaskPtr(task);
+      let inbox = scheduler::with(|s| s.inbox());
 
-      waitlist.push_back(Waiter::Green(ptr));
+      waitlist.push_back(Waiter::Green(ptr, inbox));
 
       ParkHandle::Green(ptr)
     }
@@ -191,15 +177,22 @@ fn park_and_register(waitlist: &mut VecDeque<Waiter>) -> ParkHandle {
 /// same-thread channel ops to block.
 fn wake(w: Waiter) {
   match w {
-    // SAFETY: task ptr is valid while the green task
-    // remains in the Ready / Blocked states — the
-    // scheduler owns the Box via its `current` +
-    // `run_queue` references.
-    Waiter::Green(task) => unsafe {
-      (*task.0).state = TaskState::Ready;
+    Waiter::Green(task, inbox) => scheduler::with(|s| {
+      if s.owns(inbox) {
+        // SAFETY: the task parked on this thread, so this
+        // thread is the one that may touch it. The pointer is
+        // valid while the task is Ready or Blocked — the
+        // scheduler owns the Box.
+        unsafe { (*task.0).state = TaskState::Ready };
 
-      scheduler::with(|s| s.enqueue(task.0));
-    },
+        s.enqueue(task.0);
+      } else {
+        // The task belongs to another thread, which may still
+        // be switching it out. Leave it untouched and let its
+        // owner resume it.
+        inbox.push(task.0);
+      }
+    }),
     Waiter::Pthread(p) => p.unpark(),
   }
 }
@@ -574,7 +567,7 @@ pub unsafe extern "C-unwind" fn zo_chan_recv_timeout(
 
         guard.receivers.retain(|w| match w {
           Waiter::Pthread(p) => !std::sync::Arc::ptr_eq(p, &park),
-          Waiter::Green(_) => true,
+          Waiter::Green(..) => true,
         });
 
         drop(guard);
@@ -614,6 +607,66 @@ mod tests {
   use crate::task::{zo_task_await, zo_task_spawn};
 
   use std::sync::atomic::{AtomicU64, Ordering};
+
+  // ----- cross-thread wake -----
+
+  static PARKED_CHANNEL: AtomicU64 = AtomicU64::new(0);
+  static PARKED_RECEIVED: AtomicU64 = AtomicU64::new(0);
+
+  /// Green task body: blocks in `recv` on the channel published
+  /// through `PARKED_CHANNEL` and records what it gets.
+  extern "C-unwind" fn parked_receiver() {
+    let chan = PARKED_CHANNEL.load(Ordering::SeqCst) as *mut ZoChan;
+    let mut value = 0u64;
+
+    unsafe {
+      zo_chan_recv(chan, (&raw mut value).cast::<u8>());
+    }
+
+    PARKED_RECEIVED.store(value, Ordering::SeqCst);
+  }
+
+  /// A green task parked on this thread is woken by a `send`
+  /// from another OS thread and resumes here. Before the wake
+  /// inbox, the sender queued the task on its own scheduler,
+  /// where nothing ran it, and the await below reported a
+  /// deadlock.
+  #[test]
+  fn send_from_another_thread_wakes_a_parked_green_task() {
+    let chan = zo_chan_new(std::mem::size_of::<u64>(), 1);
+
+    PARKED_CHANNEL.store(chan as u64, Ordering::SeqCst);
+    PARKED_RECEIVED.store(0, Ordering::SeqCst);
+
+    let task = unsafe { zo_task_spawn(parked_receiver) };
+
+    scheduler::note_remote_thread();
+
+    let chan_addr = chan as usize;
+    let sender = std::thread::spawn(move || {
+      // Long enough for the awaiter below to run the receiver
+      // into its park.
+      std::thread::sleep(std::time::Duration::from_millis(100));
+
+      let value = 7u64;
+
+      unsafe {
+        zo_chan_send(chan_addr as *mut ZoChan, (&raw const value).cast::<u8>());
+      }
+    });
+
+    unsafe {
+      zo_task_await(task);
+    }
+
+    sender.join().expect("sender thread");
+
+    assert_eq!(PARKED_RECEIVED.load(Ordering::SeqCst), 7);
+
+    unsafe {
+      zo_chan_free(chan);
+    }
+  }
 
   // ----- pure pthread-context tests -----
   //

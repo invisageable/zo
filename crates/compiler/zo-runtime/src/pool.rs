@@ -31,75 +31,26 @@
 //! and call [`Pool::shutdown`] once that state says
 //! "all work done". Per-task `.join()` is a follow-up.
 
-use crate::scheduler;
-use crate::task::ZoTask;
+use crate::scheduler::{self, WakeInbox};
+use crate::task::{TaskPtr, ZoTask};
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 // ===== Types =====
-
-/// `*mut ZoTask` wrapper that crosses the `Send`
-/// boundary for stealing. Same pattern channels use
-/// for their wait lists — the pointer is safe to ship
-/// to another OS thread because only one worker holds
-/// it at a time (FIFO pop from the shared queue).
-#[derive(Copy, Clone)]
-struct TaskPtr(*mut ZoTask);
-
-// SAFETY: see type-level comment.
-unsafe impl Send for TaskPtr {}
 
 /// A worker's shared inbox. `Arc` + `Mutex` over a
 /// `VecDeque`. Local ops are uncontended; stealing is
 /// the only source of contention.
 type SharedQueue = Arc<Mutex<VecDeque<TaskPtr>>>;
 
-/// Parking primitive per worker. Flag-latched so an
-/// `unpark()` before `park()` still releases.
-struct WorkerPark {
-  notified: Mutex<bool>,
-  cv: Condvar,
-}
-
-impl WorkerPark {
-  fn new() -> Self {
-    Self {
-      notified: Mutex::new(false),
-      cv: Condvar::new(),
-    }
-  }
-
-  fn unpark(&self) {
-    let mut guard = self.notified.lock().expect("WorkerPark poisoned");
-
-    *guard = true;
-
-    self.cv.notify_one();
-  }
-
-  /// Park with a timeout so a stuck scheduler (e.g.
-  /// all workers idle, no external signal) still gets
-  /// a chance to observe the shutdown flag.
-  fn park_with_timeout(&self, dur: Duration) {
-    let mut guard = self.notified.lock().expect("WorkerPark poisoned");
-
-    if !*guard {
-      let (new_guard, _timeout) = self
-        .cv
-        .wait_timeout(guard, dur)
-        .expect("WorkerPark poisoned");
-
-      guard = new_guard;
-    }
-
-    // Clear the flag so the next park actually parks.
-    *guard = false;
-  }
-}
+/// How long an idle worker sleeps before it looks at the
+/// shutdown flag again. Submitted work and tasks woken from other
+/// threads end the sleep at once through the worker's wake inbox.
+const WORKER_IDLE_WAIT: Duration = Duration::from_millis(5);
 
 // ===== Public API =====
 
@@ -107,7 +58,11 @@ impl WorkerPark {
 /// work-stealing between workers.
 pub struct Pool {
   queues: Arc<Vec<SharedQueue>>,
-  parks: Arc<Vec<Arc<WorkerPark>>>,
+  /// Each worker's wake inbox. A worker sleeps on its own, so a
+  /// signal here is how the pool wakes it for new work or for
+  /// shutdown, and a push is how another thread returns a task
+  /// that parked on that worker.
+  inboxes: Arc<Vec<&'static WakeInbox>>,
   shutdown_flag: Arc<AtomicBool>,
   /// Running count of submitted-but-not-yet-completed
   /// tasks. Bumped on `spawn`, decremented when a task
@@ -130,8 +85,15 @@ impl Pool {
         .collect(),
     );
 
-    let parks: Arc<Vec<Arc<WorkerPark>>> =
-      Arc::new((0..n).map(|_| Arc::new(WorkerPark::new())).collect());
+    // Leaked like every wake inbox: a wait list may still name
+    // one after its worker is gone.
+    let inboxes: Arc<Vec<&'static WakeInbox>> = Arc::new(
+      (0..n)
+        .map(|_| &*Box::leak(Box::new(WakeInbox::new())))
+        .collect(),
+    );
+
+    scheduler::note_remote_thread();
 
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     let pending = Arc::new(AtomicUsize::new(0));
@@ -139,19 +101,25 @@ impl Pool {
     let handles: Vec<JoinHandle<()>> = (0..n)
       .map(|my_id| {
         let queues = Arc::clone(&queues);
-        let parks = Arc::clone(&parks);
+        let inbox = inboxes[my_id];
         let shutdown = Arc::clone(&shutdown_flag);
         let pending = Arc::clone(&pending);
 
         thread::spawn(move || {
-          worker_main(my_id, queues, parks, shutdown, pending)
+          worker_main(Worker {
+            id: my_id,
+            queues,
+            inbox,
+            shutdown,
+            pending,
+          })
         })
       })
       .collect();
 
     Self {
       queues,
-      parks,
+      inboxes,
       shutdown_flag,
       pending,
       handles,
@@ -198,6 +166,9 @@ impl Pool {
   /// shared queue, bump the pending count, and wake that
   /// worker. Shared by every `spawn*` arity.
   fn enqueue(&self, task: *mut ZoTask) {
+    // SAFETY: the task was just built and nothing else holds it.
+    unsafe { (*task).pool_owned = true };
+
     self.pending.fetch_add(1, Ordering::SeqCst);
 
     let idx = self.emptiest_worker();
@@ -207,7 +178,7 @@ impl Pool {
       .expect("pool queue poisoned")
       .push_back(TaskPtr(task));
 
-    self.parks[idx].unpark();
+    self.inboxes[idx].signal();
   }
 
   /// How many tasks are still in flight (submitted but
@@ -233,8 +204,8 @@ impl Pool {
   pub fn shutdown(mut self) {
     self.shutdown_flag.store(true, Ordering::SeqCst);
 
-    for p in self.parks.iter() {
-      p.unpark();
+    for inbox in self.inboxes.iter() {
+      inbox.signal();
     }
 
     for h in self.handles.drain(..) {
@@ -277,14 +248,34 @@ impl Pool {
 
 // ===== Worker loop =====
 
-fn worker_main(
-  my_id: usize,
+/// What one worker thread runs with.
+struct Worker {
+  /// Index of this worker's queue in `queues`.
+  id: usize,
+  /// Every worker's submission queue: this one's to drain, the
+  /// others' to steal from.
   queues: Arc<Vec<SharedQueue>>,
-  parks: Arc<Vec<Arc<WorkerPark>>>,
+  /// This worker's wake inbox.
+  inbox: &'static WakeInbox,
+  /// Set by `Pool::shutdown`.
   shutdown: Arc<AtomicBool>,
+  /// The pool's count of submitted tasks that are not dead yet.
   pending: Arc<AtomicUsize>,
-) {
+}
+
+fn worker_main(worker: Worker) {
+  let Worker {
+    id: my_id,
+    queues,
+    inbox,
+    shutdown,
+    pending,
+  } = worker;
   let n = queues.len();
+
+  // The pool signals this inbox for new work, and a task that
+  // parks on this worker names it in its wait-list entry.
+  scheduler::with(|s| s.adopt_inbox(inbox));
 
   loop {
     if shutdown.load(Ordering::SeqCst) {
@@ -305,7 +296,8 @@ fn worker_main(
 
     // 2. Drain from the thread-local scheduler — where
     //    yield / channel-wake re-queues this worker's
-    //    in-flight tasks.
+    //    in-flight tasks, including the ones another thread
+    //    woke through the inbox.
     let local = scheduler::with(|s| s.pop_local());
 
     if let Some(task) = local {
@@ -319,10 +311,10 @@ fn worker_main(
       continue;
     }
 
-    // 4. Nothing to do — park briefly. Timeout so we
-    //    still observe the shutdown flag promptly
-    //    without anyone unparking us.
-    parks[my_id].park_with_timeout(Duration::from_millis(5));
+    // 4. Nothing to do — sleep on the inbox. Timeout so we
+    //    still observe the shutdown flag promptly without
+    //    anyone signalling us.
+    inbox.wait(WORKER_IDLE_WAIT);
   }
 }
 
@@ -336,11 +328,20 @@ fn run_task(tp: TaskPtr, pending: &Arc<AtomicUsize>) {
   // pool queue. Only this worker holds it until it
   // re-enters the thread-local scheduler's state
   // machine via `run_one_external`.
+  let pool_owned = unsafe { (*tp.0).pool_owned };
+
   unsafe { scheduler::run_one_external(tp.0) };
 
-  // SAFETY: same — task pointer still live; `state`
-  // reflects the post-switch transition.
-  let is_dead = unsafe { (*tp.0).state == crate::task::TaskState::Dead };
+  // A worker also runs tasks the pool does not own: a pool task
+  // may `spawn` children, and one that parks is resumed from this
+  // worker's own queue. Those belong to their awaiter, or to the
+  // scheduler when detached, which may already have freed the
+  // task: `tp.0` must not be read here for them.
+  //
+  // SAFETY: a pool-owned task is live until this function frees
+  // it, so reading `state` is sound once ownership is known.
+  let is_dead =
+    pool_owned && unsafe { (*tp.0).state == crate::task::TaskState::Dead };
 
   if is_dead {
     pending.fetch_sub(1, Ordering::SeqCst);

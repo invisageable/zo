@@ -70,6 +70,20 @@ pub enum TaskOutcome {
   Panicked,
 }
 
+/// A `*mut ZoTask` that may sit in a queue another OS thread
+/// reads: a channel wait list, a pool's submission queue, a wake
+/// inbox.
+///
+/// # Safety
+///
+/// Sending the pointer is sound because a queue transfers the
+/// task: whoever pops it is the only one that touches the task
+/// until it queues it again.
+#[derive(Copy, Clone)]
+pub(crate) struct TaskPtr(pub(crate) *mut ZoTask);
+
+unsafe impl Send for TaskPtr {}
+
 /// A task — either a green task multiplexed on the
 /// scheduler or a dedicated OS thread. Two-tier spawn
 /// surfaces both kinds through the same `*mut ZoTask`
@@ -109,6 +123,11 @@ pub struct ZoTask {
   /// Tasks that have parked on `await`-ing this one.
   /// Green-only.
   pub waiters: Vec<*mut ZoTask>,
+  /// Set by a pool when it takes the task in. The pool frees such
+  /// a task when it dies and counts it as pending until then. A
+  /// task a pool worker merely runs, like one spawned from inside
+  /// a pool task, is not the pool's to free. Green-only.
+  pub pool_owned: bool,
   /// Set by `zo_task_detach` when the program discards the
   /// handle: nobody will await this task, so the scheduler frees
   /// it as soon as it is dead. Green-only.
@@ -273,6 +292,7 @@ impl ZoTask {
       _stack: Some(stack),
       user_entry_addr: user_entry as *const () as u64,
       waiters: Vec::new(),
+      pool_owned: false,
       detached: false,
       cancelled: AtomicBool::new(false),
       user_args: SpawnArgs::default(),
@@ -310,6 +330,7 @@ impl ZoTask {
       _stack: Some(stack),
       user_entry_addr: user_entry as *const () as u64,
       waiters: Vec::new(),
+      pool_owned: false,
       detached: false,
       cancelled: AtomicBool::new(false),
       user_args: SpawnArgs([arg0, 0, 0, 0, 0, 0, 0, 0]),
@@ -342,6 +363,7 @@ impl ZoTask {
       _stack: Some(stack),
       user_entry_addr: user_entry as *const () as u64,
       waiters: Vec::new(),
+      pool_owned: false,
       detached: false,
       cancelled: AtomicBool::new(false),
       user_args: SpawnArgs([arg0, arg1, 0, 0, 0, 0, 0, 0]),
@@ -372,6 +394,7 @@ impl ZoTask {
       _stack: Some(stack),
       user_entry_addr,
       waiters: Vec::new(),
+      pool_owned: false,
       detached: false,
       cancelled: AtomicBool::new(false),
       user_args: args,
@@ -405,6 +428,7 @@ impl ZoTask {
       _stack: Some(stack),
       user_entry_addr: user_entry as *const () as u64,
       waiters: Vec::new(),
+      pool_owned: false,
       detached: false,
       cancelled: AtomicBool::new(false),
       user_args: SpawnArgs([arg0, arg1, arg2, 0, 0, 0, 0, 0]),
@@ -434,6 +458,7 @@ impl ZoTask {
       _stack: None,
       user_entry_addr: 0,
       waiters: Vec::new(),
+      pool_owned: false,
       detached: false,
       cancelled: AtomicBool::new(false),
       user_args: SpawnArgs::default(),
@@ -810,6 +835,8 @@ pub unsafe fn spawn_thread(user_entry: extern "C-unwind" fn()) -> *mut ZoTask {
   let threaded = unsafe { (*task).threaded.as_ref().unwrap() };
   let outcome = Arc::clone(&threaded.outcome);
 
+  scheduler::note_remote_thread();
+
   let join = thread::spawn(move || {
     // `catch_unwind` needs `FnOnce()`; wrap the extern
     // fn in a closure. Zero captures.
@@ -862,6 +889,8 @@ pub unsafe fn spawn_thread_args(
   // construction of `new_threaded_shell`.
   let threaded = unsafe { (*task).threaded.as_ref().unwrap() };
   let outcome = Arc::clone(&threaded.outcome);
+
+  scheduler::note_remote_thread();
 
   let join = thread::spawn(move || {
     // SAFETY: caller contract on `user_entry_addr`.

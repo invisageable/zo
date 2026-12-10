@@ -1,0 +1,41 @@
+-- tests-run-pass: a value sent from an OS thread wakes a green
+-- task parked on the channel. The consumer runs first and blocks
+-- in `recv`: `main` drives it while waiting on `done`. The
+-- producer thread sends only after a long loop, so its `send`
+-- finds the consumer already parked and has to wake it on the
+-- thread that owns it.
+-- @cmd — zo run concurrency_thread_wakes_task.zo
+
+fun consumer(rx: Rx<int>, done: Tx<int>) {
+  imu value: int = rx.recv();
+
+  done.send(value + 1);
+}
+
+fun producer(tx: Tx<int>) {
+  mut spin: int = 0;
+
+  for i := 0..200000000 => spin += i;
+
+  tx.send(41);
+}
+
+fun main() {
+  nursery {
+    imu (tx, rx) := channel();
+    imu (done_tx, done_rx) := channel();
+
+    spawn consumer(rx, done_tx);
+    spawn thread producer(tx);
+
+    imu result: int = done_rx.recv();
+
+    showln("result {result}");
+  }
+
+  showln("DONE");
+}
+
+-- EXPECTED OUTPUT:
+-- result 42
+-- DONE

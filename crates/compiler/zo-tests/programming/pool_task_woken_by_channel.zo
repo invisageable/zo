@@ -1,0 +1,34 @@
+load core::pool::*;
+
+-- tests-run-pass: a pool task parked in `recv` is woken by a
+-- `send` from the main thread. The worker blocks first: `main`
+-- sends only after a long loop. The wake has to reach the worker
+-- thread that owns the task.
+-- @cmd — zo run pool_task_woken_by_channel.zo
+
+fun worker(rx: Rx<int>) {
+  imu value: int = rx.recv();
+
+  showln("worker got {value}");
+}
+
+fun main() {
+  imu pool: Pool = spawn_pool(2);
+  imu (tx, rx) := channel();
+
+  pool.run1(worker, rx as s64);
+
+  mut spin: int = 0;
+
+  for i := 0..200000000 => spin += i;
+
+  tx.send(42);
+  pool.wait();
+  pool.shutdown();
+
+  showln("DONE");
+}
+
+-- EXPECTED OUTPUT:
+-- worker got 42
+-- DONE
