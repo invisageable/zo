@@ -17,6 +17,7 @@ use reactive::ReactiveJs;
 use zo_codegen_backend::WebBundle;
 use zo_interner::Interner;
 use zo_sir::Sir;
+use zo_ui_protocol::ui::{has_image_extension, is_remote_url};
 use zo_ui_protocol::{Attr, ElementTag, PropValue, UiCommand};
 
 use std::path::{Path, PathBuf};
@@ -106,13 +107,13 @@ impl WebGen {
           continue;
         };
 
-        if src.starts_with("http://") || src.starts_with("https://") {
+        if is_remote_url(src) {
           continue;
         }
 
         let path = Path::new(src.as_str());
 
-        if !path.is_absolute() {
+        if !path.is_absolute() || !has_image_extension(path) {
           continue;
         }
 

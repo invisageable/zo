@@ -228,6 +228,7 @@ const fn entry(kind: ErrorKind) -> (&'static str, u16) {
     ErrorKind::CapturingClosureAsFnPointer => {
       ("capturing-closure-as-fn-pointer", 711)
     }
+    ErrorKind::LinkPathNotFileName => ("link-path-not-file-name", 712),
 
     // --- Entry point & misc (E0800 .. E0899) ---
     ErrorKind::MissingMainFunction => ("missing-main-function", 800),

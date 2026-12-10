@@ -15,7 +15,7 @@ use zo_reporter::{
 use zo_sir::{
   BinOp, ComputedBinding, ConditionalBinding, ImportKind, Insn, LinkEntry,
   LinkPath, LinkResolution, LinkSpec, ListBinding, ListItemCmd, LoadSource,
-  NurseryKind, Sir, SpawnKind, TemplateBindings, UnOp,
+  NurseryKind, Sir, SpawnKind, TemplateBindings, UnOp, is_library_file_name,
 };
 use zo_span::Span;
 use zo_template_optimizer::TemplateOptimizer;
@@ -78,6 +78,11 @@ pub struct ExecuteOutput {
 /// Far past any real component tree; exceeding it reports
 /// `CircularComponent` with the chain.
 const MAX_COMPONENT_DEPTH: usize = 64;
+
+/// dyld's prefix for a library that sits next to the executable.
+/// Mirrors `zo_writer_macho::EXECUTABLE_PATH_PREFIX`: a local copy
+/// keeps the executor free of a Mach-O dependency for one string.
+const EXECUTABLE_PATH_PREFIX: &str = "@executable_path/";
 
 /// One registered component body fragment.
 #[derive(Clone)]
@@ -3016,6 +3021,12 @@ impl<'a> Executor<'a> {
 
     for (pack, entry) in failed {
       if !used_packs.contains(&pack) {
+        continue;
+      }
+
+      if let Some(span) = self.staged_link_path_with_directory(&entry) {
+        self.report(ErrorKind::LinkPathNotFileName, span);
+
         continue;
       }
 
@@ -24461,6 +24472,29 @@ impl<'a> Executor<'a> {
     None
   }
 
+  /// Span of the first staged path in `entry` that carries a
+  /// directory part: a `system` path under `@executable_path/`
+  /// or a `vendor` name. `resolve_link_entry` refuses such an
+  /// entry, and this tells the user why.
+  fn staged_link_path_with_directory(&self, entry: &LinkEntry) -> Option<Span> {
+    let staged_system = entry.system.and_then(|path| {
+      self
+        .interner
+        .get(path.value)
+        .strip_prefix(EXECUTABLE_PATH_PREFIX)
+        .map(|name| (name, path.span))
+    });
+    let vendor = entry
+      .vendor
+      .map(|path| (self.interner.get(path.value), path.span));
+
+    [staged_system, vendor]
+      .into_iter()
+      .flatten()
+      .find(|(name, _)| !is_library_file_name(name))
+      .map(|(_, span)| span)
+  }
+
   /// Walk a `LinkEntry`'s `system → vendor → None`
   /// resolution chain. Caller emits a diagnostic on
   /// `None` when at least one of system / vendor was
@@ -24474,19 +24508,18 @@ impl<'a> Executor<'a> {
   /// load-command region is fixed at 1 KiB and absolute
   /// vendor paths overflow it.
   fn resolve_link_entry(&mut self, entry: &LinkEntry) -> Option<Symbol> {
-    // Mirrors `zo_writer_macho::EXECUTABLE_PATH_PREFIX` —
-    // local copy so the executor doesn't pull a mach-o
-    // dep just for one string. dyld contract; both sides
-    // update together if it ever changes.
-    const EXECUTABLE_PATH_PREFIX: &str = "@executable_path/";
-
     if let Some(LinkPath { value, .. }) = entry.system {
       let path = self.interner.get(value);
 
-      if path.starts_with(EXECUTABLE_PATH_PREFIX)
-        || std::path::Path::new(path).exists()
-        || is_dyld_resolvable_system_path(path)
-      {
+      let resolves = match path.strip_prefix(EXECUTABLE_PATH_PREFIX) {
+        Some(name) => is_library_file_name(name),
+        None => {
+          std::path::Path::new(path).exists()
+            || is_dyld_resolvable_system_path(path)
+        }
+      };
+
+      if resolves {
         return Some(value);
       }
     }
@@ -24494,6 +24527,11 @@ impl<'a> Executor<'a> {
     if let Some(LinkPath { value, .. }) = entry.vendor {
       let vendor_dir = self.vendor_dir.as_ref()?;
       let name = self.interner.get(value);
+
+      if !is_library_file_name(name) {
+        return None;
+      }
+
       let candidate = vendor_dir.join(name);
 
       if candidate.exists() {

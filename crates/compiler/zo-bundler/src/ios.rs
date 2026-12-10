@@ -9,6 +9,8 @@
 pub mod device;
 pub mod simulator;
 
+use zo_ui_protocol::ui::{has_image_extension, is_remote_url};
+
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -81,15 +83,15 @@ pub fn bundle(spec: &BundleSpec) -> io::Result<()> {
 }
 
 /// Local image source paths the program's stylesheets reference,
-/// resolved to absolute against the build working directory. URLs and
-/// missing files are skipped — only existing local files are bundled.
-fn collect_local_assets(stylesheets: &[&str]) -> Vec<PathBuf> {
+/// resolved to absolute against the build working directory. URLs,
+/// missing files and files that are not images are skipped.
+pub(crate) fn collect_local_assets(stylesheets: &[&str]) -> Vec<PathBuf> {
   let cwd = std::env::current_dir().unwrap_or_default();
   let mut assets: Vec<PathBuf> = Vec::new();
 
   for css in stylesheets {
     for url in zo_ui_protocol::style::css::parse(css).images {
-      if url.starts_with("http://") || url.starts_with("https://") {
+      if is_remote_url(&url) {
         continue;
       }
 
@@ -100,7 +102,10 @@ fn collect_local_assets(stylesheets: &[&str]) -> Vec<PathBuf> {
         cwd.join(path)
       };
 
-      if absolute.exists() && !assets.contains(&absolute) {
+      if absolute.is_file()
+        && has_image_extension(&absolute)
+        && !assets.contains(&absolute)
+      {
         assets.push(absolute);
       }
     }

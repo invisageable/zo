@@ -1,4 +1,8 @@
+use crate::app_bundle_path;
+use crate::ios::collect_local_assets;
 use crate::ios::device::{self, Artifact, Os};
+
+use std::path::{Path, PathBuf};
 
 /// A captured `simctl list devices available` listing: every runtime
 /// family, parenthesized device names, and one booted device.
@@ -180,4 +184,56 @@ fn watch_artifact_rejects_an_iphone() {
 
   assert!(message.contains("watchOS device"), "{message}");
   assert!(message.contains("Apple Watch"), "{message}");
+}
+
+#[test]
+fn app_bundle_path_appends_the_extension() {
+  assert_eq!(
+    app_bundle_path(Path::new("out/counter")),
+    PathBuf::from("out/counter.app")
+  );
+}
+
+#[test]
+fn app_bundle_path_keeps_a_dotted_name_whole() {
+  assert_eq!(
+    app_bundle_path(Path::new("out/my.project")),
+    PathBuf::from("out/my.project.app")
+  );
+  assert_eq!(
+    app_bundle_path(Path::new("out.v2")),
+    PathBuf::from("out.v2.app")
+  );
+}
+
+#[test]
+fn app_bundle_path_keeps_an_explicit_app_name() {
+  assert_eq!(
+    app_bundle_path(Path::new("dist/Counter.app")),
+    PathBuf::from("dist/Counter.app")
+  );
+}
+
+/// A stylesheet can name any file on the build machine. Only an
+/// image reaches the bundle: this crate's manifest exists on disk
+/// and must still be left out.
+#[test]
+fn local_assets_keep_images_and_drop_other_files() {
+  let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+  let image = manifest_dir
+    .join(
+      "../zo-tests/assets/images/iOS-7-dark-mod-iphone-wallpaper-ar72014.jpeg",
+    )
+    .canonicalize()
+    .expect("the test image exists");
+  let manifest = manifest_dir.join("Cargo.toml");
+  let css = format!(
+    ".a {{ background-image: url(\"{}\"); }}\n\
+     .b {{ background-image: url(\"{}\"); }}",
+    image.display(),
+    manifest.display(),
+  );
+
+  assert!(manifest.is_file());
+  assert_eq!(collect_local_assets(&[&css]), vec![image]);
 }

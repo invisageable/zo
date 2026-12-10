@@ -2,7 +2,10 @@
 //!
 //! Flat, cache-friendly layouts following Data-Oriented Design.
 
-use std::path::PathBuf;
+#[cfg(test)]
+mod tests;
+
+use std::path::{Component, Path, PathBuf};
 
 /// Central build state that flows through all pipeline stages.
 #[derive(Debug)]
@@ -60,18 +63,40 @@ impl BuildContext {
   }
 }
 
+/// Returns `true` when `name` is usable as a project or binary
+/// name. The name becomes a file name in the output directory and
+/// a quoted string in `fret.oz`, so it must be one path component
+/// with no quote, backslash or control character.
+pub fn is_valid_name(name: &str) -> bool {
+  !name.is_empty()
+    && name != "."
+    && name != ".."
+    && !name
+      .chars()
+      .any(|c| matches!(c, '/' | '\\' | '"') || c.is_control())
+}
+
+/// Returns `true` when `path` stays inside the directory it is
+/// joined to: relative, with no `..` component.
+pub fn is_project_relative(path: &Path) -> bool {
+  path.components().next().is_some()
+    && path
+      .components()
+      .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
 /// Parsed representation of a fret.oz configuration file.
 #[derive(Debug)]
 pub struct ProjectConfig {
-  /// Project name (must be valid identifier)
+  /// Project name. Satisfies [`is_valid_name`].
   pub name: String,
   /// Project version (semantic versioning)
   pub version: Version,
-  /// Defaults to "src/main.zo".
+  /// Relative to the project root. Defaults to "src/main.zo".
   pub entry_point: PathBuf,
-  /// Defaults to "src".
+  /// Relative to the project root. Defaults to "src".
   pub source_dir: PathBuf,
-  /// Defaults to project name.
+  /// Defaults to project name. Satisfies [`is_valid_name`].
   pub binary_name: String,
   /// 0-3, passed to zo-compiler.
   pub optimization_level: u8,

@@ -14,12 +14,34 @@ mod tests;
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Extension of an app container directory.
+const APP_EXTENSION: &str = "app";
 
 /// The reverse-DNS bundle identifier for a program named `name`, e.g.
 /// `house.compilords.counter`. Shared by every app container.
 pub fn bundle_id(name: &str) -> String {
   format!("house.compilords.{name}")
+}
+
+/// The `.app` container for the program at `binary`: the same
+/// path with `.app` appended, or `binary` itself when it already
+/// ends in `.app`. Appending keeps a dotted name whole
+/// (`my.project` gives `my.project.app`). Replacing the extension
+/// would give `my.app`, and the bundler deletes whatever sits at
+/// the path it is handed.
+pub fn app_bundle_path(binary: &Path) -> PathBuf {
+  if binary.extension().is_some_and(|ext| ext == APP_EXTENSION) {
+    return binary.to_path_buf();
+  }
+
+  let mut path = binary.as_os_str().to_owned();
+
+  path.push(".");
+  path.push(APP_EXTENSION);
+
+  PathBuf::from(path)
 }
 
 /// Mark a copied executable `rwxr-xr-x` — `fs::copy` drops the bit on

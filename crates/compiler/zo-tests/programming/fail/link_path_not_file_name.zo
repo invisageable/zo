@@ -1,0 +1,37 @@
+-! # how to errors: link_path_not_file_name.zo
+-!
+-! @cmd: `zo build link_path_not_file_name.zo`
+-!
+-! A `#link` library under `@executable_path/` is staged: zo
+-! copies it from its install directory to a `deps/` folder next
+-! to your binary. The text after the prefix is the name of that
+-! copy, so it must be a file name. A `..` or a `/` there would
+-! make the copy read or write outside the build output.
+
+pack escaping_lib;
+
+#link {
+  macos: "@executable_path/../../outside/libescape.dylib",
+  linux: "@executable_path/../../outside/libescape.so",
+}
+
+pub ffi some_escaping_func() -> int;
+
+fun main() {
+  -- Calling the FFI is what triggers the diagnostic.
+  imu _r: int = some_escaping_func();
+}
+
+-- EXPECTED OUTPUT:
+-- [E0712] Error • A staged `#link` library must be a file name
+--     ╭─[ link_path_not_file_name.zo:14:10 ]
+--     │
+--  14 │   macos: "@executable_path/../../outside/libescape.dylib",
+--     │          ────────────────────────┬───────────────────────
+--     │                                  ╰───────────────────────── this path has a directory part
+--     │
+--     │ Help • Write only the file name, like `@executable_path/libfoo.dylib` or `vendor: "libfoo.dylib"`
+--     │
+--     │ Note • zo copies a staged library next to your binary under this name.
+--     │       A directory part would copy a file from, or to, a place outside the build output
+-- ────╯

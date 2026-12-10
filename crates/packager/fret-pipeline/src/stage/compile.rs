@@ -60,11 +60,7 @@ impl Stage for CompileStage {
     );
     let binary_path = ctx.output_dir.join(&desired_binary_name);
 
-    let entry_source = if ctx.config.entry_point.is_absolute() {
-      ctx.config.entry_point.clone()
-    } else {
-      ctx.project_root.join(&ctx.config.entry_point)
-    };
+    let entry_source = ctx.project_root.join(&ctx.config.entry_point);
 
     let mut orchestrator = Orchestrator::new();
     let result = orchestrator.compile_batch(

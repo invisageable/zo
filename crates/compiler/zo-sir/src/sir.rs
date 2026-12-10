@@ -190,6 +190,18 @@ pub struct LinkEntry {
   pub vendor: Option<LinkPath>,
 }
 
+/// Returns `true` when `name` is a bare library file name: one
+/// path component, no directory part. The compiler copies a
+/// staged library from its install directory to the build output
+/// under this name, so a directory part would read or write
+/// outside both.
+pub fn is_library_file_name(name: &str) -> bool {
+  let mut components = std::path::Path::new(name).components();
+
+  matches!(components.next(), Some(std::path::Component::Normal(_)))
+    && components.next().is_none()
+}
+
 /// Outcome of the executor's `system → vendor` walk
 /// over a `#link`'s host entry. Codegen reads this to
 /// decide whether to emit an `LC_LOAD_DYLIB`. Compiler
@@ -1929,6 +1941,19 @@ impl UnOp {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn library_file_name_is_one_component() {
+    assert!(is_library_file_name("libraylib.dylib"));
+    assert!(is_library_file_name("libzo_misato.so"));
+
+    assert!(!is_library_file_name(""));
+    assert!(!is_library_file_name(".."));
+    assert!(!is_library_file_name("../libescape.dylib"));
+    assert!(!is_library_file_name("../../.ssh/id_ed25519"));
+    assert!(!is_library_file_name("nested/libfoo.dylib"));
+    assert!(!is_library_file_name("/usr/lib/libfoo.dylib"));
+  }
 
   #[test]
   fn ui_commands_collects_only_targeted_templates() {

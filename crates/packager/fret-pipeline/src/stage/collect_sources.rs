@@ -16,11 +16,7 @@ impl Stage for CollectSources {
   }
 
   fn execute(&self, ctx: &mut BuildContext) -> Result<(), StageError> {
-    let source_dir = if ctx.config.source_dir.is_absolute() {
-      ctx.config.source_dir.clone()
-    } else {
-      ctx.project_root.join(&ctx.config.source_dir)
-    };
+    let source_dir = ctx.project_root.join(&ctx.config.source_dir);
 
     if !source_dir.exists() {
       return Err(StageError::SourceCollection(format!(
@@ -34,11 +30,7 @@ impl Stage for CollectSources {
 
     collect_zo_files(&source_dir, &mut ctx.source_files)?;
 
-    let entry_point = if ctx.config.entry_point.is_absolute() {
-      ctx.config.entry_point.clone()
-    } else {
-      ctx.project_root.join(&ctx.config.entry_point)
-    };
+    let entry_point = ctx.project_root.join(&ctx.config.entry_point);
 
     if !entry_point.exists() {
       return Err(StageError::SourceCollection(format!(

@@ -8,6 +8,7 @@ use zo_compiler::{Analyzed, Compiler, DiagnosticsConfig, Stage};
 use zo_error::Error;
 use zo_interner::Interner;
 use zo_sir::Sir;
+use zo_ui_protocol::ui::{has_image_extension, is_remote_url};
 use zo_ui_protocol::{Attr, ElementTag, PropValue, UiCommand};
 
 use std::path::{Path, PathBuf};
@@ -175,7 +176,7 @@ fn webview_app_path(args: &args::Args, source: &Path) -> PathBuf {
     (None, None) => source.with_extension(""),
   };
 
-  base.with_extension("app")
+  zo_bundler::app_bundle_path(&base)
 }
 
 /// The program's referenced local image files — `<img>` srcs and CSS
@@ -222,9 +223,10 @@ fn webview_assets(
 }
 
 /// Resolve `src` against `base_dir` and add it to `assets` when it's a
-/// local file that exists (skipping remote URLs and duplicates).
+/// local image file that exists (skipping remote URLs, duplicates and
+/// files that are not images).
 fn push_asset(src: &str, base_dir: &Path, assets: &mut Vec<PathBuf>) {
-  if src.starts_with("http://") || src.starts_with("https://") {
+  if is_remote_url(src) {
     return;
   }
 
@@ -235,7 +237,10 @@ fn push_asset(src: &str, base_dir: &Path, assets: &mut Vec<PathBuf>) {
     base_dir.join(path)
   };
 
-  if absolute.is_file() && !assets.contains(&absolute) {
+  if absolute.is_file()
+    && has_image_extension(&absolute)
+    && !assets.contains(&absolute)
+  {
     assets.push(absolute);
   }
 }

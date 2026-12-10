@@ -464,6 +464,9 @@ pub(crate) fn error_message(kind: ErrorKind) -> &'static str {
     ErrorKind::LinkResolutionFailed => {
       "Cannot resolve `#link` — neither system nor vendor library found"
     }
+    ErrorKind::LinkPathNotFileName => {
+      "A staged `#link` library must be a file name"
+    }
 
     // Entry-point errors.
     ErrorKind::MissingMainFunction => "`main` function not found",
@@ -653,6 +656,7 @@ fn error_label(kind: ErrorKind) -> &'static str {
 
     // FFI / `#link` errors.
     ErrorKind::LinkResolutionFailed => "library not found at this path",
+    ErrorKind::LinkPathNotFileName => "this path has a directory part",
 
     // Entry-point errors.
     ErrorKind::MissingMainFunction => {
@@ -807,6 +811,10 @@ fn error_help(kind: ErrorKind) -> Option<&'static str> {
       "Pass a top-level function or a closure that captures nothing — a bare function pointer carries no captured environment",
     ),
 
+    ErrorKind::LinkPathNotFileName => Some(
+      "Write only the file name, like `@executable_path/libfoo.dylib` or `vendor: \"libfoo.dylib\"`",
+    ),
+
     ErrorKind::MissingMainFunction => Some(
       "Every zo program needs a `fun main() { ... }` to be runnable. Add one as the entry point",
     ),
@@ -838,6 +846,9 @@ pub(crate) fn error_note(kind: ErrorKind) -> Option<&'static str> {
     ErrorKind::NumberTooLarge => {
       Some("The maximum value for integers is 2^64 - 1")
     }
+    ErrorKind::LinkPathNotFileName => Some(
+      "zo copies a staged library next to your binary under this name.\nA directory part would copy a file from, or to, a place outside the build output",
+    ),
     ErrorKind::EmptyCharLiteral | ErrorKind::EmptyCharLit => Some(
       "A `char` represents exactly one Unicode scalar.\nIt cannot be empty because it must have a value in memory",
     ),

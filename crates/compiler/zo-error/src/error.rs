@@ -455,6 +455,12 @@ pub enum ErrorKind {
   // builds and runs.
   LinkResolutionFailed,
 
+  // A `#link` entry names a staged library (`vendor`, or a
+  // `system` path under `@executable_path/`) with a directory
+  // part. The compiler copies staged libraries by name, so a
+  // directory part would reach outside the build output.
+  LinkPathNotFileName,
+
   // Emitted by `zo-analyzer` at the top of `analyze` when
   // the entry tree carries no top-level `fun main`
   // declaration. Caught before SIR construction so an

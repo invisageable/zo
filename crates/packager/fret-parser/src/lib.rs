@@ -5,7 +5,9 @@
 
 use fret_tokenizer::Tokenizer;
 use fret_tokens::{Token, TokenKind};
-use fret_types::{ProjectConfig, StageError, Version};
+use fret_types::{
+  ProjectConfig, StageError, Version, is_project_relative, is_valid_name,
+};
 
 use std::path::PathBuf;
 
@@ -91,7 +93,7 @@ impl<'src> Parser<'src> {
         "name" => {
           let value =
             self.consume_string("Expected string value for 'name'")?;
-          name = Some(value);
+          name = Some(self.checked_name("name", value)?);
         }
         "version" => {
           let value =
@@ -109,17 +111,17 @@ impl<'src> Parser<'src> {
         "entry_point" => {
           let value =
             self.consume_string("Expected string value for 'entry_point'")?;
-          entry_point = Some(PathBuf::from(value));
+          entry_point = Some(self.checked_path("entry_point", value)?);
         }
         "source_dir" => {
           let value =
             self.consume_string("Expected string value for 'source_dir'")?;
-          source_dir = Some(PathBuf::from(value));
+          source_dir = Some(self.checked_path("source_dir", value)?);
         }
         "binary_name" => {
           let value =
             self.consume_string("Expected string value for 'binary_name'")?;
-          binary_name = Some(value);
+          binary_name = Some(self.checked_name("binary_name", value)?);
         }
         "optimization_level" => {
           let value = self
@@ -167,6 +169,45 @@ impl<'src> Parser<'src> {
       authors,
       license,
     })
+  }
+
+  /// Accept `value` as a project or binary name. A manifest comes
+  /// from whoever wrote the project, and the name becomes a file
+  /// in the output directory: a path here would let a project
+  /// write its binary anywhere.
+  fn checked_name(
+    &self,
+    field: &str,
+    value: String,
+  ) -> Result<String, StageError> {
+    if is_valid_name(&value) {
+      return Ok(value);
+    }
+
+    Err(self.error(&format!(
+      "'{field}' must be a file name without '/', '\\', '\"' or control \
+       characters, got \"{}\"",
+      value.escape_default()
+    )))
+  }
+
+  /// Accept `value` as a path below the project root.
+  fn checked_path(
+    &self,
+    field: &str,
+    value: String,
+  ) -> Result<PathBuf, StageError> {
+    let path = PathBuf::from(value);
+
+    if is_project_relative(&path) {
+      return Ok(path);
+    }
+
+    Err(self.error(&format!(
+      "'{field}' must be a path inside the project, without a leading '/' \
+       or a '..' segment, got \"{}\"",
+      path.display()
+    )))
   }
 
   /// Parse a version string like "1.2.3".
@@ -326,7 +367,7 @@ impl<'src> Parser<'src> {
     let mut line = 1;
     let mut column = 1;
 
-    for (i, ch) in self.source.chars().enumerate() {
+    for (i, ch) in self.source.char_indices() {
       if i >= offset {
         break;
       }
@@ -423,6 +464,58 @@ mod tests {
     assert_eq!(config.binary_name, "my-app");
     assert_eq!(config.optimization_level, 3);
     assert!(!config.debug_symbols);
+  }
+
+  #[test]
+  fn test_error_binary_name_is_a_path() {
+    for binary_name in ["../../bin/git", "/usr/local/bin/git", "out/app"] {
+      let source = format!(
+        "@pack = (\n  name: \"app\",\n  binary_name: \"{binary_name}\",\n)\n"
+      );
+
+      let error = parse_config(&source).unwrap_err().to_string();
+
+      assert!(
+        error.contains("'binary_name' must be a file name"),
+        "{error}"
+      );
+    }
+  }
+
+  #[test]
+  fn test_error_name_is_a_path() {
+    let source = "@pack = (\n  name: \"../escape\",\n)\n";
+    let error = parse_config(source).unwrap_err().to_string();
+
+    assert!(error.contains("'name' must be a file name"), "{error}");
+  }
+
+  #[test]
+  fn test_error_paths_leave_the_project() {
+    for (field, value) in [
+      ("source_dir", "/"),
+      ("source_dir", "../sibling"),
+      ("entry_point", "/etc/main.zo"),
+      ("entry_point", "src/../../main.zo"),
+    ] {
+      let source =
+        format!("@pack = (\n  name: \"app\",\n  {field}: \"{value}\",\n)\n");
+
+      let error = parse_config(&source).unwrap_err().to_string();
+
+      assert!(
+        error.contains(&format!("'{field}' must be a path inside")),
+        "{error}"
+      );
+    }
+  }
+
+  #[test]
+  fn test_error_location_counts_characters_after_multibyte_text() {
+    let source = "-- café ☕\n@pack = (\n  nom: \"app\",\n)\n";
+    let error = parse_config(source).unwrap_err().to_string();
+
+    assert!(error.contains("line 3, column"), "{error}");
   }
 
   #[test]

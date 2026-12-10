@@ -1,6 +1,8 @@
 use crate::cmd::Handle;
 use crate::constants::{EXIT_CODE_ERROR, EXIT_CODE_SUCCESS};
 
+use fret_types::is_valid_name;
+
 use std::fs;
 use std::path::PathBuf;
 
@@ -13,6 +15,14 @@ pub(crate) struct Init {
 impl Init {
   /// Inits a `zo` project.
   fn init(&self) -> Result<PathBuf, String> {
+    if !is_valid_name(&self.name) {
+      return Err(format!(
+        "'{}' is not a project name: use a file name without '/', '\\', \
+         '\"' or control characters",
+        self.name.escape_default()
+      ));
+    }
+
     let project_dir = std::env::current_dir()
       .map_err(|e| format!("{e}"))?
       .join(&self.name);

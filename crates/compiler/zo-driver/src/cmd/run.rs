@@ -189,7 +189,7 @@ impl Run {
       &output_path,
     )?;
 
-    let app = output_path.with_extension("app");
+    let app = zo_bundler::app_bundle_path(&output_path);
     let bundle_id = zo_bundler::bundle_id(name);
     let simulator = Simulator::new(&device.udid);
 

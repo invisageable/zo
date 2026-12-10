@@ -2879,6 +2879,7 @@ impl RuntimeNeeds {
         // copy over the linker-chosen one.
         if let Some(rest) = interner.get(*sym).strip_prefix("@executable_path/")
           && rest != RUNTIME_STAGED_DYLIB
+          && zo_sir::is_library_file_name(rest)
         {
           needs.dylib_basenames.push(rest.to_owned());
         }
@@ -2985,7 +2986,7 @@ fn bundle_ios(target: Target, output_path: &std::path::Path, sir: &Sir) {
     return;
   };
 
-  let app_dir = output_path.with_extension("app");
+  let app_dir = zo_bundler::app_bundle_path(output_path);
   let bundle_id = zo_bundler::bundle_id(name);
 
   let stylesheets = sir.stylesheets();

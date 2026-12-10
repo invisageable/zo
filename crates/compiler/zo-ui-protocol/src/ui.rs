@@ -101,13 +101,51 @@ fn rewrite_path_in_place(src: &mut String, base_dir: &Path) {
 }
 
 /// `true` when `src` is an `http://` or `https://` URL.
-fn is_remote_url(src: &str) -> bool {
+pub fn is_remote_url(src: &str) -> bool {
   src.starts_with("http://") || src.starts_with("https://")
+}
+
+/// File extensions a bundler copies for an `<img>` source or a
+/// CSS image.
+const IMAGE_EXTENSIONS: [&str; 9] = [
+  "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif",
+];
+
+/// `true` when `path` names an image by its extension. A program
+/// can point an image source at any file on the build machine,
+/// and the bundlers copy what it points at into the shipped app.
+/// Copying images only keeps keys and configuration files out of
+/// that output.
+pub fn has_image_extension(path: &Path) -> bool {
+  path
+    .extension()
+    .and_then(|extension| extension.to_str())
+    .is_some_and(|extension| {
+      IMAGE_EXTENSIONS
+        .iter()
+        .any(|image| extension.eq_ignore_ascii_case(image))
+    })
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn image_extension_accepts_images_in_any_case() {
+    assert!(has_image_extension(Path::new("assets/logo.png")));
+    assert!(has_image_extension(Path::new("/abs/photo.JPEG")));
+    assert!(has_image_extension(Path::new("icon.svg")));
+  }
+
+  #[test]
+  fn image_extension_rejects_other_files() {
+    assert!(!has_image_extension(Path::new("/home/me/.ssh/id_ed25519")));
+    assert!(!has_image_extension(Path::new("../.env")));
+    assert!(!has_image_extension(Path::new("server.pem")));
+    assert!(!has_image_extension(Path::new("Info.plist")));
+    assert!(!has_image_extension(Path::new("png")));
+  }
 
   fn image(src: &str) -> UiCommand {
     UiCommand::Element {
