@@ -21,7 +21,7 @@
 use std::io;
 use std::ptr::NonNull;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 /// Reserved virtual region per task — large enough to
 /// accommodate the deepest recursion a zo program is
@@ -75,6 +75,26 @@ struct StackArena {
   slot_count: usize,
   total_bytes: usize,
   free: std::sync::Mutex<Vec<u32>>,
+  /// Per slot, the lowest committed address of the stack living
+  /// there, or [`SLOT_FREE`] when no task owns the slot. The fault
+  /// handler reads and lowers it; atomics are the only state a
+  /// signal handler may touch.
+  lows: Box<[AtomicUsize]>,
+}
+
+/// Value of a `StackArena::lows` entry whose slot has no owner.
+const SLOT_FREE: usize = 0;
+
+/// What the fault handler decided about a faulting address.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Fault {
+  /// The page now is readable and writable: retry the access.
+  Committed,
+  /// The address is in a stack's guard page: the task ran out of
+  /// stack.
+  StackOverflow,
+  /// The address belongs to no live task stack.
+  NotAStack,
 }
 
 unsafe impl Send for StackArena {}
@@ -108,7 +128,20 @@ impl StackArena {
       slot_count: slots,
       total_bytes: total,
       free: std::sync::Mutex::new(free_list),
+      lows: (0..slots).map(|_| AtomicUsize::new(SLOT_FREE)).collect(),
     })
+  }
+
+  /// Index of the slot that holds `addr`. `addr` must be inside
+  /// the arena.
+  fn slot_of(&self, addr: *const u8) -> usize {
+    (addr as usize - self.base as usize) / STACK_RESERVE_BYTES
+  }
+
+  /// Lowest committed address of the stack whose reservation
+  /// starts at `slot_base`.
+  fn low_of(&self, slot_base: *const u8) -> *mut u8 {
+    self.lows[self.slot_of(slot_base)].load(Ordering::Acquire) as *mut u8
   }
 
   fn alloc(&self) -> Option<TaskStack> {
@@ -136,6 +169,8 @@ impl StackArena {
       return None;
     }
 
+    self.lows[slot as usize].store(low_ptr as usize, Ordering::Release);
+
     Some(TaskStack {
       base: unsafe { NonNull::new_unchecked(slot_base) },
       top: unsafe { NonNull::new_unchecked(slot_top) },
@@ -148,29 +183,36 @@ impl StackArena {
     let offset = base_ptr as usize - self.base as usize;
     let slot = (offset / STACK_RESERVE_BYTES) as u32;
 
-    // Only madvise if the stack grew past its initial
-    // pre-committed page. The sieve's shallow filter
-    // tasks (99.9% of spawns) never touch a second
-    // page — skipping madvise for them eliminates
-    // thousands of syscalls and millions of PTE walks
-    // that caused a 22% wall-time regression at N=5k.
-    if stack.committed_size() > page_size() {
-      #[cfg(target_os = "linux")]
-      unsafe {
-        libc::madvise(
-          base_ptr.cast::<libc::c_void>(),
-          STACK_RESERVE_BYTES,
-          libc::MADV_DONTNEED,
-        );
-      }
+    // Marking the slot free first makes the fault handler refuse
+    // any later access to it. The task that owned the slot is
+    // dead, so nothing else writes this entry: a load and a store
+    // do the work of a swap without its locked instruction.
+    let low = self.lows[slot as usize].load(Ordering::Acquire);
 
-      #[cfg(target_vendor = "apple")]
+    self.lows[slot as usize].store(SLOT_FREE, Ordering::Release);
+
+    let initial_low = stack.top() as usize - page_size();
+
+    // Only a stack that grew past its first page pays the two
+    // syscalls. The sieve's shallow filter tasks (99.9% of spawns)
+    // never touch a second page — skipping them avoids thousands
+    // of syscalls and millions of PTE walks that caused a 22%
+    // wall-time regression at N=5k.
+    if low != SLOT_FREE && low < initial_low {
+      let grown = low as *mut libc::c_void;
+      let len = initial_low - low;
+
+      // Give the physical pages back, then close the region
+      // again so the next owner of the slot starts with one
+      // committed page and a guard below it.
       unsafe {
-        libc::madvise(
-          base_ptr.cast::<libc::c_void>(),
-          STACK_RESERVE_BYTES,
-          libc::MADV_FREE,
-        );
+        #[cfg(target_os = "linux")]
+        libc::madvise(grown, len, libc::MADV_DONTNEED);
+
+        #[cfg(target_vendor = "apple")]
+        libc::madvise(grown, len, libc::MADV_FREE);
+
+        libc::mprotect(grown, len, libc::PROT_NONE);
       }
     }
 
@@ -188,31 +230,33 @@ impl StackArena {
     a >= lo && a < lo + self.total_bytes
   }
 
-  fn find_stack_for(&self, fault_addr: *const u8) -> Option<TaskStack> {
+  /// Decide what a fault at `fault_addr` means and, when it is a
+  /// live stack growing, commit the faulting page. Called from the
+  /// signal handler: only atomics and `mprotect`.
+  fn handle_fault(&self, fault_addr: *const u8) -> Fault {
     if !self.contains(fault_addr) {
-      return None;
+      return Fault::NotAStack;
     }
 
-    let offset = fault_addr as usize - self.base as usize;
-    let slot = offset / STACK_RESERVE_BYTES;
-    let slot_base = unsafe { self.base.add(slot * STACK_RESERVE_BYTES) };
-    let slot_top = unsafe { slot_base.add(STACK_RESERVE_BYTES) };
+    let slot = self.slot_of(fault_addr);
 
-    // Reconstruct a temporary TaskStack view for
-    // extend_commit. The low pointer is approximate —
-    // the real one lives in the Box<ZoTask>'s TaskStack
-    // field, which we can't reach from the signal
-    // handler. Instead, scan downward from top to find
-    // the current boundary: the first page that's
-    // PROT_NONE.
-    //
-    // Simpler approach: just mprotect the faulting page
-    // directly — same net effect as extend_commit.
+    // A fault in a slot nobody owns is a stray pointer, not a
+    // stack growing. Committing it would hide the bug and hand a
+    // dirty page to the slot's next owner.
+    if self.lows[slot].load(Ordering::Acquire) == SLOT_FREE {
+      return Fault::NotAStack;
+    }
+
     let page = page_size();
+    let slot_base = unsafe { self.base.add(slot * STACK_RESERVE_BYTES) };
     let fault_page = align_down(fault_addr as *mut u8, page);
 
-    if (fault_page as usize) < (slot_base as usize) {
-      return None;
+    // The lowest page of every slot stays closed. Without it a
+    // stack that outgrows its slot would run into the slot
+    // below, whose top page belongs to another task and is
+    // already writable.
+    if fault_page == slot_base {
+      return Fault::StackOverflow;
     }
 
     let rc = unsafe {
@@ -223,17 +267,13 @@ impl StackArena {
       )
     };
 
-    if rc == 0 {
-      // Signal "handled" by returning a dummy —
-      // caller just checks Some vs None.
-      Some(TaskStack {
-        base: unsafe { NonNull::new_unchecked(slot_base) },
-        top: unsafe { NonNull::new_unchecked(slot_top) },
-        low: AtomicPtr::new(fault_page),
-      })
-    } else {
-      None
+    if rc != 0 {
+      return Fault::NotAStack;
     }
+
+    self.lows[slot].fetch_min(fault_page as usize, Ordering::AcqRel);
+
+    Fault::Committed
   }
 }
 
@@ -259,6 +299,7 @@ fn arena() -> Option<&'static StackArena> {
           slot_count: 0,
           total_bytes: 0,
           free: std::sync::Mutex::new(Vec::new()),
+          lows: Box::default(),
         }
       })
     })
@@ -459,10 +500,15 @@ impl TaskStack {
     unsafe { self.top.as_ptr().offset_from(self.base.as_ptr()) as usize }
   }
 
-  /// Currently committed bytes (read/write prefix).
+  /// Currently committed bytes (read/write prefix). An arena
+  /// stack keeps its low mark in the arena, where the fault
+  /// handler can reach it.
   #[inline]
   pub fn committed_size(&self) -> usize {
-    let low = self.low.load(Ordering::Acquire);
+    let low = match arena() {
+      Some(a) if a.contains(self.base.as_ptr()) => a.low_of(self.base.as_ptr()),
+      _ => self.low.load(Ordering::Acquire),
+    };
 
     unsafe { self.top.as_ptr().offset_from(low) as usize }
   }
@@ -697,13 +743,41 @@ extern "C" fn handle_fault(
 }
 
 fn try_extend(fault_addr: *const u8) -> bool {
+  match classify_fault(fault_addr) {
+    Fault::Committed => true,
+    Fault::StackOverflow => {
+      report_stack_overflow();
+
+      false
+    }
+    Fault::NotAStack => false,
+  }
+}
+
+/// Tell the user why the process is about to die. A stack
+/// overflow otherwise surfaces as a bare segmentation fault.
+/// Async-signal-safe: one `write(2)` of a fixed byte string.
+fn report_stack_overflow() {
+  const MESSAGE: &[u8] =
+    b"zo: stack overflow in a task: its 8 MiB stack is exhausted\n";
+
+  unsafe {
+    libc::write(
+      libc::STDERR_FILENO,
+      MESSAGE.as_ptr().cast::<libc::c_void>(),
+      MESSAGE.len(),
+    );
+  }
+}
+
+fn classify_fault(fault_addr: *const u8) -> Fault {
   // Arena path — O(1) bounds check + direct mprotect.
   // No locks, no linear scan. Async-signal-safe.
   if let Some(a) = ARENA.get()
     && a.slot_count > 0
     && a.contains(fault_addr)
   {
-    return a.find_stack_for(fault_addr).is_some();
+    return a.handle_fault(fault_addr);
   }
 
   // Fallback: per-task mmap stacks tracked in the
@@ -722,31 +796,37 @@ fn try_extend(fault_addr: *const u8) -> bool {
         }
       }
 
-      return false;
+      return Fault::NotAStack;
     }
 
     std::hint::spin_loop();
   }
 
-  false
+  Fault::NotAStack
 }
 
-fn extend_commit(stack: &TaskStack, fault_addr: *const u8) -> bool {
+fn extend_commit(stack: &TaskStack, fault_addr: *const u8) -> Fault {
   let page = page_size();
   let low = stack.low.load(Ordering::Acquire);
 
   // Already covered by a prior concurrent extension
   // (two threads faulting near the same boundary).
   if (fault_addr as usize) >= (low as usize) {
-    return true;
+    return Fault::Committed;
+  }
+
+  let base = stack.base.as_ptr();
+  let top = stack.top.as_ptr();
+
+  // The lowest page stays closed as a guard: whatever the
+  // kernel mapped below this reservation is not ours to write.
+  if (fault_addr as usize) < base as usize + page {
+    return Fault::StackOverflow;
   }
 
   let committed = stack.committed_size();
   let desired = (committed * 2).max(committed + page);
-
-  let base = stack.base.as_ptr();
-  let top = stack.top.as_ptr();
-  let max_commit = top as usize - base as usize;
+  let max_commit = top as usize - base as usize - page;
 
   let new_commit = desired.min(max_commit);
   let new_low = unsafe { top.sub(new_commit) };
@@ -755,7 +835,7 @@ fn extend_commit(stack: &TaskStack, fault_addr: *const u8) -> bool {
   let add_bytes = low as usize - new_low as usize;
 
   if add_bytes == 0 {
-    return true;
+    return Fault::Committed;
   }
 
   let rc = unsafe {
@@ -767,12 +847,12 @@ fn extend_commit(stack: &TaskStack, fault_addr: *const u8) -> bool {
   };
 
   if rc != 0 {
-    return false;
+    return Fault::NotAStack;
   }
 
   stack.low.store(new_low, Ordering::Release);
 
-  true
+  Fault::Committed
 }
 
 #[inline]
@@ -902,22 +982,96 @@ mod tests {
 
     stack.unregister();
 
-    // Arena-backed stacks update page protection
-    // directly from the signal handler without access
-    // to the TaskStack's `low` pointer, so
-    // committed_size() may not reflect the growth.
-    // The write-volatile + read-volatile round-trip
-    // above already proves the fault handler worked.
-    if after <= before {
-      // Arena path: the write succeeded (no crash),
-      // so the handler did its job — skip the size
-      // assertion.
-      return;
-    }
-
     assert!(
       after > before,
       "commit did not grow: before={before}, after={after}, page={page}",
     );
+  }
+
+  // ===== arena fault handling =====
+  //
+  // These drive a private arena, not the process-wide one: no
+  // other test can take or free its slots between two steps.
+
+  /// `true` when one byte at `addr` can be read. Writing it into
+  /// a pipe makes the kernel copy it, and the kernel answers
+  /// `EFAULT` for an inaccessible buffer where a direct read
+  /// would fault.
+  fn is_readable(addr: *const u8) -> bool {
+    let mut ends = [0 as libc::c_int; 2];
+
+    assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0, "pipe");
+
+    let [read_end, write_end] = ends;
+    let written =
+      unsafe { libc::write(write_end, addr.cast::<libc::c_void>(), 1) };
+
+    unsafe {
+      libc::close(read_end);
+      libc::close(write_end);
+    }
+
+    written == 1
+  }
+
+  #[test]
+  fn arena_stack_grows_but_never_into_its_guard_page() {
+    let arena = StackArena::try_new(2).expect("a two-slot arena");
+    let stack = arena.alloc().expect("a free slot");
+    let page = page_size();
+    let just_above_guard = unsafe { stack.base().add(page) };
+
+    assert_eq!(arena.handle_fault(just_above_guard), Fault::Committed);
+    assert!(is_readable(just_above_guard));
+
+    // The guard page refuses, from its first to its last byte.
+    assert_eq!(arena.handle_fault(stack.base()), Fault::StackOverflow);
+    assert_eq!(
+      arena.handle_fault(unsafe { just_above_guard.sub(1) }),
+      Fault::StackOverflow
+    );
+    assert!(!is_readable(stack.base()));
+
+    arena.free_slot(stack);
+  }
+
+  #[test]
+  fn arena_closes_a_grown_stack_when_its_slot_is_freed() {
+    let arena = StackArena::try_new(2).expect("a two-slot arena");
+    let stack = arena.alloc().expect("a free slot");
+    let page = page_size();
+    let deep = unsafe { stack.top().sub(4 * page) };
+    let top_page = unsafe { stack.top().sub(page) };
+
+    assert_eq!(arena.handle_fault(deep), Fault::Committed);
+    assert!(is_readable(deep));
+
+    arena.free_slot(stack);
+
+    // The grown page is closed again, the first page stays open
+    // for the slot's next owner, and a stray access to the free
+    // slot is not treated as a stack growing.
+    assert!(!is_readable(deep));
+    assert!(is_readable(top_page));
+    assert_eq!(arena.handle_fault(deep), Fault::NotAStack);
+  }
+
+  #[test]
+  fn arena_stack_reports_its_growth() {
+    let stack = TaskStack::reserve();
+    let page = page_size();
+    let before = stack.committed_size();
+    let deep = unsafe { stack.top().sub(3 * page) };
+
+    assert_eq!(before, page);
+
+    // Only an arena stack is reachable through `classify_fault`
+    // without registration; the fallback path has its own test.
+    if arena().is_some_and(|a| a.contains(stack.base())) {
+      assert_eq!(classify_fault(deep), Fault::Committed);
+      assert_eq!(stack.committed_size(), 3 * page);
+
+      stack.recycle();
+    }
   }
 }

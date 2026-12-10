@@ -7084,7 +7084,15 @@ impl<'a> ARM64Gen<'a> {
           });
         }
 
-        if let Some(dst_reg) = self.alloc_reg(*dst)
+        // The handle is in X0. A program that never reads it can
+        // never await the task, and only an await frees one, so
+        // the runtime is told to free it when the task ends.
+        let handle_is_read =
+          self.value_use_counts.get(&dst.0).copied().unwrap_or(0) > 0;
+
+        if !handle_is_read {
+          self.emit_extern_call("_zo_task_detach");
+        } else if let Some(dst_reg) = self.alloc_reg(*dst)
           && dst_reg != X0
         {
           self.emitter.emit_mov_reg(dst_reg, X0);

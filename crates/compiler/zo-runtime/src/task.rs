@@ -109,6 +109,10 @@ pub struct ZoTask {
   /// Tasks that have parked on `await`-ing this one.
   /// Green-only.
   pub waiters: Vec<*mut ZoTask>,
+  /// Set by `zo_task_detach` when the program discards the
+  /// handle: nobody will await this task, so the scheduler frees
+  /// it as soon as it is dead. Green-only.
+  pub detached: bool,
   /// Cancellation flag. Set by `zo_task_cancel`;
   /// queried by `zo_task_is_cancelled` and (future)
   /// yield-site cancellation polls. Inline — the
@@ -269,6 +273,7 @@ impl ZoTask {
       _stack: Some(stack),
       user_entry_addr: user_entry as *const () as u64,
       waiters: Vec::new(),
+      detached: false,
       cancelled: AtomicBool::new(false),
       user_args: SpawnArgs::default(),
       ret_value: 0,
@@ -305,6 +310,7 @@ impl ZoTask {
       _stack: Some(stack),
       user_entry_addr: user_entry as *const () as u64,
       waiters: Vec::new(),
+      detached: false,
       cancelled: AtomicBool::new(false),
       user_args: SpawnArgs([arg0, 0, 0, 0, 0, 0, 0, 0]),
       ret_value: 0,
@@ -336,6 +342,7 @@ impl ZoTask {
       _stack: Some(stack),
       user_entry_addr: user_entry as *const () as u64,
       waiters: Vec::new(),
+      detached: false,
       cancelled: AtomicBool::new(false),
       user_args: SpawnArgs([arg0, arg1, 0, 0, 0, 0, 0, 0]),
       ret_value: 0,
@@ -365,6 +372,7 @@ impl ZoTask {
       _stack: Some(stack),
       user_entry_addr,
       waiters: Vec::new(),
+      detached: false,
       cancelled: AtomicBool::new(false),
       user_args: args,
       ret_value: 0,
@@ -397,6 +405,7 @@ impl ZoTask {
       _stack: Some(stack),
       user_entry_addr: user_entry as *const () as u64,
       waiters: Vec::new(),
+      detached: false,
       cancelled: AtomicBool::new(false),
       user_args: SpawnArgs([arg0, arg1, arg2, 0, 0, 0, 0, 0]),
       ret_value: 0,
@@ -425,6 +434,7 @@ impl ZoTask {
       _stack: None,
       user_entry_addr: 0,
       waiters: Vec::new(),
+      detached: false,
       cancelled: AtomicBool::new(false),
       user_args: SpawnArgs::default(),
       ret_value: 0,
@@ -1107,6 +1117,30 @@ pub unsafe extern "C-unwind" fn zo_task_spawn_thread_args(
   unsafe { spawn_thread_args(callee as u64, *args) }
 }
 
+/// Give up a task handle that will never be awaited. Generated
+/// code calls this for a `spawn` whose result the program
+/// discards. A green task is freed by the scheduler when it
+/// finishes. A threaded task's handle is freed now: the OS thread
+/// keeps what it needs and runs on its own.
+///
+/// # Safety
+///
+/// `task` must come from a spawn entry and must not be used
+/// again, by `zo_task_await` or anything else.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn zo_task_detach(task: *mut ZoTask) {
+  // SAFETY: caller contract — `task` is live and ours to give up.
+  unsafe {
+    // A dead green task is past the scheduler's free point, so
+    // it is freed here like a threaded one.
+    if (*task).is_threaded() || (*task).state == TaskState::Dead {
+      drop(Box::from_raw(task));
+    } else {
+      (*task).detached = true;
+    }
+  }
+}
+
 /// Await a task. Blocks the caller until the task
 /// completes. Re-raises a task panic on the caller.
 /// Handles both green and threaded tasks.
@@ -1407,6 +1441,150 @@ mod tests {
     }
 
     assert_eq!(THREAD_ARGS_SEEN.load(Ordering::SeqCst), 4_321);
+  }
+
+  // ===== detached tasks =====
+
+  static DETACHED_RUNS: AtomicU32 = AtomicU32::new(0);
+
+  extern "C-unwind" fn count_detached_run() {
+    DETACHED_RUNS.fetch_add(1, Ordering::SeqCst);
+  }
+
+  /// A detached task still runs, and the scheduler frees it once
+  /// it is dead.
+  #[test]
+  fn detached_tasks_run_and_are_freed() {
+    const TASKS: u32 = 1_000;
+
+    let freed_before = scheduler::DETACHED_FREED.load(Ordering::SeqCst);
+
+    DETACHED_RUNS.store(0, Ordering::SeqCst);
+
+    for _ in 0..TASKS {
+      unsafe {
+        zo_task_detach(zo_task_spawn(count_detached_run));
+        zo_nursery_drain();
+      }
+    }
+
+    let freed = scheduler::DETACHED_FREED.load(Ordering::SeqCst) - freed_before;
+
+    assert_eq!(DETACHED_RUNS.load(Ordering::SeqCst), TASKS);
+    assert!(freed >= TASKS as u64, "freed {freed} of {TASKS}");
+  }
+
+  #[test]
+  fn detaching_a_threaded_task_frees_its_handle() {
+    unsafe {
+      let task = zo_task_spawn_thread(noop_thread_entry);
+
+      zo_task_detach(task);
+    }
+  }
+
+  // ===== stack overflow =====
+
+  /// Recurses until `depth` runs out, with a frame large enough
+  /// that the cap is far past the 8 MiB reservation. The cap keeps
+  /// a broken guard page from eating memory without bound: the
+  /// child would then return and the test would fail on its exit
+  /// status.
+  extern "C-unwind" fn recurse_past_the_stack(depth: u64) -> u64 {
+    let frame = [depth as u8; 512];
+
+    if depth == 0 {
+      return 0;
+    }
+
+    let below = recurse_past_the_stack(depth - 1);
+
+    below + std::hint::black_box(&frame)[0] as u64
+  }
+
+  /// A task that outgrows its stack must end the process with a
+  /// fault and a message. Without a guard page it would write into
+  /// the stack of the task in the next slot and carry on.
+  ///
+  /// Driven through a child process: the fault kills the process
+  /// that runs it.
+  #[cfg(unix)]
+  #[test]
+  fn task_stack_overflow_ends_the_process_with_a_message() {
+    use std::io::Read;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const GUARD: &str = "ZO_TASK_STACK_OVERFLOW_CHILD";
+    const TEST: &str =
+      "task::tests::task_stack_overflow_ends_the_process_with_a_message";
+    /// 65,536 frames of at least 512 bytes: four times the stack.
+    const DEPTH: u64 = 65_536;
+
+    if std::env::var_os(GUARD).is_some() {
+      unsafe {
+        // A neighbour in the slot below, alive across the
+        // overflow.
+        let neighbour = zo_task_spawn(noop_thread_entry);
+        let task = zo_task_spawn_1(
+          std::mem::transmute::<
+            extern "C-unwind" fn(u64) -> u64,
+            extern "C-unwind" fn(u64),
+          >(recurse_past_the_stack),
+          DEPTH,
+        );
+
+        zo_task_await(task);
+        zo_task_await(neighbour);
+      }
+
+      return;
+    }
+
+    let exe = std::env::current_exe().expect("test binary path");
+    let mut child = Command::new(exe)
+      .args(["--exact", TEST])
+      .env(GUARD, "1")
+      .stdout(Stdio::null())
+      .stderr(Stdio::piped())
+      .spawn()
+      .expect("spawn child");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+      if let Some(status) = child.try_wait().expect("try_wait") {
+        break status;
+      }
+
+      if Instant::now() > deadline {
+        let _ = child.kill();
+
+        panic!("child did not stop after overflowing its stack");
+      }
+
+      std::thread::sleep(Duration::from_millis(20));
+    };
+
+    let mut stderr = String::new();
+
+    child
+      .stderr
+      .take()
+      .expect("child stderr")
+      .read_to_string(&mut stderr)
+      .expect("read child stderr");
+
+    let signal = status.signal();
+
+    assert!(
+      signal == Some(libc::SIGSEGV) || signal == Some(libc::SIGBUS),
+      "expected a fault, got {status:?}; stderr: {stderr}"
+    );
+    assert!(
+      stderr.contains("zo: stack overflow in a task"),
+      "stderr: {stderr}"
+    );
   }
 
   // ===== threaded-spawn tests =====

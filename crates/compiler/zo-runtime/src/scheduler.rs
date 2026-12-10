@@ -400,13 +400,31 @@ unsafe fn run_one(task: *mut ZoTask) {
         // re-queues when the block resolves.
       }
       TaskState::Dead => {
-        // `task::exit_current` already notified
-        // waiters. Struct lives until its `Box`
-        // handle is reclaimed by `await_task`.
+        // `task::exit_current` already notified waiters. An
+        // awaited task lives until `await_task` reclaims its
+        // `Box`. A detached one has no handle left to reclaim it
+        // through, so it is freed here, on the scheduler's stack.
+        //
+        // SAFETY: the task is off every queue, has no waiter
+        // (awaiting needs the handle the program gave up), and
+        // was allocated by `Box::into_raw` in a spawn entry.
+        if unsafe { (*task).detached } {
+          drop(unsafe { Box::from_raw(task) });
+
+          #[cfg(test)]
+          DETACHED_FREED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
       }
     }
   });
 }
+
+/// Detached tasks the scheduler has freed. The free leaves no
+/// other trace a test can observe: the arena is shared by every
+/// test in the process, so a slot's state proves nothing.
+#[cfg(test)]
+pub(crate) static DETACHED_FREED: std::sync::atomic::AtomicU64 =
+  std::sync::atomic::AtomicU64::new(0);
 
 /// Poll the Selector and re-queue every task whose fd
 /// is now ready. Returns the number of tasks woken.

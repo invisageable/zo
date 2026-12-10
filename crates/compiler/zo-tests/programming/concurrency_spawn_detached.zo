@@ -1,0 +1,31 @@
+-- tests-run-pass: a `spawn` statement discards its task handle,
+-- so nothing can await the task. The runtime frees such a task
+-- when it ends. The loop spawns more tasks than the stack arena
+-- has slots (16,384): if a finished task kept its slot, the arena
+-- would run dry part way through.
+-- @cmd — zo run concurrency_spawn_detached.zo
+
+fun worker(tx: Tx<int>, value: int) {
+  tx.send(value);
+}
+
+fun main() {
+  mut total: int = 0;
+
+  nursery {
+    imu (tx, rx) := channel();
+
+    for i := 0..20000 {
+      spawn worker(tx, 1);
+
+      total += rx.recv();
+    }
+  }
+
+  showln("total {total}");
+  showln("DONE");
+}
+
+-- EXPECTED OUTPUT:
+-- total 20000
+-- DONE
