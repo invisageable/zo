@@ -136,15 +136,6 @@ const BOOL_TYPE_ID: u32 = 2; // TyChecker: Bool @ index 2
 const BYTES_TYPE_ID: u32 = 5; // TyChecker: Bytes @ index 5
 const CHAR_TYPE_ID: u32 = 3; // TyChecker: Char @ index 3
 const STR_TYPE_ID: u32 = 4; // TyChecker: Str @ index 4
-/// A byte offset inside an aggregate, in the emitter's operand
-/// type.
-///
-/// A wrapped offset would address another field, so an aggregate
-/// too large for the operand stops the compiler here.
-fn field_offset(offset: u32) -> i16 {
-  i16::try_from(offset).expect("aggregate offset has no encoding")
-}
-
 /// How the integer printer reads the top bit of a 64-bit value.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IntSign {
@@ -3116,6 +3107,36 @@ impl<'a> ARM64Gen<'a> {
     self.emitter.emit_ldr(dst, dst, 0);
   }
 
+  /// Emit `LDR Dt, [base, #offset]` for any offset. Past the
+  /// encodable range the address is computed in `X16`, which may
+  /// be `base`.
+  fn emit_ldr_fp_at(&mut self, dst: FpRegister, base: Register, offset: u32) {
+    if offset <= MAX_SCALED_STORE_OFFSET && offset.is_multiple_of(8) {
+      self.emitter.emit_ldr_fp(dst, base, offset as u16);
+
+      return;
+    }
+
+    self.emit_add_offset(X16, base, offset);
+    self.emitter.emit_ldr_fp(dst, X16, 0);
+  }
+
+  /// Emit `STR Dt, [base, #offset]` for any offset. Past the
+  /// encodable range the address is computed in `X16`, which may
+  /// be the base when the caller is done with that address.
+  fn emit_str_fp_at(&mut self, src: FpRegister, word: WordAddress) {
+    let WordAddress { base, offset } = word;
+
+    if offset <= MAX_SCALED_STORE_OFFSET && offset.is_multiple_of(8) {
+      self.emitter.emit_str_fp(src, base, offset as u16);
+
+      return;
+    }
+
+    self.emit_add_offset(X16, base, offset);
+    self.emitter.emit_str_fp(src, X16, 0);
+  }
+
   /// Emit `STR src, [base, #offset]` for any offset. Past the
   /// encodable range the address is computed in `scratch`. It may
   /// be the base when the caller is done with that address, and it
@@ -4940,9 +4961,7 @@ impl<'a> ARM64Gen<'a> {
           // register; the per-access field load disappears.
           for ((param, field), reg) in self.promotion.field_ptr_entries() {
             let base = Register::new(param as u8);
-            let off = field_offset(field * STACK_SLOT_SIZE);
-
-            self.emitter.emit_ldr(reg, base, off);
+            self.emit_ldr_at(reg, base, field * STACK_SLOT_SIZE);
           }
 
           // Once main's prologue has stored its params,
@@ -5199,12 +5218,12 @@ impl<'a> ARM64Gen<'a> {
           if let Some(&env_off) = self.param_slots.get(&env_idx) {
             self.emit_ldr_sp(X16, env_off);
 
-            let cap_off = field_offset((1 + *idx) * STACK_SLOT_SIZE);
+            let cap_off = (1 + *idx) * STACK_SLOT_SIZE;
 
             if let Some(fp_dst) = self.alloc_fp_reg(*dst) {
-              self.emitter.emit_ldr_fp(fp_dst, X16, cap_off as u16);
+              self.emit_ldr_fp_at(fp_dst, X16, cap_off);
             } else if let Some(dst_reg) = self.alloc_reg(*dst) {
-              self.emitter.emit_ldr(dst_reg, X16, cap_off);
+              self.emit_ldr_at(dst_reg, X16, cap_off);
             }
           }
         }
@@ -6068,10 +6087,10 @@ impl<'a> ARM64Gen<'a> {
                 // unknown and `deep_slots` is its field count:
                 // copy that many words as they are.
                 for i in 0..deep_slots {
-                  let src_off = field_offset(i * STACK_SLOT_SIZE);
+                  let src_off = i * STACK_SLOT_SIZE;
                   let dst_off = dst_base + i * STACK_SLOT_SIZE;
 
-                  self.emitter.emit_ldr(X16, X0, src_off);
+                  self.emit_ldr_at(X16, X0, src_off);
                   self.emit_str_sp(X16, dst_off);
                 }
               }
@@ -7515,16 +7534,16 @@ impl<'a> ARM64Gen<'a> {
         }
 
         let base_reg = self.alloc_reg(*tuple).unwrap_or(X0);
-        let offset = field_offset(*index * STACK_SLOT_SIZE);
+        let offset = *index * STACK_SLOT_SIZE;
         let is_flt =
           ty_id.0 >= FLOAT_TYPE_ID_MIN && ty_id.0 <= FLOAT_TYPE_ID_MAX;
 
         if is_flt {
           let fp_dst = self.fp_reg_for_insn(idx).unwrap_or(D0);
 
-          self.emitter.emit_ldr_fp(fp_dst, base_reg, offset as u16);
+          self.emit_ldr_fp_at(fp_dst, base_reg, offset);
         } else if let Some(dst_reg) = self.alloc_reg(*dst) {
-          self.emitter.emit_ldr(dst_reg, base_reg, offset);
+          self.emit_ldr_at(dst_reg, base_reg, offset);
         }
       }
 
@@ -7580,18 +7599,21 @@ impl<'a> ARM64Gen<'a> {
         }
 
         let base_reg = self.alloc_reg(*base).unwrap_or(X0);
-        let offset = field_offset(*index * STACK_SLOT_SIZE);
+        let field = WordAddress {
+          base: base_reg,
+          offset: *index * STACK_SLOT_SIZE,
+        };
         let is_flt =
           ty_id.0 >= FLOAT_TYPE_ID_MIN && ty_id.0 <= FLOAT_TYPE_ID_MAX;
 
         if is_flt {
           let fp_src = self.alloc_fp_reg(*value).unwrap_or(D0);
 
-          self.emitter.emit_str_fp(fp_src, base_reg, offset as u16);
+          self.emit_str_fp_at(fp_src, field);
         } else {
           let val_reg = self.alloc_reg(*value).unwrap_or(X1);
 
-          self.emitter.emit_str(val_reg, base_reg, offset);
+          self.emit_str_at(val_reg, field, X16);
         }
       }
 
@@ -8245,9 +8267,7 @@ impl<'a> ARM64Gen<'a> {
         // 64-bit relative offset) so the value
         // survives ASLR — both ends slide by the same
         // load bias.
-        let slot_offset = field_offset(8 + *method_index * 8);
-
-        self.emitter.emit_ldr(X17, X16, slot_offset);
+        self.emit_ldr_at(X17, X16, 8 + *method_index * 8);
 
         // X16 ← X16 (vtable_addr) + X17 (offset to
         // method) = absolute method address at the
@@ -8685,10 +8705,9 @@ impl<'a> ARM64Gen<'a> {
         self.emit_synthetic_str_write(ENUM_OPEN_PAREN_SYM, fd);
 
         for (i, field_ty) in field_tys.iter().enumerate() {
-          let offset =
-            field_offset((i as u32 + ENUM_PAYLOAD_BASE_SLOT) * STACK_SLOT_SIZE);
+          let offset = (i as u32 + ENUM_PAYLOAD_BASE_SLOT) * STACK_SLOT_SIZE;
 
-          self.emitter.emit_ldr(X0, Register::new(19), offset);
+          self.emit_ldr_at(X0, Register::new(19), offset);
 
           self.emit_field_write(*field_ty, fd, true);
 
@@ -8978,9 +8997,9 @@ impl<'a> ARM64Gen<'a> {
     self.emit_synthetic_str_write(TUPLE_OPEN_PAREN_SYM, fd);
 
     for (i, ty) in elem_tys.iter().enumerate() {
-      let off = field_offset(i as u32 * STACK_SLOT_SIZE);
+      let off = i as u32 * STACK_SLOT_SIZE;
 
-      self.emitter.emit_ldr(X0, Register::new(19), off);
+      self.emit_ldr_at(X0, Register::new(19), off);
       self.emit_field_write(*ty, fd, true);
 
       if i + 1 < elem_tys.len() {
@@ -9110,9 +9129,9 @@ impl<'a> ARM64Gen<'a> {
     for (i, (label_sym, fty)) in fields.iter().enumerate() {
       self.emit_synthetic_str_write(*label_sym, fd);
 
-      let off = field_offset(i as u32 * STACK_SLOT_SIZE);
+      let off = i as u32 * STACK_SLOT_SIZE;
 
-      self.emitter.emit_ldr(X0, Register::new(19), off);
+      self.emit_ldr_at(X0, Register::new(19), off);
       self.emit_field_write(*fty, fd, true);
 
       if i + 1 < fields.len() {
@@ -10589,7 +10608,7 @@ impl<'a> ARM64Gen<'a> {
     let mut save_slot: Option<u32> = None;
 
     for (i, field_ty) in field_tys.iter().enumerate() {
-      let off_i = field_offset(i as u32 * STACK_SLOT_SIZE);
+      let off_i = i as u32 * STACK_SLOT_SIZE;
 
       if self.is_struct_ty(*field_ty) {
         if save_slot.is_none() {
@@ -10600,11 +10619,11 @@ impl<'a> ARM64Gen<'a> {
         let slot = save_slot.unwrap();
 
         self.emit_str_sp(X17, slot);
-        self.emitter.emit_ldr(X17, X17, off_i);
+        self.emit_ldr_at(X17, X17, off_i);
         cursor = self.emit_vec_flatten_struct(*field_ty, cursor);
         self.emit_ldr_sp(X17, slot);
       } else {
-        self.emitter.emit_ldr(X16, X17, off_i);
+        self.emit_ldr_at(X16, X17, off_i);
         self.emit_str_sp(X16, cursor);
         cursor += STACK_SLOT_SIZE;
       }
@@ -11384,9 +11403,7 @@ impl<'a> ARM64Gen<'a> {
           if let Some(&env_off) = self.param_slots.get(&env_idx) {
             self.emit_ldr_sp(X16, env_off + sp_bias);
 
-            let cap_off = field_offset((1 + *idx) * STACK_SLOT_SIZE);
-
-            self.emitter.emit_ldr(X16, X16, cap_off);
+            self.emit_ldr_at(X16, X16, (1 + *idx) * STACK_SLOT_SIZE);
 
             return true;
           }
@@ -13094,7 +13111,7 @@ impl<'a> ARM64Gen<'a> {
     self.emit_extern_call(SYM_STATE_ARR_ROW_BEGIN);
 
     for (i, field_ty) in field_tys.iter().enumerate() {
-      let off = field_offset(i as u32 * STACK_SLOT_SIZE);
+      let off = i as u32 * STACK_SLOT_SIZE;
       let is_float =
         field_ty.0 >= FLOAT_TYPE_ID_MIN && field_ty.0 <= FLOAT_TYPE_ID_MAX;
 
@@ -13104,9 +13121,9 @@ impl<'a> ARM64Gen<'a> {
       self.emit_ldr_sp(X16, save);
 
       if is_float {
-        self.emitter.emit_ldr_fp(D0, X16, off as u16);
+        self.emit_ldr_fp_at(D0, X16, off);
       } else {
-        self.emitter.emit_ldr(X1, X16, off);
+        self.emit_ldr_at(X1, X16, off);
       }
 
       let sym = match field_ty.0 {
