@@ -4,11 +4,13 @@
 //! and the per-function state (FuncId map, block map, value
 //! map, stack-slot map). One `CliftGen` per build invocation.
 
-use crate::translate;
+use crate::aggregate::Types;
+use crate::translate::{self, ClifError, ModuleSource};
 
 use zo_codegen_backend::{Artifact, Backend, Target};
 use zo_interner::Interner;
 use zo_sir::Sir;
+use zo_ty::{Ty, TyTable};
 
 use cranelift::codegen::settings::{self, Configurable};
 use cranelift_object::{ObjectBuilder, ObjectModule};
@@ -17,14 +19,47 @@ use target_lexicon::Triple;
 /// Cranelift-backed code generator.
 pub struct CliftGen<'a> {
   target: Target,
-  #[allow(dead_code)]
   interner: &'a Interner,
+  /// The type tables, when the driver has them. Without them an
+  /// aggregate a call returns is not copied.
+  types: Option<Types<'a>>,
+  /// What the last [`Backend::generate`] could not compile.
+  errors: Vec<ClifError>,
 }
 
 impl<'a> CliftGen<'a> {
   /// Creates a new [`CliftGen`] for the given target.
   pub const fn new(interner: &'a Interner, target: Target) -> Self {
-    Self { target, interner }
+    Self {
+      target,
+      interner,
+      types: None,
+      errors: Vec::new(),
+    }
+  }
+
+  /// Give the back end the type tables: the fields of structs
+  /// and the variants of enums.
+  pub fn with_type_view(mut self, tys: &'a [Ty], table: &'a TyTable) -> Self {
+    self.types = Some(Types { tys, table });
+    self
+  }
+
+  /// What the last [`Backend::generate`] could not compile, taken
+  /// out of the back end. The object it returned is not a whole
+  /// program when this is not empty.
+  pub fn take_errors(&mut self) -> Vec<ClifError> {
+    std::mem::take(&mut self.errors)
+  }
+
+  /// What a module of `sir` is translated from.
+  fn source<'s>(&'s self, sir: &'s Sir) -> ModuleSource<'s> {
+    ModuleSource {
+      interner: self.interner,
+      insns: &sir.instructions,
+      int_bases: &sir.int_bases,
+      types: self.types,
+    }
   }
 
   /// Maps a [`Target`] to a `target_lexicon::Triple`. Only the
@@ -90,12 +125,7 @@ impl<'a> CliftGen<'a> {
   pub fn generate_asm(&mut self, sir: &Sir) -> String {
     let mut module = Self::new_module(self.target);
 
-    translate::translate_module(
-      &mut module,
-      self.interner,
-      &sir.instructions,
-      &sir.int_bases,
-    )
+    translate::translate_module(&mut module, self.source(sir)).ir_text
   }
 }
 
@@ -106,14 +136,17 @@ impl<'a> Backend for CliftGen<'a> {
   fn generate(&mut self, sir: &Sir) -> Artifact {
     let mut module = Self::new_module(self.target);
 
-    // `translate_module` returns CLIF IR text for the
-    // `--emit asm` path; the binary path doesn't need it.
-    let _ = translate::translate_module(
-      &mut module,
-      self.interner,
-      &sir.instructions,
-      &sir.int_bases,
-    );
+    let translation =
+      translate::translate_module(&mut module, self.source(sir));
+
+    self.errors = translation.errors;
+
+    // A module with a function left undefined cannot be finished
+    // into an object. The caller reads the errors and never the
+    // code.
+    if !self.errors.is_empty() {
+      return Artifact { code: Vec::new() };
+    }
 
     let product = module.finish();
     let code = product.emit().expect("object emit failed");

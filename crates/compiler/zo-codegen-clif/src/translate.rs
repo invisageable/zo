@@ -16,8 +16,9 @@
 //! real work (`PackDecl`, `ModuleLoad`, type definitions,
 //! `Directive`) are explicit no-ops at codegen time.
 
+use crate::aggregate::{OwnedValue, Types, emit_owned_copy};
 use crate::context::{
-  AGG_ALIGN_SHIFT, AGG_SLOT_SIZE, ConstLiteral, FunCtx, TCtx,
+  AGG_ALIGN_SHIFT, AGG_SLOT_SIZE, ConstLiteral, FnKey, FunCtx, TCtx,
 };
 use crate::intrinsics::{emit_check_intrinsic, emit_io_intrinsic};
 use crate::runtime::{emit_exit_1, ensure_libc_func};
@@ -41,6 +42,93 @@ use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 use cranelift_object::ObjectModule;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
+/// Something this back end could not compile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClifError {
+  /// A function holds an instruction the back end has no code
+  /// for.
+  Unsupported {
+    /// Name of the function.
+    function: String,
+    /// Name of the instruction.
+    instruction: String,
+  },
+  /// A function calls one that was never declared.
+  UnknownCallee {
+    /// Name of the calling function.
+    function: String,
+    /// Name of the function called.
+    callee: String,
+  },
+  /// The code built for a function is not valid: this back end
+  /// translated one of its instructions wrong.
+  Definition {
+    /// Name of the function.
+    function: String,
+    /// What the module said, first line.
+    reason: String,
+  },
+  /// A function could not be declared: two declarations of one
+  /// symbol disagree on its signature.
+  Declaration {
+    /// Symbol of the function.
+    function: String,
+    /// What the module said.
+    reason: String,
+  },
+}
+
+impl std::fmt::Display for ClifError {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::Unsupported {
+        function,
+        instruction,
+      } => write!(
+        formatter,
+        "this target cannot compile `{instruction}` yet, in function \
+         `{function}`",
+      ),
+      Self::UnknownCallee { function, callee } => write!(
+        formatter,
+        "function `{function}` calls `{callee}`, which this target has \
+         no code for",
+      ),
+      Self::Definition { function, reason } => write!(
+        formatter,
+        "this target cannot compile function `{function}` yet: {reason}",
+      ),
+      Self::Declaration { function, reason } => {
+        write!(formatter, "cannot declare function `{function}`: {reason}")
+      }
+    }
+  }
+}
+
+impl std::error::Error for ClifError {}
+
+/// What a module is translated from.
+#[derive(Clone, Copy)]
+pub(crate) struct ModuleSource<'a> {
+  /// String interner for `Symbol` → `&str` lookups.
+  pub(crate) interner: &'a Interner,
+  /// The whole program.
+  pub(crate) insns: &'a [Insn],
+  /// Display base per int-literal value.
+  pub(crate) int_bases: &'a std::collections::HashMap<u32, Base>,
+  /// The type tables, when the driver has them.
+  pub(crate) types: Option<Types<'a>>,
+}
+
+/// The outcome of translating a module.
+pub(crate) struct Translation {
+  /// CLIF text of every function, for `--emit asm`.
+  pub(crate) ir_text: String,
+  /// What could not be compiled. Empty for a module that is
+  /// whole.
+  pub(crate) errors: Vec<ClifError>,
+}
+
 /// Translates the whole SIR instruction stream into the given
 /// [`ObjectModule`]. One CLIF function per SIR `FunDef`.
 ///
@@ -52,17 +140,24 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 /// before `define_function` consumes the `Context`.
 pub(crate) fn translate_module(
   module: &mut ObjectModule,
-  interner: &Interner,
-  insns: &[Insn],
-  int_bases: &std::collections::HashMap<u32, Base>,
-) -> String {
+  source: ModuleSource<'_>,
+) -> Translation {
+  let ModuleSource {
+    interner,
+    insns,
+    int_bases,
+    types,
+  } = source;
+
+  let mut errors: Vec<ClifError> = Vec::new();
   let frontend_config = module.target_config();
   let call_conv = frontend_config.default_call_conv;
   let ptr_ty = pointer_ty(module);
 
   // First pass: declare every function so forward calls
   // inside bodies can resolve their `FuncId`.
-  let mut func_ids: HashMap<Symbol, FuncId> = HashMap::default();
+  let mut func_ids: HashMap<FnKey, FuncId> = HashMap::default();
+  let mut imports: HashSet<FnKey> = HashSet::default();
   // Persistent across the whole module so repeat `ConstString`s
   // for the same `Symbol` share one data object.
   let mut const_strings: HashMap<Symbol, DataId> = HashMap::default();
@@ -85,6 +180,7 @@ pub(crate) fn translate_module(
   for (idx, insn) in insns.iter().enumerate() {
     if let Insn::FunDef {
       name,
+      owning_pack,
       params,
       return_ty,
       body_start,
@@ -100,7 +196,9 @@ pub(crate) fn translate_module(
       // the system linker fills in); a body-bearing function
       // maps to `Linkage::Export` (this module owns the
       // definition).
-      let linkage = if fundef_body_is_empty(insns, idx, *body_start) {
+      let is_import = fundef_body_is_empty(insns, idx, *body_start);
+
+      let linkage = if is_import {
         Linkage::Import
       } else {
         Linkage::Export
@@ -113,11 +211,33 @@ pub(crate) fn translate_module(
       let is_main = fname == "main";
       let sig = build_signature(params, *return_ty, call_conv, ptr_ty, is_main);
 
-      let func_id = module
-        .declare_function(fname, linkage, &sig)
-        .expect("declare_function failed");
+      // An import keeps its name: the linker resolves it against
+      // a library. A function a pack defines carries the pack in
+      // its symbol, so `alpha::process` and `beta::process` are
+      // two functions and not one defined twice. A `.` cannot be
+      // part of a zo name, so no user function has such a symbol.
+      let symbol = match owning_pack {
+        Some(pack) if !is_import && !is_main => {
+          format!("{}.{fname}", interner.get(*pack))
+        }
+        _ => fname.to_owned(),
+      };
 
-      func_ids.insert(*name, func_id);
+      match module.declare_function(&symbol, linkage, &sig) {
+        Ok(func_id) => {
+          func_ids.insert((*name, *owning_pack), func_id);
+
+          if is_import {
+            imports.insert((*name, *owning_pack));
+          }
+        }
+        // Two declarations of one symbol that disagree on its
+        // signature: an import declared twice with other types.
+        Err(error) => errors.push(ClifError::Declaration {
+          function: symbol,
+          reason: error.to_string(),
+        }),
+      }
     }
   }
 
@@ -131,6 +251,7 @@ pub(crate) fn translate_module(
   while i < insns.len() {
     let Insn::FunDef {
       name,
+      owning_pack,
       params,
       return_ty,
       body_start,
@@ -155,7 +276,12 @@ pub(crate) fn translate_module(
       continue;
     }
 
-    let func_id = func_ids[name];
+    // A function whose declaration failed is in the error list
+    // and has no id to define.
+    let Some(&func_id) = func_ids.get(&(*name, *owning_pack)) else {
+      i = end;
+      continue;
+    };
 
     // Skip duplicate definitions. `declare_function` merges
     // multiple declarations of the same name into one FuncId,
@@ -224,12 +350,16 @@ pub(crate) fn translate_module(
         module,
         interner,
         func_ids: &func_ids,
+        imports: &imports,
         const_strings: &mut const_strings,
         const_defs: &const_defs,
         libc_funcs: &mut libc_funcs,
         anon_data: &mut anon_data,
         ptr_ty,
         int_bases,
+        types,
+        errors: &mut errors,
+        function: *name,
       };
 
       translate_body(
@@ -289,14 +419,23 @@ pub(crate) fn translate_module(
     use std::fmt::Write as _;
     let _ = writeln!(ir_text, "{}", ctx.func);
 
-    module
-      .define_function(func_id, &mut ctx)
-      .expect("define_function failed");
+    // The verifier refuses a body this translation got wrong: a
+    // value of one type used as another, for one. That is this
+    // back end's failure to compile the function, reported like
+    // an instruction it has no code for.
+    if let Err(error) = module.define_function(func_id, &mut ctx) {
+      let reason = error.to_string();
+
+      errors.push(ClifError::Definition {
+        function: interner.get(*name).to_owned(),
+        reason: reason.lines().next().unwrap_or_default().to_owned(),
+      });
+    }
 
     i = end;
   }
 
-  ir_text
+  Translation { ir_text, errors }
 }
 
 /// Returns `true` if the FunDef at `fundef_idx` has no body
@@ -574,6 +713,31 @@ fn record_value_type(ctx: &mut FunCtx, insn: &Insn) {
   }
 }
 
+/// The value a call returned, owned by the caller: an aggregate
+/// is copied out of the callee's frame, which the next call
+/// writes over, into a slot of this function. Any other value is
+/// returned as it is.
+fn emit_owned_return(
+  tctx: &TCtx<'_>,
+  builder: &mut FunctionBuilder,
+  returned: ir::Value,
+  ty_id: TyId,
+) -> ir::Value {
+  let Some(types) = tctx.types else {
+    return returned;
+  };
+
+  emit_owned_copy(
+    tctx,
+    builder,
+    OwnedValue {
+      types,
+      source: returned,
+      ty_id,
+    },
+  )
+}
+
 /// Allocates a no-length-prefix aggregate (tuple or struct),
 /// stores each field at offset `i * 8`, and returns the
 /// slot's address. Returns `None` on any missing field value
@@ -796,6 +960,7 @@ fn translate_body(
         dst,
         variant,
         fields,
+        ty_id,
         ..
       } => {
         // Enum layout (mirrors zo-codegen-arm
@@ -807,7 +972,17 @@ fn translate_body(
         // index `i + 1` → field `i`. No special read arm
         // needed — the tuple-access offsets serve enums
         // since the slot layout is positional.
-        let slot_count = 1 + fields.len() as u32;
+        //
+        // The block is as wide as the widest variant of the
+        // enum: a copy of the value reads that many words
+        // whatever the tag.
+        let own_words = 1 + fields.len() as u32;
+
+        let slot_count = tctx
+          .types
+          .and_then(|types| types.enum_words(*ty_id))
+          .map_or(own_words, |enum_words| enum_words.max(own_words));
+
         let slot = builder.create_sized_stack_slot(StackSlotData::new(
           StackSlotKind::ExplicitSlot,
           slot_count * AGG_SLOT_SIZE,
@@ -1086,7 +1261,11 @@ fn translate_body(
         ctx.values.insert(*dst, v);
       }
       Insn::Call {
-        dst, name, args, ..
+        dst,
+        name,
+        callee_pack,
+        args,
+        ty_id,
       } => {
         // Intercept zo's I/O / assertion intrinsics before
         // the normal `declare_func_in_func` path — they have
@@ -1107,10 +1286,18 @@ fn translate_body(
           continue;
         }
 
-        let Some(func_id) = tctx.func_ids.get(name).copied() else {
-          // Callee not in the first-pass declaration table —
-          // semantic analyzer shouldn't let this through, but
-          // trap rather than panic.
+        let key: FnKey = (*name, *callee_pack);
+
+        let Some(func_id) = tctx.func_ids.get(&key).copied() else {
+          // Callee not in the first-pass declaration table. The
+          // analyzer should not let this through. Reported like
+          // an instruction with no code: the stub alone would
+          // be a program that exits when it gets here.
+          tctx.errors.push(ClifError::UnknownCallee {
+            function: tctx.interner.get(tctx.function).to_owned(),
+            callee: name_str.to_owned(),
+          });
+
           emit_exit_1(tctx, builder);
 
           ctx.terminated = true;
@@ -1158,6 +1345,15 @@ fn translate_body(
           builder.ins().iconst(ir::types::I8, 0)
         } else {
           results[0]
+        };
+
+        // An import returns by the C convention, which hands a
+        // small struct back in registers: there is no block to
+        // copy, and reading the value as an address would crash.
+        let v = if tctx.imports.contains(&key) {
+          v
+        } else {
+          emit_owned_return(tctx, builder, v, *ty_id)
         };
 
         ctx.values.insert(*dst, v);
@@ -1221,6 +1417,10 @@ fn translate_body(
         } else {
           results[0]
         };
+
+        // A function value is always a zo function, which
+        // returns the address of a block in its frame.
+        let v = emit_owned_return(tctx, builder, v, *ty_id);
 
         ctx.values.insert(*dst, v);
       }
@@ -1444,11 +1644,14 @@ fn translate_body(
       // `Directive` (`#run`, `#render`) is a semantic marker —
       // no CLIF to emit.
       Insn::PackDecl { .. }
+      | Insn::PackLink { .. }
       | Insn::ModuleLoad { .. }
       | Insn::EnumDef { .. }
       | Insn::StructDef { .. }
       | Insn::ArrayTyDef { .. }
       | Insn::MapTyDef { .. }
+      | Insn::VecTyDef { .. }
+      | Insn::SetTyDef { .. }
       | Insn::ConstDef { .. }
       | Insn::Directive { .. } => {}
       Insn::ToStr { dst, src, src_ty } => {
@@ -1467,6 +1670,11 @@ fn translate_body(
             6..=14 => "zo_int_to_str",
             15..=17 => "zo_float_to_str",
             _ => {
+              tctx.errors.push(ClifError::Unsupported {
+                function: tctx.interner.get(tctx.function).to_owned(),
+                instruction: "ToStr".to_owned(),
+              });
+
               emit_exit_1(tctx, builder);
               ctx.terminated = true;
               return;
@@ -1528,13 +1736,27 @@ fn translate_body(
 
         ctx.values.insert(*dst, builder.inst_results(call)[0]);
       }
-      // Catch-all for insns not yet implemented (`Template`,
-      // `ArrayPush`, `ArrayPop`, etc.): exit the process with
-      // code 1 and bail out of this body. The module still
-      // builds; calling the stubbed fn at runtime terminates
-      // cleanly instead of hanging on a raw `ud2` under
-      // Rosetta.
-      _ => {
+      // An instruction with no code here yet (`Template`,
+      // `ArrayPush`, `ArrayPop`, etc.). It is reported, and the
+      // build fails on it: a program that ran until it reached
+      // the instruction and then exited with no word would be
+      // worse. The body still ends in a valid stub, so the rest
+      // of the module translates and every such instruction is
+      // listed at once.
+      unsupported => {
+        let debug = format!("{unsupported:?}");
+
+        let instruction = debug
+          .split(|character: char| !character.is_alphanumeric())
+          .next()
+          .unwrap_or_default()
+          .to_owned();
+
+        tctx.errors.push(ClifError::Unsupported {
+          function: tctx.interner.get(tctx.function).to_owned(),
+          instruction,
+        });
+
         emit_exit_1(tctx, builder);
 
         ctx.terminated = true;

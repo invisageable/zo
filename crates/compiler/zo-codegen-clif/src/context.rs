@@ -8,6 +8,9 @@
 //! too since every consumer — translator, intrinsics, runtime
 //! emitters — reads them.
 
+use crate::aggregate::Types;
+use crate::translate::ClifError;
+
 use zo_interner::{Interner, Symbol};
 use zo_token::Base;
 use zo_ty::TyId;
@@ -17,7 +20,11 @@ use cranelift::codegen::ir;
 use cranelift::frontend::{FunctionBuilder, Variable};
 use cranelift_module::{DataId, FuncId};
 use cranelift_object::ObjectModule;
-use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+
+/// A function as a call names it: its name and the pack that
+/// owns it.
+pub(crate) type FnKey = (Symbol, Option<Symbol>);
 
 /// Uniform slot size for every aggregate field / array element,
 /// matching `zo-codegen-arm`'s ARM64 `STACK_SLOT_SIZE`. Pragmatic
@@ -71,9 +78,25 @@ pub(crate) struct TCtx<'a> {
   /// String interner for `Symbol` → `&str` lookups
   /// (`Insn::ConstString` reads raw bytes here).
   pub(crate) interner: &'a Interner,
-  /// Function `Symbol` → `FuncId`, populated in
-  /// `translate_module`'s first pass.
-  pub(crate) func_ids: &'a HashMap<Symbol, FuncId>,
+  /// Function `(name, owning pack)` → `FuncId`, populated in
+  /// `translate_module`'s first pass. Two packs may each define a
+  /// function of one name, so the name alone does not tell them
+  /// apart.
+  pub(crate) func_ids: &'a HashMap<FnKey, FuncId>,
+  /// The functions with no body here, which a library defines. A
+  /// call to one returns by the C convention: a small struct
+  /// comes back in registers, not as the address of a block.
+  pub(crate) imports: &'a HashSet<FnKey>,
+  /// The type tables, when the driver has them: the fields of
+  /// structs and the variants of enums, which a copy of an
+  /// aggregate is planned from.
+  pub(crate) types: Option<Types<'a>>,
+  /// What this back end could not compile. A function that holds
+  /// such an instruction is built as a stub that exits, so the
+  /// module stays valid, and the build fails on the list.
+  pub(crate) errors: &'a mut Vec<ClifError>,
+  /// Name of the function being translated, for the errors.
+  pub(crate) function: Symbol,
   /// String literal `Symbol` → its allocated `DataId`. Dedupes
   /// repeated `ConstString` for the same symbol within one
   /// module — a single data object per distinct string.

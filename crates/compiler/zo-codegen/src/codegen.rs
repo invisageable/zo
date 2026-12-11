@@ -1,6 +1,6 @@
 use zo_codegen_arm::ARM64Gen;
 use zo_codegen_backend::{Artifact, Backend, LinkObject, Target, Webviewing};
-use zo_codegen_clif::CliftGen;
+use zo_codegen_clif::{ClifError, CliftGen};
 use zo_codegen_web::{WebError, WebGen};
 use zo_interner::{Interner, Symbol};
 use zo_module_resolver::{AbstractDef, AbstractImpl};
@@ -10,10 +10,13 @@ use zo_ty::{Ty, TyTable};
 use rustc_hash::FxHashMap;
 
 /// A program a back end cannot generate code for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CodegenError {
   /// The web target met a page it cannot render.
   Web(WebError),
+  /// The Cranelift back end met instructions it has no code for.
+  /// Never empty.
+  Clif(Vec<ClifError>),
 }
 
 impl From<WebError> for CodegenError {
@@ -26,6 +29,15 @@ impl std::fmt::Display for CodegenError {
   fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     match self {
       Self::Web(error) => error.fmt(formatter),
+      Self::Clif(errors) => {
+        // One line per distinct error: a function that uses an
+        // unsupported instruction ten times says so once.
+        let mut lines: Vec<String> =
+          errors.iter().map(ToString::to_string).collect();
+
+        lines.dedup();
+        write!(formatter, "{}", lines.join("\nzo: "))
+      }
     }
   }
 }
@@ -112,7 +124,13 @@ impl Codegen {
       | Target::X8664PcWindowsMsvc
       | Target::Arm64PcWindowsMsvc
       | Target::Aarch64LinuxAndroid => {
-        Concrete::Clift(CliftGen::new(interner, self.target))
+        let mut clift = CliftGen::new(interner, self.target);
+
+        if let Some((tys, ty_table)) = type_view {
+          clift = clift.with_type_view(tys, ty_table);
+        }
+
+        Concrete::Clift(clift)
       }
       Target::Wasm32UnknownUnknown => todo!("wasm backend not yet wired"),
       Target::Web => Concrete::Web(WebGen::new()),
@@ -187,6 +205,11 @@ impl Codegen {
       }
       Concrete::Clift(mut codegen) => {
         let artifact = codegen.generate(sir);
+        let errors = codegen.take_errors();
+
+        if !errors.is_empty() {
+          return Err(CodegenError::Clif(errors));
+        }
 
         Ok(LinkObject::Object(artifact.code))
       }

@@ -14,6 +14,7 @@
 //! hands the resulting object bytes to `zo-linker` for the
 //! final `cc` invocation.
 
+mod aggregate;
 mod codegen;
 mod context;
 mod intrinsics;
@@ -21,4 +22,8 @@ mod runtime;
 mod translate;
 mod types;
 
+#[cfg(test)]
+mod tests;
+
 pub use codegen::CliftGen;
+pub use translate::ClifError;
