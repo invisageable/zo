@@ -19,7 +19,7 @@ use zo_emitter_arm::{
 use zo_interner::{DenseMap, Interner, Sentinel, Symbol};
 use zo_module_resolver::{AbstractDef, AbstractImpl};
 use zo_register_allocation::copies::{
-  OperandCopy, PUSH_OPERAND, STORE_OPERAND,
+  OperandCopy, PUSH_OPERAND, SEND_OPERAND, STORE_OPERAND,
 };
 use zo_register_allocation::layout::{
   AggregateLayout, CopyStep, VariantSteps, aggregate_layout,
@@ -176,6 +176,11 @@ const MAX_COMPARE_IMMEDIATE: u32 = 4095;
 /// Largest offset a 64-bit load or store encodes: a 12-bit field
 /// counted in 8-byte units.
 const MAX_SCALED_STORE_OFFSET: u32 = 4095 * 8;
+
+/// Bytes between two reads of a stack probe. No page is smaller
+/// than 4096 bytes, so a read every 4080, the largest multiple of
+/// the stack alignment one subtract encodes, lands in every page.
+const STACK_PROBE_STRIDE: u32 = 4080;
 const FLOAT_TYPE_ID_MIN: u32 = 15; // TyChecker: F32  @ index 15
 const F64_TYPE_ID: u32 = 16; //         TyChecker: F64  @ index 16
 const FLOAT_TYPE_ID_MAX: u32 = 17; // TyChecker: Arch @ index 17 (range upper bound)
@@ -3107,6 +3112,40 @@ impl<'a> ARM64Gen<'a> {
     self.emitter.emit_ldr(dst, dst, 0);
   }
 
+  /// Read one word in each stretch of the `frame` bytes about to
+  /// be taken below `SP`, from the top down.
+  ///
+  /// A stack ends in a closed page, and running into it is how an
+  /// overflow is caught. A frame larger than that page can step
+  /// over it: its first access may land past the page, in memory
+  /// that belongs to another task. Touching the frame top down
+  /// makes the closed page the first thing an overflow meets.
+  ///
+  /// The loop runs before the frame is taken, when `X16` and
+  /// `X17` are free. It overwrites both and leaves `SP` alone.
+  fn emit_stack_probe(&mut self, frame: u32) {
+    let stretches = frame / STACK_PROBE_STRIDE;
+
+    if stretches == 0 {
+      return;
+    }
+
+    self.emitter.emit_add_imm(X16, SP, 0);
+    self.emit_mov_imm_64(X17, u64::from(stretches));
+
+    let loop_start = self.emitter.current_offset() as i32;
+
+    self
+      .emitter
+      .emit_sub_imm(X16, X16, STACK_PROBE_STRIDE as u16);
+    self.emitter.emit_ldr(XZR, X16, 0);
+    self.emitter.emit_sub_imm(X17, X17, 1);
+
+    let branch = self.emitter.current_offset() as i32;
+
+    self.emitter.emit_cbnz(X17, loop_start - branch);
+  }
+
   /// Emit `LDR Dt, [base, #offset]` for any offset. Past the
   /// encodable range the address is computed in `X16`, which may
   /// be `base`.
@@ -4804,6 +4843,7 @@ impl<'a> ARM64Gen<'a> {
             if frame <= 4095 {
               self.emitter.emit_sub_imm(SP, SP, frame as u16);
             } else {
+              self.emit_stack_probe(frame);
               self.emit_mov_imm_64(X16, frame as u64);
               self.emitter.emit_sub_ext(SP, SP, X16);
             }
@@ -7755,11 +7795,40 @@ impl<'a> ARM64Gen<'a> {
         // address in X1.
         let slot = self.chan_scratch_base;
 
+        let laid_out =
+          self.emit_operand_copies(std::slice::from_ref(value), all_insns);
+
         if let Some(src_reg) = self.alloc_reg(*value) {
           self.emit_str_sp(src_reg, slot);
         }
 
-        if let Some(ch_reg) = self.alloc_reg(*channel)
+        let channel_reg = self.alloc_reg(*channel);
+
+        // A struct, tuple, fixed array or enum is the address of
+        // a block in this frame. The receiver reads it from
+        // another task, so the channel carries a copy on the
+        // heap.
+        //
+        // The box comes back in X0, which may be where the
+        // channel is: the channel waits in the second word of the
+        // scratch, which a send does not use.
+        if self.operand_copy(SEND_OPERAND).is_some() {
+          let parked = slot + STACK_SLOT_SIZE;
+
+          if let Some(ch_reg) = channel_reg {
+            self.emit_str_sp(ch_reg, parked);
+          }
+
+          let flat = StructSource::Spilled(slot);
+
+          if self.emit_operand_box(SEND_OPERAND as usize, &laid_out, flat) {
+            self.emit_str_sp(X0, slot);
+          }
+
+          if channel_reg.is_some() {
+            self.emit_ldr_sp(X0, parked);
+          }
+        } else if let Some(ch_reg) = channel_reg
           && ch_reg != X0
         {
           self.emitter.emit_mov_reg(X0, ch_reg);
@@ -7842,6 +7911,10 @@ impl<'a> ARM64Gen<'a> {
           // allocator never parked in a register (a const, a load) is
           // re-emitted from its def; the rest spill from their live
           // register here while it is still valid.
+          //
+          // A capture with blocks under it is laid out in the frame
+          // first, while its register still holds it.
+          let laid_out = self.emit_operand_copies(captures, all_insns);
           let spill_base = self.struct_base + self.next_struct_slot;
 
           self.next_struct_slot += captures.len() as u32 * STACK_SLOT_SIZE;
@@ -7853,6 +7926,19 @@ impl<'a> ARM64Gen<'a> {
               self.emit_str_sp(X16, off);
             } else if let Some(reg) = self.alloc_reg(*capture) {
               self.emit_str_sp(reg, off);
+            }
+          }
+
+          // A struct, tuple, fixed array or enum is the address of
+          // a block in this frame. The closure may be called after
+          // the frame is gone, so it captures a copy on the heap,
+          // as it captures the value of a number.
+          for position in 0..captures.len() {
+            let off = spill_base + position as u32 * STACK_SLOT_SIZE;
+            let flat = StructSource::Spilled(off);
+
+            if self.emit_operand_box(position, &laid_out, flat) {
+              self.emit_str_sp(X0, off);
             }
           }
 

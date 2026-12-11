@@ -1,0 +1,45 @@
+-- tests-run-pass: a function whose frame is larger than a page
+-- runs on the main stack and on a task's stack, at several depths.
+-- Its prologue reads the frame from the top down before it takes
+-- it, so each new page of the stack is reached in order.
+-- @cmd — zo run stack_frame_larger_than_a_page.zo
+
+fun large(k: int) -> int {
+  mut cells: [20000]int = [k...];
+
+  cells[0] = 7;
+  cells[0] + cells[19999]
+}
+
+fun deep(depth: int) -> int {
+  mut cells: [3000]int = [depth...];
+
+  if depth == 0 {
+    return cells[2999];
+  }
+
+  cells[0] + deep(depth - 1)
+}
+
+fun worker(k: int) {
+  showln(large(k));
+  showln(deep(20));
+}
+
+fun main() {
+  showln(large(5));
+  showln(deep(20));
+
+  nursery {
+    spawn worker(1);
+  }
+
+  showln(3);
+}
+
+-- EXPECTED OUTPUT:
+-- 12
+-- 210
+-- 8
+-- 210
+-- 3

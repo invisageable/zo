@@ -30,6 +30,9 @@ pub const STORE_OPERAND: u32 = 0;
 /// Operand position of the value an `ArrayPush` appends.
 pub const PUSH_OPERAND: u32 = 0;
 
+/// Operand position of the value a `ChannelSend` sends.
+pub const SEND_OPERAND: u32 = 0;
+
 /// One operand that is copied before its owner takes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OperandCopy {
@@ -318,6 +321,30 @@ impl CopyScope<'_> {
           candidates.push(Candidate {
             insn,
             position: PUSH_OPERAND,
+            value: *value,
+            ty_id: None,
+            boxed: true,
+          });
+        }
+        // A closure is called after the frame that made it is
+        // gone, and it reads what it captured as it was then.
+        Insn::MakeClosure { captures, .. } => {
+          for (position, value) in captures.iter().enumerate() {
+            candidates.push(Candidate {
+              insn,
+              position: position as u32,
+              value: *value,
+              ty_id: None,
+              boxed: true,
+            });
+          }
+        }
+        // The receiver reads the value in another task, after the
+        // sender's frame has moved on.
+        Insn::ChannelSend { value, .. } => {
+          candidates.push(Candidate {
+            insn,
+            position: SEND_OPERAND,
             value: *value,
             ty_id: None,
             boxed: true,

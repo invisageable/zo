@@ -1,0 +1,73 @@
+-- tests-run-pass: a struct sent on a channel is the receiver's own.
+-- The sender builds each value in one block of its frame and
+-- writes it again on the next turn, so the channel carries a copy,
+-- with the struct inside it.
+-- @cmd — zo run concurrency_channel_struct_payload.zo
+
+struct Point { x: int, y: int }
+struct Outer { id: int, at: Point }
+
+fun points(tx: Tx<Point>) {
+  for k := 0..3 {
+    tx.send(Point { x = k, y = k * 10 });
+  }
+}
+
+fun outers(tx: Tx<Outer>) {
+  for k := 0..3 {
+    tx.send(Outer { id = k, at = Point { x = k + 1, y = k + 2 } });
+  }
+}
+
+fun same(tx: Tx<Point>) -> Tx<Point> {
+  tx
+}
+
+-- The channel is the result of a call, in the register the copy
+-- of the value comes back in.
+fun through(tx: Tx<Point>) {
+  imu point: Point = Point { x = 4, y = 5 };
+
+  same(tx).send(point);
+}
+
+fun main() {
+  nursery {
+    imu (point_tx, point_rx) := channel(4);
+
+    spawn points(point_tx);
+
+    for k := 0..3 {
+      imu point: Point = point_rx.recv();
+
+      showln(point.x * 100 + point.y);
+    }
+
+    imu (outer_tx, outer_rx) := channel(4);
+
+    spawn outers(outer_tx);
+
+    for k := 0..3 {
+      imu outer: Outer = outer_rx.recv();
+
+      showln(outer.id * 100 + outer.at.x * 10 + outer.at.y);
+    }
+
+    imu (same_tx, same_rx) := channel(4);
+
+    spawn through(same_tx);
+
+    imu sent: Point = same_rx.recv();
+
+    showln(sent.x * 10 + sent.y);
+  }
+}
+
+-- EXPECTED OUTPUT:
+-- 0
+-- 110
+-- 220
+-- 12
+-- 123
+-- 234
+-- 45

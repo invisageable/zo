@@ -1,0 +1,94 @@
+-- tests-run-pass: a closure captures a struct, a tuple, a fixed
+-- array or an enum as it captures a number: by value. The closure
+-- is called after the frame that made it is gone, and after the
+-- captured variable has changed.
+-- @cmd — zo run closure_struct_capture_owned.zo
+
+struct Point { x: int, y: int }
+struct Outer { id: int, at: Point }
+
+enum Shape {
+  Empty,
+  Dot(Point),
+}
+
+-- Fills its own frame over the one a callee built its value in.
+fun noise() -> int {
+  imu fill: (int, int, int, int, int, int, int, int, int, int, int, int) =
+    (9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9);
+
+  fill.0 + fill.11
+}
+
+fun point_reader(k: int) -> Fn() -> int {
+  imu point: Point = Point { x = k, y = k + 1 };
+
+  fn() -> int => point.x * 100 + point.y
+}
+
+fun outer_reader(k: int) -> Fn() -> int {
+  imu outer: Outer = Outer { id = k, at = Point { x = k + 1, y = k + 2 } };
+
+  fn() -> int => outer.id * 10000 + outer.at.x * 100 + outer.at.y
+}
+
+fun pair_reader(k: int) -> Fn() -> int {
+  imu pair: (int, int) = (k, k + 5);
+
+  fn() -> int => pair.0 * 100 + pair.1
+}
+
+fun cells_reader(k: int) -> Fn() -> int {
+  imu cells: [3]int = [k, k + 1, k + 2];
+
+  fn() -> int => cells[0] * 100 + cells[2]
+}
+
+fun code(shape: Shape) -> int {
+  match shape {
+    Shape::Dot(point) => point.x * 100 + point.y,
+    Shape::Empty => 0,
+  }
+}
+
+fun shape_reader(k: int) -> Fn() -> int {
+  imu shape: Shape = Shape::Dot(Point { x = k, y = k + 3 });
+
+  fn() -> int => code(shape)
+}
+
+fun main() {
+  imu first: Fn() -> int = point_reader(20);
+  imu second: Fn() -> int = point_reader(30);
+  imu outer: Fn() -> int = outer_reader(4);
+  imu pair: Fn() -> int = pair_reader(60);
+  imu cells: Fn() -> int = cells_reader(70);
+  imu shape: Fn() -> int = shape_reader(80);
+
+  showln(noise());
+  showln(first());
+  showln(second());
+  showln(outer());
+  showln(pair());
+  showln(cells());
+  showln(shape());
+
+  -- The closure keeps the value the struct had when it was made.
+  mut live: Point = Point { x = 1, y = 2 };
+  imu sum: Fn() -> int = fn() -> int => live.x + live.y;
+
+  live.x = 50;
+  showln(sum());
+  showln(live.x);
+}
+
+-- EXPECTED OUTPUT:
+-- 18
+-- 2021
+-- 3031
+-- 40506
+-- 6065
+-- 7072
+-- 8083
+-- 3
+-- 50
