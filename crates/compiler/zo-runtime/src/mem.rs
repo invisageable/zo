@@ -137,7 +137,8 @@ pub unsafe extern "C-unwind" fn zo_mem_read_f64(src: *const u8) -> f64 {
   }
 }
 
-/// Resize a heap allocation. Returns the new pointer.
+/// Resize a heap allocation. Returns the new pointer. A size of
+/// zero frees the allocation and returns null.
 ///
 /// # Safety
 ///
@@ -149,6 +150,8 @@ pub unsafe extern "C-unwind" fn zo_mem_realloc(
   new_size: usize,
 ) -> *mut u8 {
   if new_size == 0 {
+    unsafe { libc::free(ptr.cast()) };
+
     return std::ptr::null_mut();
   }
 
@@ -281,5 +284,48 @@ mod tests {
     unsafe {
       assert!(zo_mem_realloc(std::ptr::null_mut(), 0).is_null());
     }
+  }
+
+  /// Bytes the allocator has handed out and not got back.
+  #[cfg(target_vendor = "apple")]
+  fn heap_bytes_in_use() -> usize {
+    let mut statistics: libc::malloc_statistics_t =
+      unsafe { std::mem::zeroed() };
+
+    unsafe {
+      libc::malloc_zone_statistics(std::ptr::null_mut(), &mut statistics);
+    }
+
+    statistics.size_in_use
+  }
+
+  /// A resize to zero gives the block back: twenty thousand
+  /// blocks resized to zero leave the heap where it was. A leak
+  /// would keep all 80 MB of them.
+  ///
+  /// The count is the allocator's own and covers the whole
+  /// process, so the test allows for what other tests hold at the
+  /// same time. Only Apple's allocator reports it for every
+  /// thread.
+  #[cfg(target_vendor = "apple")]
+  #[test]
+  fn realloc_zero_frees_the_block() {
+    const SIZE: usize = 4096;
+    const BLOCKS: usize = 20_000;
+    const SLACK: usize = 40 * 1024 * 1024;
+
+    let before = heap_bytes_in_use();
+
+    for _ in 0..BLOCKS {
+      unsafe {
+        let block = zo_mem_alloc(SIZE);
+
+        assert!(zo_mem_realloc(block, 0).is_null());
+      }
+    }
+
+    let kept = heap_bytes_in_use().saturating_sub(before);
+
+    assert!(kept < SLACK, "{kept} bytes stayed allocated");
   }
 }

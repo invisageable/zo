@@ -132,6 +132,11 @@ pub struct ZoTask {
   /// handle: nobody will await this task, so the scheduler frees
   /// it as soon as it is dead. Green-only.
   pub detached: bool,
+  /// Set when the descriptor this task is parked on gets closed.
+  /// The park then reports a closed descriptor: a retry would
+  /// reach whatever the kernel has given that number since.
+  /// Green-only.
+  pub descriptor_closed: bool,
   /// Cancellation flag. Set by `zo_task_cancel`;
   /// queried by `zo_task_is_cancelled` and (future)
   /// yield-site cancellation polls. Inline — the
@@ -294,6 +299,7 @@ impl ZoTask {
       waiters: Vec::new(),
       pool_owned: false,
       detached: false,
+      descriptor_closed: false,
       cancelled: AtomicBool::new(false),
       user_args: SpawnArgs::default(),
       ret_value: 0,
@@ -332,6 +338,7 @@ impl ZoTask {
       waiters: Vec::new(),
       pool_owned: false,
       detached: false,
+      descriptor_closed: false,
       cancelled: AtomicBool::new(false),
       user_args: SpawnArgs([arg0, 0, 0, 0, 0, 0, 0, 0]),
       ret_value: 0,
@@ -365,6 +372,7 @@ impl ZoTask {
       waiters: Vec::new(),
       pool_owned: false,
       detached: false,
+      descriptor_closed: false,
       cancelled: AtomicBool::new(false),
       user_args: SpawnArgs([arg0, arg1, 0, 0, 0, 0, 0, 0]),
       ret_value: 0,
@@ -396,6 +404,7 @@ impl ZoTask {
       waiters: Vec::new(),
       pool_owned: false,
       detached: false,
+      descriptor_closed: false,
       cancelled: AtomicBool::new(false),
       user_args: args,
       ret_value: 0,
@@ -430,6 +439,7 @@ impl ZoTask {
       waiters: Vec::new(),
       pool_owned: false,
       detached: false,
+      descriptor_closed: false,
       cancelled: AtomicBool::new(false),
       user_args: SpawnArgs([arg0, arg1, arg2, 0, 0, 0, 0, 0]),
       ret_value: 0,
@@ -460,6 +470,7 @@ impl ZoTask {
       waiters: Vec::new(),
       pool_owned: false,
       detached: false,
+      descriptor_closed: false,
       cancelled: AtomicBool::new(false),
       user_args: SpawnArgs::default(),
       ret_value: 0,

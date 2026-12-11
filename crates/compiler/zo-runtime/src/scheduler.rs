@@ -23,6 +23,7 @@ use crate::task::{TaskPtr, TaskState, ZoTask};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::os::raw::c_int;
+use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
@@ -320,6 +321,29 @@ impl SchedulerState {
     }
     // SAFETY: guard.is_none() handled immediately above.
     f(guard.as_mut().unwrap())
+  }
+
+  /// Wake every task parked on `fd` on this thread, which is
+  /// about to be closed. Each is told so, and its call returns
+  /// the error of a closed descriptor in place of waiting for
+  /// ever.
+  pub(crate) fn wake_waiters_on(&self, fd: RawFd) {
+    let mut woken = Vec::new();
+
+    if let Some(selector) = self.selector.borrow_mut().as_mut() {
+      selector.forget(fd, &mut woken);
+    }
+
+    for task in woken {
+      // SAFETY: the task was parked by a suspending FFI on
+      // this scheduler thread and stays live until it is Dead.
+      unsafe {
+        (*task).descriptor_closed = true;
+        (*task).state = TaskState::Ready;
+      }
+
+      self.enqueue(task);
+    }
   }
 
   /// Whether any task is parked on the Selector for
@@ -675,6 +699,14 @@ fn wait_for_io(s: &SchedulerState) -> bool {
 /// blocking the OS thread.
 pub fn poll_io_nonblocking() -> usize {
   with(|s| drain_ready(s, 0))
+}
+
+/// Selector poll that waits up to `timeout_ms` for a descriptor
+/// to be ready, then wakes its tasks. Returns the number of tasks
+/// woken, or `None` at once when no task is parked on a
+/// descriptor: the caller then has nothing to wait for here.
+pub(crate) fn poll_io_within(timeout_ms: c_int) -> Option<usize> {
+  with(|s| s.selector_has_waiters().then(|| drain_ready(s, timeout_ms)))
 }
 
 /// Cooperative park for non-task OS threads — drives the

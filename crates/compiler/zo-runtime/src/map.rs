@@ -368,10 +368,23 @@ impl ZoMap {
       >= self.capacity() * LOAD_FACTOR_NUM
   }
 
-  /// Double capacity and rehash every occupied slot.
+  /// Rehash every occupied slot into a fresh table, twice as
+  /// large when the live entries need the room.
   /// Tombstones are dropped — they don't survive grow.
+  ///
+  /// Tombstones alone can reach the load factor: a map that
+  /// inserts and removes in turn holds few entries and many
+  /// tombstones. Doubling then would grow the table for ever, so
+  /// it is rebuilt at its size. That leaves it at most half as
+  /// full as the load factor allows, which pays for the rebuild
+  /// before the next one.
   fn grow(&mut self) {
-    let new_cap = self.capacity() * 2;
+    let capacity = self.capacity();
+
+    let is_crowded =
+      self.len * LOAD_FACTOR_DEN * 2 >= capacity * LOAD_FACTOR_NUM;
+
+    let new_cap = if is_crowded { capacity * 2 } else { capacity };
     let old = std::mem::replace(&mut self.slots, vec![Slot::Empty; new_cap]);
 
     self.tombstones = 0;
@@ -708,6 +721,35 @@ mod tests {
     v.extend_from_slice(s);
     v.push(0);
     v.into_boxed_slice()
+  }
+
+  /// A map that inserts a key and removes it, a hundred
+  /// thousand times over, never holds more than one entry: the
+  /// tombstones it leaves must not grow the table.
+  #[test]
+  fn insert_and_remove_in_turn_keeps_the_table_small() {
+    let map =
+      unsafe { zo_map_new(KeyKind::Prim as u8, 4, 4, INITIAL_CAPACITY) };
+
+    let capacity = unsafe { (*map).capacity() };
+
+    let mut removed = [0u8; 4];
+
+    for i in 0i32..100_000 {
+      let key = i.to_le_bytes();
+
+      unsafe {
+        zo_map_insert(map, key.as_ptr(), key.as_ptr());
+        zo_map_remove(map, key.as_ptr(), removed.as_mut_ptr());
+      }
+    }
+
+    assert_eq!(unsafe { zo_map_len(map) }, 0);
+    assert_eq!(unsafe { (*map).capacity() }, capacity);
+
+    unsafe {
+      zo_map_free(map);
+    }
   }
 
   #[test]

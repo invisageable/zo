@@ -37,9 +37,10 @@
 //!   safe under partial reads / accept storms for the
 //!   MVP; the FFI doesn't yet guarantee drain-to-EAGAIN
 //!   loops at every site.
-//! - `FxHashMap<RawFd, *mut ZoTask>` for the waiter
-//!   table — handles fd reuse cleanly (`remove` erases
-//!   stale entries), no resize allocation on hot path.
+//! - `FxHashMap<(RawFd, Interest), *mut ZoTask>` for the
+//!   waiter table: one task may wait to read a descriptor
+//!   while another waits to write it. A close erases both
+//!   entries, so a reused descriptor number starts clean.
 
 use std::os::raw::c_int;
 use std::os::unix::io::RawFd;
@@ -64,16 +65,10 @@ pub struct Selector {
   /// Multiplexer fd — `kqueue` handle on macOS, `epoll`
   /// instance on Linux. Closed in [`Drop`].
   mux_fd: RawFd,
-  /// Tasks parked on an fd's readiness. Removed on
-  /// wake; one-shot registration keeps this consistent
-  /// across spurious events.
-  ///
-  /// @note — only one task per fd is supported in the
-  /// MVP. Registering a second task on the same fd
-  /// overwrites the first; the suspending-FFI pattern
-  /// never triggers this because a task only parks on
-  /// fds it owns.
-  waiters: HashMap<RawFd, *mut ZoTask>,
+  /// Tasks parked on an fd's readiness, one per
+  /// direction. Removed on wake; one-shot registration
+  /// keeps this consistent across spurious events.
+  waiters: HashMap<(RawFd, Interest), *mut ZoTask>,
 }
 
 impl Selector {
@@ -105,15 +100,36 @@ impl Selector {
   /// once the OS reports `fd` as readable. One-shot —
   /// the kernel deregisters automatically on wake.
   pub fn register_read(&mut self, fd: RawFd, task: *mut ZoTask) {
-    self.waiters.insert(fd, task);
-    register(self.mux_fd, fd, Interest::Read);
+    self.park(fd, Interest::Read, task);
   }
 
   /// Register interest in write readiness for `fd`.
   /// One-shot semantics, same as [`register_read`].
   pub fn register_write(&mut self, fd: RawFd, task: *mut ZoTask) {
-    self.waiters.insert(fd, task);
-    register(self.mux_fd, fd, Interest::Write);
+    self.park(fd, Interest::Write, task);
+  }
+
+  /// Park `task` on `fd` for `interest` and arm the
+  /// multiplexer for every direction a task now waits on.
+  fn park(&mut self, fd: RawFd, interest: Interest, task: *mut ZoTask) {
+    self.waiters.insert((fd, interest), task);
+    arm(self.mux_fd, fd, waiting_on(&self.waiters, fd));
+  }
+
+  /// Take every task parked on `fd` out of the table and
+  /// append it to `out`.
+  ///
+  /// A closed descriptor never becomes ready: a task left
+  /// parked on it would wait for ever, and its entry would
+  /// pass for a waiter on the next descriptor the kernel
+  /// gives the same number. The caller wakes the tasks, and
+  /// each finds the descriptor closed on its retry.
+  pub fn forget(&mut self, fd: RawFd, out: &mut Vec<*mut ZoTask>) {
+    for interest in [Interest::Read, Interest::Write] {
+      if let Some(task) = self.waiters.remove(&(fd, interest)) {
+        out.push(task);
+      }
+    }
   }
 
   /// Drain ready events.
@@ -133,11 +149,18 @@ impl Selector {
   /// hot path.
   pub fn poll(&mut self, timeout_ms: c_int, out: &mut Vec<*mut ZoTask>) {
     let waiters = &mut self.waiters;
+    let mux_fd = self.mux_fd;
 
-    poll_ready(self.mux_fd, timeout_ms, |fd| {
-      if let Some(task) = waiters.remove(&fd) {
-        out.push(task);
+    poll_ready(mux_fd, timeout_ms, |fd, ready| {
+      for (interest, is_ready) in
+        [(Interest::Read, ready.read), (Interest::Write, ready.write)]
+      {
+        if is_ready && let Some(task) = waiters.remove(&(fd, interest)) {
+          out.push(task);
+        }
       }
+
+      rearm_after_wake(mux_fd, fd, waiting_on(waiters, fd));
     });
   }
 
@@ -170,10 +193,34 @@ impl Drop for Selector {
   }
 }
 
-#[derive(Clone, Copy)]
+/// A direction a task waits on a descriptor for.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Interest {
+  /// The descriptor has bytes to read, or a peer to accept.
   Read,
+  /// The descriptor takes more bytes.
   Write,
+}
+
+/// The directions of one descriptor: the ones tasks wait on, or
+/// the ones the kernel reports ready.
+#[derive(Clone, Copy, Default)]
+struct Readiness {
+  /// The read direction.
+  read: bool,
+  /// The write direction.
+  write: bool,
+}
+
+/// The directions of `fd` a task is parked on.
+fn waiting_on(
+  waiters: &HashMap<(RawFd, Interest), *mut ZoTask>,
+  fd: RawFd,
+) -> Readiness {
+  Readiness {
+    read: waiters.contains_key(&(fd, Interest::Read)),
+    write: waiters.contains_key(&(fd, Interest::Write)),
+  }
 }
 
 // ===== macOS — kqueue backend =====
@@ -185,16 +232,14 @@ fn create_mux() -> RawFd {
   unsafe { libc::kqueue() }
 }
 
+/// Arm `fd` for the directions of `waiting`. A filter is one
+/// registration of its own in kqueue, so adding the one a task
+/// already waits on again changes nothing.
 #[cfg(target_vendor = "apple")]
-fn register(mux_fd: RawFd, fd: RawFd, interest: Interest) {
-  let filter = match interest {
-    Interest::Read => libc::EVFILT_READ,
-    Interest::Write => libc::EVFILT_WRITE,
-  };
-
+fn arm(mux_fd: RawFd, fd: RawFd, waiting: Readiness) {
   // EV_ADD installs the registration; EV_ONESHOT makes
   // the kernel auto-deregister on the first delivery.
-  let change = libc::kevent {
+  let change = |filter| libc::kevent {
     ident: fd as libc::uintptr_t,
     filter,
     flags: libc::EV_ADD | libc::EV_ONESHOT,
@@ -203,14 +248,27 @@ fn register(mux_fd: RawFd, fd: RawFd, interest: Interest) {
     udata: std::ptr::null_mut(),
   };
 
-  // SAFETY: change is a single, valid kevent on the
-  // stack; eventlist is null with zero capacity so
-  // kevent only processes the changelist.
+  let mut changes = [change(libc::EVFILT_READ), change(libc::EVFILT_WRITE)];
+  let mut count = 0;
+
+  if waiting.read {
+    changes[count] = change(libc::EVFILT_READ);
+    count += 1;
+  }
+
+  if waiting.write {
+    changes[count] = change(libc::EVFILT_WRITE);
+    count += 1;
+  }
+
+  // SAFETY: `changes` holds `count` valid kevents on the
+  // stack; eventlist is null with zero capacity so kevent
+  // only processes the changelist.
   unsafe {
     libc::kevent(
       mux_fd,
-      &change,
-      1,
+      changes.as_ptr(),
+      count as c_int,
       std::ptr::null_mut(),
       0,
       std::ptr::null(),
@@ -218,8 +276,13 @@ fn register(mux_fd: RawFd, fd: RawFd, interest: Interest) {
   }
 }
 
+/// Nothing to do: the filter that did not fire is still
+/// registered.
 #[cfg(target_vendor = "apple")]
-fn poll_ready<F: FnMut(RawFd)>(
+fn rearm_after_wake(_mux_fd: RawFd, _fd: RawFd, _waiting: Readiness) {}
+
+#[cfg(target_vendor = "apple")]
+fn poll_ready<F: FnMut(RawFd, Readiness)>(
   mux_fd: RawFd,
   timeout_ms: c_int,
   mut on_ready: F,
@@ -260,7 +323,12 @@ fn poll_ready<F: FnMut(RawFd)>(
   }
 
   for ev in &events[..n as usize] {
-    on_ready(ev.ident as RawFd);
+    let ready = Readiness {
+      read: ev.filter == libc::EVFILT_READ,
+      write: ev.filter == libc::EVFILT_WRITE,
+    };
+
+    on_ready(ev.ident as RawFd, ready);
   }
 }
 
@@ -273,12 +341,21 @@ fn create_mux() -> RawFd {
   unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) }
 }
 
+/// Arm `fd` for the directions of `waiting`. A descriptor has
+/// one registration in epoll, so its mask names every direction a
+/// task waits on.
 #[cfg(target_os = "linux")]
-fn register(mux_fd: RawFd, fd: RawFd, interest: Interest) {
-  let interest_mask = match interest {
-    Interest::Read => libc::EPOLLIN,
-    Interest::Write => libc::EPOLLOUT,
-  };
+fn arm(mux_fd: RawFd, fd: RawFd, waiting: Readiness) {
+  let mut interest_mask = 0;
+
+  if waiting.read {
+    interest_mask |= libc::EPOLLIN;
+  }
+
+  if waiting.write {
+    interest_mask |= libc::EPOLLOUT;
+  }
+
   let mask = (interest_mask | libc::EPOLLONESHOT) as u32;
 
   let mut event = libc::epoll_event {
@@ -303,8 +380,18 @@ fn register(mux_fd: RawFd, fd: RawFd, interest: Interest) {
   }
 }
 
+/// One-shot disables the whole registration when either
+/// direction fires, so a task still waiting on the other one is
+/// armed again.
 #[cfg(target_os = "linux")]
-fn poll_ready<F: FnMut(RawFd)>(
+fn rearm_after_wake(mux_fd: RawFd, fd: RawFd, waiting: Readiness) {
+  if waiting.read || waiting.write {
+    arm(mux_fd, fd, waiting);
+  }
+}
+
+#[cfg(target_os = "linux")]
+fn poll_ready<F: FnMut(RawFd, Readiness)>(
   mux_fd: RawFd,
   timeout_ms: c_int,
   mut on_ready: F,
@@ -329,8 +416,20 @@ fn poll_ready<F: FnMut(RawFd)>(
     return;
   }
 
+  // An error or a hang-up ends the wait in both directions:
+  // each task finds out why on its retry.
+  let broken = (libc::EPOLLERR | libc::EPOLLHUP) as u32;
+
   for ev in &events[..n as usize] {
-    on_ready(ev.u64 as RawFd);
+    let events = ev.events;
+    let is_broken = events & broken != 0;
+
+    let ready = Readiness {
+      read: is_broken || events & libc::EPOLLIN as u32 != 0,
+      write: is_broken || events & libc::EPOLLOUT as u32 != 0,
+    };
+
+    on_ready(ev.u64 as RawFd, ready);
   }
 }
 
@@ -351,14 +450,14 @@ fn poll_ready<F: FnMut(RawFd)>(
 /// The retry handles spurious wakes by re-encountering
 /// `EAGAIN` and parking again.
 pub fn park_current_on_read(fd: RawFd) {
-  park_current(fd, Interest::Read);
+  let _woken: Parked = park_current(fd, Interest::Read);
 }
 
 /// Write-readiness counterpart to
 /// [`park_current_on_read`]. Same semantics, but the
 /// fd is registered for `EVFILT_WRITE` / `EPOLLOUT`.
 pub fn park_current_on_write(fd: RawFd) {
-  park_current(fd, Interest::Write);
+  let _woken: Parked = park_current(fd, Interest::Write);
 }
 
 /// EAGAIN classifier shared by every suspending FFI on
@@ -375,8 +474,10 @@ pub(crate) fn park_read_or_classify(fd: RawFd, errno: c_int) -> Option<i64> {
     return Some(-(errno as i64));
   }
 
-  park_current(fd, Interest::Read);
-  None
+  match park_current(fd, Interest::Read) {
+    Parked::Closed => Some(-(libc::EBADF as i64)),
+    Parked::Woken => None,
+  }
 }
 
 /// Write-path counterpart to [`park_read_or_classify`].
@@ -385,17 +486,27 @@ pub(crate) fn park_write_or_classify(fd: RawFd, errno: c_int) -> Option<i64> {
     return Some(-(errno as i64));
   }
 
-  park_current(fd, Interest::Write);
-  None
+  match park_current(fd, Interest::Write) {
+    Parked::Closed => Some(-(libc::EBADF as i64)),
+    Parked::Woken => None,
+  }
 }
 
-fn park_current(fd: RawFd, interest: Interest) {
+/// How a park ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Parked {
+  /// The task was woken: the caller tries its call again.
+  Woken,
+  /// The descriptor was closed while the task waited. Its number
+  /// may already name another descriptor, so the caller gives up.
+  Closed,
+}
+
+fn park_current(fd: RawFd, interest: Interest) -> Parked {
   use crate::task::TaskState;
 
   let parked = crate::scheduler::with(|s| {
-    let Some(task) = s.current() else {
-      return false;
-    };
+    let task = s.current()?;
     s.with_selector_mut(|sel| match interest {
       Interest::Read => sel.register_read(fd, task),
       Interest::Write => sel.register_write(fd, task),
@@ -406,13 +517,18 @@ fn park_current(fd: RawFd, interest: Interest) {
     unsafe {
       (*task).state = TaskState::Blocked;
     }
-    true
+    Some(task)
   });
 
-  if parked {
+  if let Some(task) = parked {
     // SAFETY: we just confirmed via `s.current()` that
     // we are inside a green-task body.
     unsafe { crate::scheduler::yield_now() };
+
+    // SAFETY: `task` is this running task, live until it ends.
+    if unsafe { std::mem::take(&mut (*task).descriptor_closed) } {
+      return Parked::Closed;
+    }
   } else {
     // Outside a task: block on `libc::poll` for the
     // requested readiness. Same effective cost as the
@@ -432,6 +548,8 @@ fn park_current(fd: RawFd, interest: Interest) {
       libc::poll(&mut pfd, 1, -1);
     }
   }
+
+  Parked::Woken
 }
 
 // ===== Errno helper =====
@@ -786,6 +904,8 @@ pub unsafe extern "C-unwind" fn zo_net_tcp_local_port(fd: i64) -> i64 {
 /// further FFI may reference `fd`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn zo_net_close(fd: i64) -> i64 {
+  crate::scheduler::with(|s| s.wake_waiters_on(fd as RawFd));
+
   // SAFETY: caller contract — fd is a valid open fd.
   let rc = unsafe { libc::close(fd as RawFd) };
 
@@ -1191,6 +1311,61 @@ mod tests {
     close_pipe((read_fd, write_fd));
   }
 
+  /// One task waits to read a descriptor and another to write
+  /// it: the second park must not replace the first.
+  #[test]
+  fn a_reader_and_a_writer_wait_on_one_descriptor() {
+    let mut pair = [0i32; 2];
+
+    let rc = unsafe {
+      libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr())
+    };
+
+    assert_eq!(rc, 0, "socketpair() failed");
+
+    let (fd, peer) = (pair[0], pair[1]);
+    let reader = sentinel(0xAAAA);
+    let writer = sentinel(0xBBBB);
+
+    let mut sel = Selector::new();
+
+    sel.register_read(fd, reader);
+    sel.register_write(fd, writer);
+
+    // The socket takes bytes at once, and has none to read yet.
+    assert_eq!(drain(&mut sel, 500), vec![writer]);
+    assert!(sel.has_waiters());
+
+    let n = unsafe { libc::write(peer, b"x".as_ptr() as *const _, 1) };
+
+    assert_eq!(n, 1);
+    assert_eq!(drain(&mut sel, 500), vec![reader]);
+    assert!(!sel.has_waiters());
+
+    close_pipe((fd, peer));
+  }
+
+  /// Closing a descriptor leaves no waiter behind for the next
+  /// descriptor that gets its number.
+  #[test]
+  fn forget_takes_every_waiter_of_a_descriptor() {
+    let (read_fd, write_fd) = pipe_nb();
+    let task = sentinel(0xCAFE);
+
+    let mut sel = Selector::new();
+
+    sel.register_read(read_fd, task);
+
+    let mut woken = Vec::new();
+
+    sel.forget(read_fd, &mut woken);
+
+    assert_eq!(woken, vec![task]);
+    assert!(!sel.has_waiters());
+
+    close_pipe((read_fd, write_fd));
+  }
+
   #[test]
   fn multiple_fds_each_wake_their_own_task() {
     let pipe_a = pipe_nb();
@@ -1259,6 +1434,8 @@ mod tests {
 
   use crate::task::{zo_task_await, zo_task_spawn_2};
 
+  use std::sync::atomic::{AtomicIsize, Ordering};
+
   /// Read the OS-assigned port of a freshly bound
   /// listener. Test-only helper around `getsockname`.
   fn local_port_v4(fd: RawFd) -> u16 {
@@ -1309,6 +1486,54 @@ mod tests {
     assert_eq!(&buf, b"world");
 
     unsafe { zo_net_close(conn) };
+  }
+
+  /// What the parked reader got back from its read.
+  static CLOSED_READ_RESULT: AtomicIsize = AtomicIsize::new(0);
+
+  /// Reads one byte from a pipe that never gets one.
+  extern "C-unwind" fn read_until_closed(fd: u64, _unused: u64) {
+    let mut byte = 0u8;
+    let count = unsafe { zo_net_read(fd as i64, &mut byte, 1) };
+
+    CLOSED_READ_RESULT.store(count, Ordering::SeqCst);
+  }
+
+  /// Closes the descriptor the other task is parked on.
+  extern "C-unwind" fn close_under_reader(fd: u64, _unused: u64) {
+    assert_eq!(unsafe { zo_net_close(fd as i64) }, 0);
+  }
+
+  /// A task parked on a descriptor that another task closes is
+  /// woken with the error of a closed descriptor. Left parked it
+  /// would wait for ever; sent back to retry, it would read
+  /// whatever the kernel gives that number next.
+  #[test]
+  fn close_wakes_the_task_parked_on_the_descriptor() {
+    crate::scheduler::reset_for_test();
+
+    let (read_fd, write_fd) = pipe_nb();
+
+    let reader =
+      unsafe { zo_task_spawn_2(read_until_closed, read_fd as u64, 0) };
+    let closer =
+      unsafe { zo_task_spawn_2(close_under_reader, read_fd as u64, 0) };
+
+    // SAFETY: handles are fresh from spawn_2; their boxes
+    // outlive these awaits.
+    unsafe {
+      zo_task_await(closer);
+      zo_task_await(reader);
+    }
+
+    assert_eq!(
+      CLOSED_READ_RESULT.load(Ordering::SeqCst),
+      -(libc::EBADF as isize),
+    );
+
+    unsafe {
+      libc::close(write_fd);
+    }
   }
 
   #[test]

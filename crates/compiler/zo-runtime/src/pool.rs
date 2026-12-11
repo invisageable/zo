@@ -35,6 +35,7 @@ use crate::scheduler::{self, WakeInbox};
 use crate::task::{TaskPtr, ZoTask};
 
 use std::collections::VecDeque;
+use std::os::raw::c_int;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -51,6 +52,18 @@ type SharedQueue = Arc<Mutex<VecDeque<TaskPtr>>>;
 /// shutdown flag again. Submitted work and tasks woken from other
 /// threads end the sleep at once through the worker's wake inbox.
 const WORKER_IDLE_WAIT: Duration = Duration::from_millis(5);
+
+/// How long an idle worker sleeps in the selector when a task is
+/// parked on a descriptor, in milliseconds. The kernel ends that
+/// sleep for a ready descriptor and for nothing else: submitted
+/// work and wakes from other threads wait it out, so it is the
+/// shortest the selector takes.
+const WORKER_IO_WAIT_MS: c_int = 1;
+
+/// Turns of the worker loop between two looks at the selector
+/// while there is work to run. A look is a system call, so a busy
+/// worker makes one in this many dispatches.
+const SELECTOR_POLL_INTERVAL: u32 = 64;
 
 // ===== Public API =====
 
@@ -277,9 +290,22 @@ fn worker_main(worker: Worker) {
   // parks on this worker names it in its wait-list entry.
   scheduler::with(|s| s.adopt_inbox(inbox));
 
+  let mut turns = 0u32;
+
   loop {
     if shutdown.load(Ordering::SeqCst) {
+      free_local_tasks(&pending);
+
       return;
+    }
+
+    // A task parked on a descriptor is woken by this thread's
+    // selector, into this thread's queue. Asking now and then
+    // keeps it from starving while the queues stay busy.
+    turns = turns.wrapping_add(1);
+
+    if turns.is_multiple_of(SELECTOR_POLL_INTERVAL) {
+      scheduler::poll_io_nonblocking();
     }
 
     // 1. Drain from my own shared queue — newly-spawned
@@ -311,10 +337,36 @@ fn worker_main(worker: Worker) {
       continue;
     }
 
-    // 4. Nothing to do — sleep on the inbox. Timeout so we
-    //    still observe the shutdown flag promptly without
-    //    anyone signalling us.
-    inbox.wait(WORKER_IDLE_WAIT);
+    // 4. Nothing to do — sleep. Timeout so we still observe
+    //    the shutdown flag promptly without anyone signalling
+    //    us. With a task parked on a descriptor the sleep is in
+    //    the selector, which the kernel ends when bytes arrive:
+    //    the inbox would sleep through them.
+    if scheduler::poll_io_within(WORKER_IO_WAIT_MS).is_none() {
+      inbox.wait(WORKER_IDLE_WAIT);
+    }
+  }
+}
+
+/// Free the pool's tasks that wait in this worker's own queue:
+/// the ones that yielded, or were woken, and will not run again
+/// now that the worker stops. A task of another owner stays with
+/// that owner.
+fn free_local_tasks(pending: &Arc<AtomicUsize>) {
+  while let Some(task) = scheduler::with(|s| s.pop_local()) {
+    // SAFETY: the task came off this worker's queue, so it is
+    // live and nothing is running it.
+    if !unsafe { (*task).pool_owned } {
+      continue;
+    }
+
+    pending.fetch_sub(1, Ordering::SeqCst);
+
+    // SAFETY: the pool owns the task and this worker was the
+    // only one that could resume it.
+    unsafe {
+      drop(Box::from_raw(task));
+    }
   }
 }
 
@@ -574,6 +626,100 @@ mod tests {
     assert_eq!(COUNTER.load(Ordering::SeqCst), 100);
 
     pool.shutdown();
+  }
+
+  /// A pool task that waits for bytes on a descriptor is woken
+  /// when they arrive. The kernel reports them to the worker's
+  /// own selector, so the worker has to ask it.
+  #[test]
+  fn pool_task_parked_on_a_descriptor_wakes() {
+    use std::sync::atomic::AtomicI32;
+
+    static READ_FD: AtomicI32 = AtomicI32::new(-1);
+    static RECEIVED: AtomicI32 = AtomicI32::new(-1);
+
+    extern "C-unwind" fn read_one_byte() {
+      let mut byte = 0u8;
+      let fd = i64::from(READ_FD.load(Ordering::SeqCst));
+      let count = unsafe { crate::net::zo_net_read(fd, &mut byte, 1) };
+
+      if count == 1 {
+        RECEIVED.store(i32::from(byte), Ordering::SeqCst);
+      }
+    }
+
+    let mut fds = [0i32; 2];
+
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+
+    unsafe {
+      let flags = libc::fcntl(fds[0], libc::F_GETFL);
+
+      libc::fcntl(fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK);
+    }
+
+    READ_FD.store(fds[0], Ordering::SeqCst);
+
+    let pool = Pool::new(1);
+
+    pool.spawn(read_one_byte);
+
+    // Long enough for the task to find the pipe empty and park.
+    thread::sleep(Duration::from_millis(50));
+
+    assert_eq!(unsafe { libc::write(fds[1], b"z".as_ptr().cast(), 1) }, 1);
+
+    for _ in 0..200 {
+      if RECEIVED.load(Ordering::SeqCst) >= 0 {
+        break;
+      }
+
+      thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(RECEIVED.load(Ordering::SeqCst), i32::from(b'z'));
+
+    pool.shutdown();
+
+    unsafe {
+      libc::close(fds[0]);
+      libc::close(fds[1]);
+    }
+  }
+
+  /// A task that has yielded waits in its worker's own queue.
+  /// Shutdown frees it with the tasks never started, so nothing
+  /// is counted as pending once the workers are gone.
+  #[test]
+  fn shutdown_frees_a_task_that_yielded() {
+    static STARTED: AtomicU32 = AtomicU32::new(0);
+
+    extern "C-unwind" fn yield_for_ever() {
+      STARTED.store(1, Ordering::SeqCst);
+
+      loop {
+        unsafe { scheduler::yield_now() };
+      }
+    }
+
+    let pool = Pool::new(1);
+    let pending = Arc::clone(&pool.pending);
+
+    pool.spawn(yield_for_ever);
+
+    for _ in 0..200 {
+      if STARTED.load(Ordering::SeqCst) == 1 {
+        break;
+      }
+
+      thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(STARTED.load(Ordering::SeqCst), 1);
+
+    pool.shutdown();
+
+    assert_eq!(pending.load(Ordering::SeqCst), 0);
   }
 
   #[test]
