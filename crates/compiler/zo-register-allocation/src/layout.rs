@@ -21,6 +21,17 @@ pub enum CopyStep {
     /// Word of the destination that receives it.
     dst_word: u32,
   },
+  /// Copy a whole block of plain words, in a loop.
+  Run {
+    /// Word offsets to follow, from the address of the aggregate,
+    /// to load the address of the block. Empty when the aggregate
+    /// is the block.
+    path: Vec<u32>,
+    /// Word of the destination that receives the first word.
+    dst_word: u32,
+    /// Number of words in the block.
+    words: u32,
+  },
   /// Point the field of a nested aggregate at that aggregate's
   /// block inside the destination.
   Nested {
@@ -42,6 +53,16 @@ pub struct AggregateLayout {
   pub words: u32,
 }
 
+/// Words of a fixed-array block that come before its elements:
+/// the length, then the capacity.
+const ARRAY_HEADER_WORDS: u32 = 2;
+
+/// Fewest words a [`CopyStep::Run`] is planned for. A shorter
+/// block is copied one [`CopyStep::Leaf`] at a time: a load and a
+/// store per word take fewer instructions than setting up a loop
+/// and need no register for its counter.
+pub const RUN_MIN_WORDS: u32 = 9;
+
 /// A block of the destination being planned.
 #[derive(Default)]
 struct Block {
@@ -51,11 +72,47 @@ struct Block {
   path: Vec<u32>,
 }
 
+/// One word of a block being planned.
+#[derive(Clone, Copy)]
+struct BlockWord {
+  /// Type of the value the word holds.
+  ty_id: TyId,
+  /// Position of the word in its block.
+  index: u32,
+}
+
+/// What the block of an aggregate value is made of.
+enum Shape {
+  /// One word per type: the fields of a struct or the elements of
+  /// a tuple.
+  Words(Vec<TyId>),
+  /// A fixed array: its header, then `len` words of one type.
+  Array {
+    /// Type of each element.
+    elem_ty: TyId,
+    /// Number of elements.
+    len: u32,
+  },
+}
+
+impl Shape {
+  /// Words of the block itself, without the blocks its words
+  /// point to.
+  fn words(&self) -> u32 {
+    match self {
+      Self::Words(words) => words.len() as u32,
+      Self::Array { len, .. } => ARRAY_HEADER_WORDS + len,
+    }
+  }
+}
+
 /// The type of each word of the block a value of type `ty_id`
 /// points to. `None` for a type that is one word.
 ///
-/// A fixed array and an enum are one word here: the field holds
-/// the address of their block and a copy shares it.
+/// Only a struct and a tuple are listed word by word. A fixed
+/// array is planned by [`aggregate_layout`] from its length, and an
+/// enum is one word: the field holds the address of its block and
+/// a copy shares it.
 pub fn block_word_tys(
   ty_id: TyId,
   tys: &[Ty],
@@ -89,15 +146,12 @@ pub fn aggregate_layout(
   tys: &[Ty],
   ty_table: &TyTable,
 ) -> AggregateLayout {
-  let top_level =
-    block_word_tys(ty_id, tys, ty_table).map_or(1, |words| words.len());
+  let types = Types { tys, ty_table };
 
   let mut layout = AggregateLayout {
     steps: Vec::new(),
-    words: top_level as u32,
+    words: types.shape(ty_id).map_or(1, |shape| shape.words()),
   };
-
-  let types = Types { tys, ty_table };
 
   types.plan(ty_id, Block::default(), &mut layout);
 
@@ -114,54 +168,145 @@ struct Types<'a> {
 }
 
 impl Types<'_> {
+  /// What the block of a value of type `ty_id` is made of. `None`
+  /// for a type that is one word, a `[]T` included: its buffer is
+  /// on the heap and every copy shares it.
+  fn shape(self, ty_id: TyId) -> Option<Shape> {
+    if let Ty::Array(array_id) = resolve_ty(self.tys, ty_id) {
+      let array = self.ty_table.array(array_id)?;
+
+      return Some(Shape::Array {
+        elem_ty: array.elem_ty,
+        len: array.size?,
+      });
+    }
+
+    block_word_tys(ty_id, self.tys, self.ty_table).map(Shape::Words)
+  }
+
   /// Add to `layout` the steps that copy a value of type `ty_id`
   /// into `block`.
   fn plan(self, ty_id: TyId, block: Block, layout: &mut AggregateLayout) {
-    let Some(words) = block_word_tys(ty_id, self.tys, self.ty_table) else {
-      layout.steps.push(CopyStep::Leaf {
+    match self.shape(ty_id) {
+      None => layout.steps.push(CopyStep::Leaf {
         path: [block.path.as_slice(), &[0]].concat(),
         dst_word: block.word,
-      });
+      }),
+      Some(Shape::Words(words)) => {
+        for (index, &ty_id) in words.iter().enumerate() {
+          let index = index as u32;
 
-      return;
-    };
-
-    for (index, word_ty) in words.iter().enumerate() {
-      let index = index as u32;
-      let path = [block.path.as_slice(), &[index]].concat();
-      let field_word = block.word + index;
-
-      match block_word_tys(*word_ty, self.tys, self.ty_table) {
-        Some(inner_words) => {
-          let block_word = layout.words;
-
-          layout.words += inner_words.len() as u32;
-          layout.steps.push(CopyStep::Nested {
-            field_word,
-            block_word,
-          });
-
-          self.plan(
-            *word_ty,
-            Block {
-              word: block_word,
-              path,
-            },
-            layout,
-          );
+          self.plan_word(BlockWord { ty_id, index }, &block, layout);
         }
-        None => layout.steps.push(CopyStep::Leaf {
-          path,
-          dst_word: field_word,
-        }),
+      }
+      Some(Shape::Array { elem_ty, len }) => {
+        let words = ARRAY_HEADER_WORDS + len;
+
+        // Elements that are aggregates are addresses of other
+        // blocks, so each one is planned on its own.
+        if self.shape(elem_ty).is_some() {
+          for index in 0..ARRAY_HEADER_WORDS {
+            layout.steps.push(CopyStep::Leaf {
+              path: [block.path.as_slice(), &[index]].concat(),
+              dst_word: block.word + index,
+            });
+          }
+
+          for element in 0..len {
+            let word = BlockWord {
+              ty_id: elem_ty,
+              index: ARRAY_HEADER_WORDS + element,
+            };
+
+            self.plan_word(word, &block, layout);
+          }
+        } else if words >= RUN_MIN_WORDS {
+          layout.steps.push(CopyStep::Run {
+            path: block.path,
+            dst_word: block.word,
+            words,
+          });
+        } else {
+          for index in 0..words {
+            layout.steps.push(CopyStep::Leaf {
+              path: [block.path.as_slice(), &[index]].concat(),
+              dst_word: block.word + index,
+            });
+          }
+        }
       }
     }
+  }
+
+  /// Add to `layout` the steps that copy one word of `block`: the
+  /// word itself, or the block it points to when its type is an
+  /// aggregate.
+  fn plan_word(
+    self,
+    word: BlockWord,
+    block: &Block,
+    layout: &mut AggregateLayout,
+  ) {
+    let path = [block.path.as_slice(), &[word.index]].concat();
+    let field_word = block.word + word.index;
+
+    match self.shape(word.ty_id) {
+      Some(shape) => {
+        let block_word = layout.words;
+
+        layout.words += shape.words();
+        layout.steps.push(CopyStep::Nested {
+          field_word,
+          block_word,
+        });
+
+        self.plan(
+          word.ty_id,
+          Block {
+            word: block_word,
+            path,
+          },
+          layout,
+        );
+      }
+      None => layout.steps.push(CopyStep::Leaf {
+        path,
+        dst_word: field_word,
+      }),
+    }
+  }
+
+  /// Words of the blocks a word of type `ty_id` points to. Zero
+  /// for a type that is one word.
+  fn nested_words(self, ty_id: TyId) -> Option<u32> {
+    match self.shape(ty_id) {
+      Some(_) => aggregate_words(ty_id, self.tys, self.ty_table),
+      None => Some(0),
+    }
+  }
+
+  /// Words of a block of `shape` and of every block under it.
+  fn deep_words(self, shape: &Shape) -> Option<u32> {
+    let mut total = shape.words();
+
+    match shape {
+      Shape::Words(words) => {
+        for &word_ty in words {
+          total += self.nested_words(word_ty)?;
+        }
+      }
+      Shape::Array { elem_ty, len } => {
+        total += len * self.nested_words(*elem_ty)?;
+      }
+    }
+
+    Some(total)
   }
 }
 
 /// Words a frame reserves to hold a copy of a value of type
 /// `ty_id`, nested blocks included. One for a type that is one
-/// word. For a struct or a tuple it is the size of
+/// word. For a struct, a tuple or a fixed array it is the size of
 /// [`aggregate_layout`].
 ///
 /// `None` when the type table has no entry for the type; the
@@ -171,19 +316,14 @@ pub fn aggregate_words(
   tys: &[Ty],
   ty_table: &TyTable,
 ) -> Option<u32> {
+  let types = Types { tys, ty_table };
+
   match resolve_ty(tys, ty_id) {
-    Ty::Struct(_) | Ty::Tuple(_) => {
-      let words = block_word_tys(ty_id, tys, ty_table)?;
-      let mut total = words.len() as u32;
-
-      for word_ty in words {
-        if block_word_tys(word_ty, tys, ty_table).is_some() {
-          total += aggregate_words(word_ty, tys, ty_table)?;
-        }
-      }
-
-      Some(total)
-    }
+    Ty::Struct(_) | Ty::Tuple(_) => types.deep_words(&types.shape(ty_id)?),
+    Ty::Array(_) => match types.shape(ty_id) {
+      Some(shape) => types.deep_words(&shape),
+      None => Some(1),
+    },
     Ty::Enum(_) => EnumReturnLayout::new(ty_id, None, (tys, ty_table))
       .map(|layout| layout.words(tys, ty_table)),
     _ => Some(1),
@@ -343,4 +483,18 @@ impl EnumReturnLayout {
 
     self.block_words() + most_nested
   }
+}
+
+/// Number of elements of the fixed array type `ty_id`. `None` for
+/// a `[]T`, whose buffer is on the heap, and for any other type.
+pub fn fixed_array_len(
+  ty_id: TyId,
+  tys: &[Ty],
+  ty_table: &TyTable,
+) -> Option<u32> {
+  let Ty::Array(array_id) = resolve_ty(tys, ty_id) else {
+    return None;
+  };
+
+  ty_table.array(array_id)?.size
 }

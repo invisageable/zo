@@ -1,7 +1,7 @@
 use crate::RegAlloc;
 use crate::allocator::{AllocCtx, allocate_function};
 use crate::layout::{
-  CopyStep, aggregate_layout, aggregate_words, enum_block_words,
+  CopyStep, RUN_MIN_WORDS, aggregate_layout, aggregate_words, enum_block_words,
 };
 
 use zo_interner::Interner;
@@ -919,4 +919,73 @@ fn enum_block_is_as_wide_as_the_largest_variant() {
 
   assert_eq!(enum_block_words(SHAPE_TY, &tys, &ty_table), Some(3));
   assert_eq!(result.function_info[&0].struct_size, 32);
+}
+
+/// A fixed-array field gets its own block after the words of the
+/// struct. A short one is copied word by word, header included,
+/// and a long one is a single run.
+#[test]
+fn layout_copies_a_long_fixed_array_as_one_run() {
+  let mut interner = Interner::new();
+  let mut ty_table = TyTable::new();
+
+  let int_ty = TyId(0);
+  let short_ty = TyId(1);
+  let long_ty = TyId(2);
+  let owner_ty = TyId(3);
+
+  let short = ty_table.intern_array(int_ty, Some(1));
+  let long = ty_table.intern_array(int_ty, Some(RUN_MIN_WORDS));
+  let owner = ty_table.intern_struct(
+    interner.intern("Owner"),
+    &[
+      (interner.intern("short"), short_ty, false),
+      (interner.intern("long"), long_ty, false),
+    ],
+  );
+
+  let tys = [
+    Ty::Bool,
+    Ty::Array(short),
+    Ty::Array(long),
+    Ty::Struct(owner),
+  ];
+  let layout = aggregate_layout(owner_ty, &tys, &ty_table);
+  let long_words = 2 + RUN_MIN_WORDS;
+
+  assert_eq!(layout.words, 2 + 3 + long_words);
+  assert_eq!(
+    aggregate_words(owner_ty, &tys, &ty_table),
+    Some(layout.words)
+  );
+  assert_eq!(
+    layout.steps,
+    vec![
+      CopyStep::Nested {
+        field_word: 0,
+        block_word: 2,
+      },
+      CopyStep::Leaf {
+        path: vec![0, 0],
+        dst_word: 2,
+      },
+      CopyStep::Leaf {
+        path: vec![0, 1],
+        dst_word: 3,
+      },
+      CopyStep::Leaf {
+        path: vec![0, 2],
+        dst_word: 4,
+      },
+      CopyStep::Nested {
+        field_word: 1,
+        block_word: 5,
+      },
+      CopyStep::Run {
+        path: vec![1],
+        dst_word: 5,
+        words: long_words,
+      },
+    ],
+  );
 }

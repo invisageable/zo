@@ -1,0 +1,86 @@
+-- tests-headless-pass: a reactive struct whose nested struct sits
+-- more than 32760 bytes into the cell, after a long fixed array. A
+-- store that far needs its address computed first.
+
+load core::zsx::*;
+
+struct Point { x: int, y: int }
+
+struct Board {
+  wide: [5000]int,
+  at: Point,
+}
+
+fun board_of(k: int) -> Board {
+  mut wide: [5000]int = [k...];
+
+  Board { wide = wide, at = Point { x = k + 1, y = k + 2 } }
+}
+
+fun main() {
+  mut board: Board = board_of(1);
+  mut seen: int = 0;
+
+  imu assign: Fn() = fn() => {
+    board = board_of(40);
+  };
+
+  imu peek: Fn() = fn() => {
+    seen = board.wide[4999] * 10000 + board.at.x * 100 + board.at.y;
+  };
+
+  imu app: </> ::= <>
+    <button @click={assign}>assign</button>
+    <button @click={peek}>peek</button>
+    {seen}
+  </>;
+
+  #render app;
+}
+
+-- SCRIPT: click:1: ; click:0: ; click:1:
+-- EXPECTED RENDER:
+-- @@ZO_HEADLESS_STEP 0
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT assign
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT peek
+-- /ELEM
+-- TEXT 0
+-- @@ZO_HEADLESS_END 0
+-- @@ZO_HEADLESS_STEP 1
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT assign
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT peek
+-- /ELEM
+-- TEXT 10203
+-- @@ZO_HEADLESS_END 1
+-- @@ZO_HEADLESS_STEP 2
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT assign
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT peek
+-- /ELEM
+-- TEXT 10203
+-- @@ZO_HEADLESS_END 2
+-- @@ZO_HEADLESS_STEP 3
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT assign
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT peek
+-- /ELEM
+-- TEXT 404142
+-- @@ZO_HEADLESS_END 3

@@ -1,4 +1,4 @@
-use crate::layout::enum_construct_words;
+use crate::layout::{enum_construct_words, fixed_array_len};
 use crate::{
   ALLOCATABLE_FP, ALLOCATABLE_GP, EmitTiming, FnKey, FunctionInfo, RegAlloc,
   RegisterClass, SPAWN_ARGS_SLOTS, SpillKind, SpillOp, aggregate_words,
@@ -997,7 +997,15 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
     {
       store_names.push(*name);
 
-      let slots = array_sizes.get(&ty_id.0).map(|sz| 2 + sz).unwrap_or(1);
+      // The type tables know the size of every array type. The
+      // `ArrayTyDef` scan sees only the types first named in this
+      // function, so it is the fallback for a caller with no
+      // tables.
+      let len = type_view
+        .and_then(|(tys, ty_table)| fixed_array_len(*ty_id, tys, ty_table))
+        .or_else(|| array_sizes.get(&ty_id.0).copied());
+
+      let slots = len.map_or(1, |len| 2 + len);
 
       mutable_slots += slots;
     }

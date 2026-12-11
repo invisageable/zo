@@ -1,0 +1,52 @@
+-- tests-run-pass: a struct whose fixed-array field puts a word more
+-- than 32760 bytes into the copy is returned from a call and assigned
+-- to a field. A load or a store that far needs its address computed
+-- first.
+-- @cmd — zo run struct_array_field_past_the_load_reach.zo
+
+struct Point { x: int, y: int }
+
+struct Cloud {
+  id: int,
+  points: [5000]Point,
+  last: int,
+}
+
+struct Sky { tag: int, cloud: Cloud, rank: int }
+
+fun cloud(k: int) -> Cloud {
+  mut points: [5000]Point = [Point { x = k, y = k + 1 }...];
+
+  Cloud { id = k, points = points, last = k + 2 }
+}
+
+fun main() {
+  imu a: Cloud = cloud(10);
+  imu b: Cloud = cloud(20);
+
+  showln(a.id);
+  showln(a.points[0].x);
+  showln(a.points[4999].y);
+  showln(a.last);
+  showln(b.points[4999].x);
+
+  mut sky: Sky = Sky { tag = 1, cloud = cloud(30), rank = 2 };
+
+  sky.cloud = cloud(40);
+
+  showln(sky.tag);
+  showln(sky.cloud.points[4999].y);
+  showln(sky.cloud.last);
+  showln(sky.rank);
+}
+
+-- EXPECTED OUTPUT:
+-- 10
+-- 10
+-- 11
+-- 12
+-- 20
+-- 1
+-- 41
+-- 42
+-- 2

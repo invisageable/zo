@@ -14,7 +14,7 @@ use zo_emitter_arm::{
   ARM64Emitter, COND_CC, COND_CS, COND_EQ, COND_GE, COND_GT, COND_HI, COND_LE,
   COND_LS, COND_LT, COND_NE, COND_VC, COND_VS, D0, D1, D16, FmaOperands,
   FpRegister, PatchSite, Register, SP, X0, X1, X2, X3, X4, X5, X6, X7, X9, X10,
-  X11, X16, X17, X29, X30, XZR,
+  X11, X12, X13, X14, X15, X16, X17, X29, X30, XZR,
 };
 use zo_interner::{DenseMap, Interner, Sentinel, Symbol};
 use zo_module_resolver::{AbstractDef, AbstractImpl};
@@ -262,6 +262,46 @@ struct AggregateSource {
   /// Type of the value.
   ty_id: TyId,
 }
+
+/// A word of a block: the register that holds the block's address
+/// and the byte offset of the word.
+#[derive(Clone, Copy)]
+struct WordAddress {
+  /// Register holding the address of the block.
+  base: Register,
+  /// Offset of the word in bytes.
+  offset: u32,
+}
+
+/// A copy of a block of words that runs as a loop. `X16` carries
+/// each word.
+#[derive(Clone, Copy)]
+struct WordRun {
+  /// Register holding the address of the first word to read.
+  source: Register,
+  /// Register holding the address of the first word to write.
+  destination: Register,
+  /// Register the loop counts the remaining words in.
+  counter: Register,
+  /// Number of words to copy, at least one.
+  words: u32,
+}
+
+/// A block of plain words inside a value assigned to a field.
+#[derive(Clone, Copy)]
+struct FieldRun<'a> {
+  /// Register holding the address of the value.
+  source: Register,
+  /// Word offsets that lead from the value to the block.
+  path: &'a [u32],
+  /// Number of words in the block.
+  words: u32,
+}
+
+/// Registers a field store borrows for a [`WordRun`]. It needs
+/// two, and two of these four are never the struct or the value
+/// the store already reads.
+const FIELD_STORE_RUN_REGISTERS: [Register; 4] = [X9, X10, X11, X12];
 
 /// An integer type narrower than a 64-bit register. A value of
 /// such a type lives in a full register, extended by its own
@@ -2947,8 +2987,8 @@ impl<'a> ARM64Gen<'a> {
   }
 
   /// Emit `LDR dst, [base, #offset]` for any offset. Past the
-  /// encodable range the address is computed in `dst`, which must
-  /// not be `base`.
+  /// encodable range the address is computed in `dst`, which may
+  /// be `base`: a load reads its base before it writes.
   fn emit_ldr_at(&mut self, dst: Register, base: Register, offset: u32) {
     if offset <= MAX_SCALED_STORE_OFFSET && offset.is_multiple_of(8) {
       self.emitter.emit_ldr(dst, base, offset as i16);
@@ -2956,11 +2996,53 @@ impl<'a> ARM64Gen<'a> {
       return;
     }
 
-    debug_assert!(dst != base, "the load needs `dst` as scratch");
-
-    self.emit_mov_imm_64(dst, offset as u64);
-    self.emitter.emit_add(dst, base, dst);
+    self.emit_add_offset(dst, base, offset);
     self.emitter.emit_ldr(dst, dst, 0);
+  }
+
+  /// Emit `STR src, [base, #offset]` for any offset. Past the
+  /// encodable range the address is computed in `scratch`. It may
+  /// be the base when the caller is done with that address, and it
+  /// is never `src`.
+  fn emit_str_at(
+    &mut self,
+    src: Register,
+    word: WordAddress,
+    scratch: Register,
+  ) {
+    let WordAddress { base, offset } = word;
+
+    if offset <= MAX_SCALED_STORE_OFFSET && offset.is_multiple_of(8) {
+      self.emitter.emit_str(src, base, offset as i16);
+
+      return;
+    }
+
+    debug_assert!(scratch != src, "the scratch would overwrite the value");
+
+    self.emit_add_offset(scratch, base, offset);
+    self.emitter.emit_str(src, scratch, 0);
+  }
+
+  /// Emit `ADD dst, src, #bytes` for any amount, with no scratch
+  /// register: one add takes 16 bits, so a larger amount is added
+  /// in several.
+  fn emit_add_offset(&mut self, dst: Register, src: Register, bytes: u32) {
+    let mut from = src;
+    let mut rest = bytes;
+
+    loop {
+      let chunk = rest.min(u32::from(u16::MAX));
+
+      self.emitter.emit_add_imm(dst, from, chunk as u16);
+
+      from = dst;
+      rest -= chunk;
+
+      if rest == 0 {
+        break;
+      }
+    }
   }
 
   /// An unconditional branch to the label `target`, resolved
@@ -5857,7 +5939,7 @@ impl<'a> ARM64Gen<'a> {
                 self.emit_enum_deep_copy_after_call(&layout, dst_base);
               } else {
                 if self.struct_words(ret_ty).is_some() {
-                  self.emit_struct_return_copy(ret_ty, dst_base);
+                  self.emit_aggregate_copy_to_frame(X0, ret_ty, dst_base);
                 } else {
                   // Without type tables the callee's type is
                   // unknown and `deep_slots` is its field count:
@@ -11356,18 +11438,13 @@ impl<'a> ARM64Gen<'a> {
         let struct_slots =
           aggregate_words(field_ty, view.tys, view.ty_table).unwrap_or(1);
 
-        // X17 = callee-side struct pointer (still
-        // dangling but valid until the next caller
-        // stack write).
-        self.emit_ldr_sp(X17, payload_off);
-
-        // Copy struct bytes word-by-word.
-        for j in 0..struct_slots {
-          self
-            .emitter
-            .emit_ldr(X16, X17, field_offset(j * STACK_SLOT_SIZE));
-          self.emit_str_sp(X16, nested_cursor + j * STACK_SLOT_SIZE);
-        }
+        // The payload word still holds the address of the struct
+        // in the callee's frame, which nothing has written over
+        // yet. The struct is copied from its layout: its words
+        // are fewer than `struct_slots` when it has nested blocks,
+        // and those are reached through its fields.
+        self.emit_ldr_sp(X13, payload_off);
+        self.emit_aggregate_copy_to_frame(X13, field_ty, nested_cursor);
 
         // Rewrite the payload pointer to target the
         // caller-side copy.
@@ -11399,36 +11476,56 @@ impl<'a> ARM64Gen<'a> {
     }
   }
 
-  /// Copy the struct a call returned, whose address is in `X0`,
-  /// into the caller's frame at `dst_base`, nested structs included.
+  /// Copy the aggregate whose address is in `root` into this
+  /// frame at `dst_base`, nested blocks included.
   ///
-  /// The callee built the struct in its own frame, which the next
-  /// call reuses. The copy lays the struct out the way a state cell
-  /// does: its own words first, then one block per nested struct,
-  /// each nested field pointing at its block in this frame.
+  /// It runs right after a call: the callee built the aggregate
+  /// in its own frame, which the next call reuses. The copy lays
+  /// it out the way a state cell does: its own words first, then
+  /// one block per nested aggregate, each nested field pointing at
+  /// its block in this frame.
   ///
-  /// Each word walks down from `X0` again, so the copy needs no
-  /// register to hold an inner block and `X0` stays the callee's
-  /// address until the last word is read.
-  fn emit_struct_return_copy(&mut self, ty_id: TyId, dst_base: u32) {
+  /// Each word walks down from `root` again, so the copy needs no
+  /// register to hold an inner block and `root` stays the callee's
+  /// address until the last word is read. `X14` to `X17` are
+  /// overwritten, so `root` is none of them.
+  fn emit_aggregate_copy_to_frame(
+    &mut self,
+    root: Register,
+    ty_id: TyId,
+    dst_base: u32,
+  ) {
     let layout = self.struct_cell_layout(ty_id);
 
     for step in &layout.steps {
       match step {
         CopyStep::Leaf { path, dst_word } => {
-          let mut base = X0;
+          let mut base = root;
 
           for word in path {
-            self.emitter.emit_ldr(
-              X16,
-              base,
-              field_offset(word * STACK_SLOT_SIZE),
-            );
+            self.emit_ldr_at(X16, base, word * STACK_SLOT_SIZE);
 
             base = X16;
           }
 
           self.emit_str_sp(X16, dst_base + dst_word * STACK_SLOT_SIZE);
+        }
+        CopyStep::Run {
+          path,
+          dst_word,
+          words,
+        } => {
+          // The call is over and its result is not yet in a
+          // register, so every caller-saved register is free.
+          let source = self.emit_block_address(root, path, X17);
+
+          self.emit_add_sp_offset(X15, dst_base + dst_word * STACK_SLOT_SIZE);
+          self.emit_word_run_copy(WordRun {
+            source,
+            destination: X15,
+            counter: X14,
+            words: *words,
+          });
         }
         CopyStep::Nested {
           field_word,
@@ -11439,6 +11536,52 @@ impl<'a> ARM64Gen<'a> {
         }
       }
     }
+  }
+
+  /// Load the address of the block `path` leads to, starting from
+  /// the aggregate whose address is in `root`. Each word of the
+  /// path is one load into `into`.
+  ///
+  /// Returns the register that holds the address: `root` itself
+  /// when the path is empty, `into` otherwise.
+  fn emit_block_address(
+    &mut self,
+    root: Register,
+    path: &[u32],
+    into: Register,
+  ) -> Register {
+    let mut base = root;
+
+    for word in path {
+      self.emit_ldr_at(into, base, word * STACK_SLOT_SIZE);
+
+      base = into;
+    }
+
+    base
+  }
+
+  /// Copy `run.words` words from one block to another.
+  ///
+  /// The last word goes first: the counter is then the index of
+  /// the word and the loop condition at once, and the loop is four
+  /// instructions for any size.
+  fn emit_word_run_copy(&mut self, run: WordRun) {
+    self.emit_mov_imm_64(run.counter, u64::from(run.words));
+
+    let loop_start = self.emitter.current_offset() as i32;
+
+    self.emitter.emit_sub_imm(run.counter, run.counter, 1);
+    self
+      .emitter
+      .emit_ldr_word_index(X16, run.source, run.counter);
+    self
+      .emitter
+      .emit_str_word_index(X16, run.destination, run.counter);
+
+    let back = loop_start - self.emitter.current_offset() as i32;
+
+    self.emitter.emit_cbnz(run.counter, back);
   }
 
   /// SP-relative variant of `emit_array_element_store` for
@@ -12096,31 +12239,51 @@ impl<'a> ARM64Gen<'a> {
     self.emit_caller_save_spill();
     self.emit_mov_imm_64(X0, u64::from(words));
     self.emit_extern_bl(SYM_STATE_STAGE_STRUCT);
-    self.emit_caller_save_reload();
     self.emit_ldr_sp(X17, scratch);
 
     // X0 is the staging buffer, X17 the source, X16 the word in
     // transit. Each leaf walks from the source again, so no
     // register has to hold an inner block across the copy.
     for step in &layout.steps {
-      let CopyStep::Leaf { path, dst_word } = step else {
-        continue;
-      };
+      match step {
+        CopyStep::Leaf { path, dst_word } => {
+          let mut base = X17;
 
-      let mut base = X17;
+          for word in path {
+            self.emit_ldr_at(X16, base, word * STACK_SLOT_SIZE);
 
-      for word in path {
-        self
-          .emitter
-          .emit_ldr(X16, base, field_offset(word * STACK_SLOT_SIZE));
+            base = X16;
+          }
 
-        base = X16;
+          let staged = WordAddress {
+            base: X0,
+            offset: dst_word * STACK_SLOT_SIZE,
+          };
+
+          self.emit_str_at(X16, staged, X15);
+        }
+        CopyStep::Run {
+          path,
+          dst_word,
+          words,
+        } => {
+          let source = self.emit_block_address(X17, path, X15);
+
+          self.emit_add_offset(X14, X0, dst_word * STACK_SLOT_SIZE);
+          self.emit_word_run_copy(WordRun {
+            source,
+            destination: X14,
+            counter: X13,
+            words: *words,
+          });
+        }
+        CopyStep::Nested { .. } => {}
       }
-
-      self
-        .emitter
-        .emit_str(X16, X0, field_offset(dst_word * STACK_SLOT_SIZE));
     }
+
+    // The reload comes after the copy: until it runs, the
+    // caller-saved registers are free for a run to use.
+    self.emit_caller_save_reload();
 
     // Then the runtime copies the staged words into the cell, and
     // each nested struct field is pointed at its block there.
@@ -12139,15 +12302,13 @@ impl<'a> ARM64Gen<'a> {
         continue;
       };
 
-      let block_offset = u16::try_from(block_word * STACK_SLOT_SIZE)
-        .expect("a struct cell offset has no encoding");
+      let field = WordAddress {
+        base: X0,
+        offset: field_word * STACK_SLOT_SIZE,
+      };
 
-      self.emitter.emit_add_imm(X16, X0, block_offset);
-      self.emitter.emit_str(
-        X16,
-        X0,
-        field_offset(field_word * STACK_SLOT_SIZE),
-      );
+      self.emit_add_offset(X16, X0, block_word * STACK_SLOT_SIZE);
+      self.emit_str_at(X16, field, X17);
     }
   }
 
@@ -12209,8 +12370,22 @@ impl<'a> ARM64Gen<'a> {
     let layout = self.struct_cell_layout(source.ty_id);
 
     for step in &layout.steps {
-      let CopyStep::Leaf { path, .. } = step else {
-        continue;
+      let path = match step {
+        CopyStep::Leaf { path, .. } => path,
+        CopyStep::Run { path, words, .. } => {
+          self.emit_field_store_run(
+            base,
+            index,
+            FieldRun {
+              source: source.reg,
+              path,
+              words: *words,
+            },
+          );
+
+          continue;
+        }
+        CopyStep::Nested { .. } => continue,
       };
 
       let Some((leaf, blocks)) = path.split_last() else {
@@ -12222,11 +12397,7 @@ impl<'a> ARM64Gen<'a> {
       let mut source_base = source.reg;
 
       for word in path {
-        self.emitter.emit_ldr(
-          X16,
-          source_base,
-          field_offset(word * STACK_SLOT_SIZE),
-        );
+        self.emit_ldr_at(X16, source_base, word * STACK_SLOT_SIZE);
 
         source_base = X16;
       }
@@ -12236,15 +12407,69 @@ impl<'a> ARM64Gen<'a> {
         .emit_ldr(X17, base, field_offset(index * STACK_SLOT_SIZE));
 
       for word in blocks {
-        self
-          .emitter
-          .emit_ldr(X17, X17, field_offset(word * STACK_SLOT_SIZE));
+        self.emit_ldr_at(X17, X17, word * STACK_SLOT_SIZE);
       }
 
-      self
-        .emitter
-        .emit_str(X16, X17, field_offset(leaf * STACK_SLOT_SIZE));
+      // The next word walks the destination from `base` again, so
+      // a far store may leave its address in X17.
+      let received = WordAddress {
+        base: X17,
+        offset: leaf * STACK_SLOT_SIZE,
+      };
+
+      self.emit_str_at(X16, received, X17);
     }
+  }
+
+  /// Copy a block of `words` words of the value in `source` over
+  /// the same block of the field `index` of `base`. `path` leads
+  /// from either aggregate to the block.
+  ///
+  /// The loop needs four registers and a field store owns two,
+  /// `X16` and `X17`. The other two are borrowed: saved in the
+  /// frame's scratch words, then given back.
+  fn emit_field_store_run(
+    &mut self,
+    base: Register,
+    index: u32,
+    run: FieldRun<'_>,
+  ) {
+    let FieldRun {
+      source,
+      path,
+      words,
+    } = run;
+    let scratch = self.array_push_scratch_base;
+
+    let mut borrowed = FIELD_STORE_RUN_REGISTERS
+      .into_iter()
+      .filter(|register| *register != base && *register != source);
+
+    let (Some(block), Some(counter)) = (borrowed.next(), borrowed.next())
+    else {
+      unreachable!("two of four registers differ from two others");
+    };
+
+    self.emit_str_sp(block, scratch);
+    self.emit_str_sp(counter, scratch + STACK_SLOT_SIZE);
+
+    let source = self.emit_block_address(source, path, block);
+
+    self
+      .emitter
+      .emit_ldr(X17, base, field_offset(index * STACK_SLOT_SIZE));
+
+    let destination = self.emit_block_address(X17, path, X17);
+
+    self.emit_word_run_copy(WordRun {
+      source,
+      destination,
+      counter,
+      words,
+    });
+
+    self.emit_ldr_sp(block, scratch);
+    self.emit_ldr_sp(counter, scratch + STACK_SLOT_SIZE);
   }
 
   /// Emit `mov x1, value; mov w0, slot; bl _zo_state_arr_push` —

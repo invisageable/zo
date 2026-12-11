@@ -1,0 +1,87 @@
+-- tests-headless-pass: a handler assigns a struct with fixed-array
+-- fields to a reactive struct. The arrays are copied into the cell,
+-- so the next event reads them after the handler's frame is gone.
+
+load core::zsx::*;
+
+struct Board {
+  cells: [3]int,
+  wide: [12]int,
+  rank: int,
+}
+
+fun board_of(k: int) -> Board {
+  Board {
+    cells = [k + 1, k + 2, k + 3],
+    wide = [k, k, k, k, k, k, k, k, k, k, k, k + 9],
+    rank = 3,
+  }
+}
+
+fun main() {
+  mut board: Board = board_of(1);
+  mut seen: int = 0;
+
+  imu assign: Fn() = fn() => {
+    board = board_of(40);
+  };
+
+  imu peek: Fn() = fn() => {
+    seen = board.cells[0] * 10000 + board.wide[11] * 100 + board.rank;
+  };
+
+  imu app: </> ::= <>
+    <button @click={assign}>assign</button>
+    <button @click={peek}>peek</button>
+    {seen}
+  </>;
+
+  #render app;
+}
+
+-- SCRIPT: click:1: ; click:0: ; click:1:
+-- EXPECTED RENDER:
+-- @@ZO_HEADLESS_STEP 0
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT assign
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT peek
+-- /ELEM
+-- TEXT 0
+-- @@ZO_HEADLESS_END 0
+-- @@ZO_HEADLESS_STEP 1
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT assign
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT peek
+-- /ELEM
+-- TEXT 21003
+-- @@ZO_HEADLESS_END 1
+-- @@ZO_HEADLESS_STEP 2
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT assign
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT peek
+-- /ELEM
+-- TEXT 21003
+-- @@ZO_HEADLESS_END 2
+-- @@ZO_HEADLESS_STEP 3
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT assign
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT peek
+-- /ELEM
+-- TEXT 414903
+-- @@ZO_HEADLESS_END 3

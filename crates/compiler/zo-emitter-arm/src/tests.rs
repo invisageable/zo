@@ -530,3 +530,42 @@ fn patch_b_at_refuses_a_target_past_its_reach() {
 fn emit_adr_refuses_a_target_past_its_reach() {
   ARM64Emitter::new().emit_adr(Register::new(1), 1 << 20);
 }
+
+/// A load and a store at a word index
+/// (`ldr x16,[x17,x14,lsl #3] = f86e7a30`,
+/// `str x16,[x15,x14,lsl #3] = f82e79f0`).
+#[test]
+fn emit_load_and_store_at_a_word_index() {
+  let mut emitter = ARM64Emitter::new();
+
+  emitter.emit_ldr_word_index(
+    Register::new(16),
+    Register::new(17),
+    Register::new(14),
+  );
+  emitter.emit_str_word_index(
+    Register::new(16),
+    Register::new(15),
+    Register::new(14),
+  );
+
+  let code = emitter.code();
+
+  assert_eq!(read_insn(&code, 0), 0xF86E_7A30);
+  assert_eq!(read_insn(&code, 4), 0xF82E_79F0);
+}
+
+/// A load whose base is the stack pointer
+/// (`ldr x0,[sp,x2,lsl #3] = f8627be0`).
+#[test]
+fn emit_load_at_a_word_index_from_the_stack_pointer() {
+  let mut emitter = ARM64Emitter::new();
+
+  emitter.emit_ldr_word_index(
+    Register::new(0),
+    Register::new(31),
+    Register::new(2),
+  );
+
+  assert_eq!(read_insn(&emitter.code(), 0), 0xF862_7BE0);
+}

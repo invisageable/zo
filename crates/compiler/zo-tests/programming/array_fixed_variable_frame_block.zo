@@ -1,0 +1,22 @@
+-- tests-run-pass: a `[N]T` variable owns a block of its own in the
+-- frame of any function, not only the one the array type was first
+-- named in. With one word for it, the copy of the literal ran over
+-- the struct the elements point to.
+-- @cmd — zo run array_fixed_variable_frame_block.zo
+
+struct Point { x: int, y: int }
+
+fun first(k: int) -> int {
+  mut points: [20]Point = [Point { x = k, y = k + 1 }...];
+
+  points[0].x * 100 + points[19].y
+}
+
+fun main() {
+  showln(first(10));
+  showln(first(30));
+}
+
+-- EXPECTED OUTPUT:
+-- 1011
+-- 3031

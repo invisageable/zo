@@ -1,0 +1,77 @@
+-- tests-run-pass: a fixed-array field belongs to its struct. It comes
+-- along when the struct is returned from a call, short or long, and
+-- assigning a struct to a field copies the arrays inside it.
+-- @cmd — zo run struct_array_field_owned.zo
+
+struct Point { x: int, y: int }
+
+struct Row {
+  id: int,
+  cells: [3]int,
+  wide: [12]int,
+  ends: [2]Point,
+  last: int,
+}
+
+struct Board { tag: int, row: Row, rank: int }
+
+fun row(k: int) -> Row {
+  Row {
+    id = k,
+    cells = [k + 1, k + 2, k + 3],
+    wide = [k, k, k, k, k, k, k, k, k, k, k, k + 9],
+    ends = [Point { x = k + 5, y = k + 6 }, Point { x = k + 7, y = k + 8 }],
+    last = k + 4,
+  }
+}
+
+fun main() {
+  imu a: Row = row(10);
+  imu b: Row = row(20);
+
+  showln(a.id);
+  showln(a.cells[0]);
+  showln(a.cells[2]);
+  showln(a.wide[0]);
+  showln(a.wide[11]);
+  showln(a.ends[0].x);
+  showln(a.ends[1].y);
+  showln(a.last);
+  showln(b.cells[1]);
+  showln(b.wide[11]);
+
+  mut board: Board = Board { tag = 1, row = row(30), rank = 2 };
+
+  board.row = row(40);
+
+  imu c: Row = row(50);
+
+  showln(board.tag);
+  showln(board.row.cells[0]);
+  showln(board.row.wide[0]);
+  showln(board.row.wide[11]);
+  showln(board.row.ends[1].x);
+  showln(board.row.last);
+  showln(board.rank);
+  showln(c.wide[11]);
+}
+
+-- EXPECTED OUTPUT:
+-- 10
+-- 11
+-- 13
+-- 10
+-- 19
+-- 15
+-- 18
+-- 14
+-- 22
+-- 29
+-- 1
+-- 41
+-- 40
+-- 49
+-- 47
+-- 44
+-- 2
+-- 59

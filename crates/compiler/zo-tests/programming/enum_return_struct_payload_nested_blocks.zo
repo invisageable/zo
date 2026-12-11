@@ -1,0 +1,75 @@
+-- tests-run-pass: a struct payload of an enum returned from a call
+-- comes with its nested struct and its fixed arrays. The caller
+-- copies them into its own frame, so a second call leaves them
+-- intact.
+-- @cmd — zo run enum_return_struct_payload_nested_blocks.zo
+
+struct Point { x: int, y: int }
+
+struct Row {
+  id: int,
+  at: Point,
+  cells: [3]int,
+  wide: [12]int,
+  last: int,
+}
+
+enum Slot {
+  Empty,
+  One(Row),
+}
+
+fun row(k: int) -> Row {
+  Row {
+    id = k,
+    at = Point { x = k + 5, y = k + 6 },
+    cells = [k + 1, k + 2, k + 3],
+    wide = [k, k, k, k, k, k, k, k, k, k, k, k + 9],
+    last = k + 4,
+  }
+}
+
+fun slot(k: int) -> Slot {
+  Slot::One(row(k))
+}
+
+fun dump(r: Row) {
+  showln(r.id);
+  showln(r.at.y);
+  showln(r.cells[0]);
+  showln(r.wide[11]);
+  showln(r.last);
+}
+
+fun main() {
+  imu a: Slot = slot(10);
+  imu b: Slot = slot(20);
+  imu t: (int, int, int) = (70, 80, 90);
+
+  match a {
+    Slot::One(r) => dump(r),
+    Slot::Empty => showln(0),
+  }
+
+  match b {
+    Slot::One(r) => dump(r),
+    Slot::Empty => showln(0),
+  }
+
+  showln(t.0);
+  showln(t.2);
+}
+
+-- EXPECTED OUTPUT:
+-- 10
+-- 16
+-- 11
+-- 19
+-- 14
+-- 20
+-- 26
+-- 21
+-- 29
+-- 24
+-- 70
+-- 90

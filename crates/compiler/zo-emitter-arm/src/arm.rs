@@ -14,6 +14,10 @@ const LDRB: u32 = 0x39400000;
 const LDRW: u32 = 0xB9400000;
 const LDR: u32 = 0xF9400000;
 const STRW: u32 = 0xB9000000;
+/// `STR Xt, [Xn, Xm, LSL #3]`: a 64-bit store at a word index.
+const STR_WORD_INDEX: u32 = 0xF8207800;
+/// `LDR Xt, [Xn, Xm, LSL #3]`: a 64-bit load at a word index.
+const LDR_WORD_INDEX: u32 = 0xF8607800;
 const ADD_IMM: u32 = 0x91000000;
 const SUB_IMM: u32 = 0xD1000000;
 const B: u32 = 0x14000000;
@@ -446,6 +450,51 @@ impl ARM64Emitter {
 
     let insn =
       LDR | (imm12 << 10) | ((base.index() as u32) << 5) | (reg.index() as u32);
+
+    self.emit_u32(insn);
+  }
+
+  /// LDR Xt, [Xn, Xm, LSL #3]. Loads the word `index` words past
+  /// `base`. The index is a register, so one instruction reaches
+  /// every word of a block whose size is known only as a count.
+  pub fn emit_ldr_word_index(
+    &mut self,
+    reg: Register,
+    base: Register,
+    index: Register,
+  ) {
+    self.emit_word_index(LDR_WORD_INDEX, reg, (base, index));
+  }
+
+  /// STR Xt, [Xn, Xm, LSL #3]. Stores `reg` in the word `index`
+  /// words past `base`.
+  pub fn emit_str_word_index(
+    &mut self,
+    reg: Register,
+    base: Register,
+    index: Register,
+  ) {
+    self.emit_word_index(STR_WORD_INDEX, reg, (base, index));
+  }
+
+  /// A 64-bit load or store addressed by `(base, index)`.
+  ///
+  /// Register 31 means the stack pointer as a base and has no
+  /// meaning as an index, so the index must be a general register.
+  fn emit_word_index(
+    &mut self,
+    opcode: u32,
+    reg: Register,
+    address: (Register, Register),
+  ) {
+    let (base, index) = address;
+
+    assert!(index.index() < 31, "a word index needs a general register");
+
+    let insn = opcode
+      | ((index.index() as u32) << 16)
+      | ((base.index() as u32) << 5)
+      | (reg.index() as u32);
 
     self.emit_u32(insn);
   }
