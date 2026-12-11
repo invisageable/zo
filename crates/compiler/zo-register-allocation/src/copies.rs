@@ -1,7 +1,7 @@
 //! Which operands a binding or a construct copies.
 //!
-//! A struct, a tuple and a fixed array are values, and each is the
-//! address of a block in a frame. Binding one to a name, or putting
+//! A struct, a tuple, a fixed array and an enum are values, and
+//! each is the address of a block in a frame. Binding one to a name, or putting
 //! one in another aggregate, has to give the new owner its own
 //! block: storing the address would make two owners share one.
 //!
@@ -347,7 +347,8 @@ impl CopyScope<'_> {
         Insn::VarDef { .. } => continue,
         Insn::StructConstruct { dst, .. }
         | Insn::TupleLiteral { dst, .. }
-        | Insn::ArrayLiteral { dst, .. } => {
+        | Insn::ArrayLiteral { dst, .. }
+        | Insn::EnumConstruct { dst, .. } => {
           values.produced.insert(dst.0);
         }
         Insn::Call {

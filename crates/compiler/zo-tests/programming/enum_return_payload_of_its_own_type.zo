@@ -1,0 +1,175 @@
+-- tests-run-pass: the caller of a function that returns an enum
+-- copies the payloads that function returns, and no others. A
+-- function may build or receive another instance of the same
+-- generic enum on the way (`Option<Kind>` inside a function that
+-- returns `Option<int>`): its payload type says nothing about the
+-- value returned. A function that returns its parameter hands on
+-- the payloads of the argument. The arguments of a generic payload
+-- type (`Maybe<Inner>`) are part of that one payload.
+-- @cmd — zo run enum_return_payload_of_its_own_type.zo
+
+struct Inner { x: int, y: int }
+
+enum Kind { Low, High }
+
+enum Maybe<$T> {
+  Just($T),
+  Nope,
+}
+
+enum Outer {
+  Held(Maybe<Inner>),
+  Deep(Maybe<Maybe<Inner>>, int),
+  Bare,
+}
+
+enum Message {
+  Tagged(Kind),
+  Quiet,
+}
+
+enum Shape {
+  Number(int),
+  Empty,
+}
+
+fun kind(k: int) -> Option<Kind> {
+  if k > 5 {
+    return Option::Some(Kind::High);
+  }
+
+  Option::Some(Kind::Low)
+}
+
+-- Receives an `Option<Kind>` and returns an `Option<int>`.
+fun count(k: int) -> Option<int> {
+  imu seen: Option<Kind> = kind(k);
+
+  Option::Some(k)
+}
+
+fun weight(message: Message) -> int {
+  match message {
+    Message::Tagged(k) => 1,
+    Message::Quiet => 0,
+  }
+}
+
+-- Builds a `Message` on the way to returning a `Shape`.
+fun shape(k: int) -> Shape {
+  imu built: Shape = Shape::Number(k);
+  imu message: Message = Message::Tagged(Kind::High);
+
+  showln(weight(message));
+
+  built
+}
+
+-- Two variables of one name: the first holds an `Option<Inner>`,
+-- the second is the `Option<int>` returned.
+fun found(k: int) -> Option<int> {
+  mut got: int = 0;
+
+  if k > 0 {
+    imu result: Option<Inner> = Option::Some(inner(k));
+
+    match result {
+      Option::Some(i) => { got = i.y; },
+      Option::None => { got = 0; },
+    }
+  }
+
+  imu result: Option<int> = count(got);
+
+  return result;
+}
+
+fun inner(k: int) -> Inner {
+  Inner { x = k, y = k + 1 }
+}
+
+fun wrapped(k: int) -> Option<Inner> {
+  Option::Some(inner(k))
+}
+
+fun same(option: Option<Inner>) -> Option<Inner> {
+  return option;
+}
+
+-- Returns what `same` returns, which is what `wrapped` built.
+fun passed(k: int) -> Option<Inner> {
+  return same(wrapped(k));
+}
+
+fun deep(k: int) -> Outer {
+  Outer::Deep(Maybe::Nope, k)
+}
+
+fun held(k: int) -> Outer {
+  Outer::Held(Maybe::Just(Inner { x = k, y = k + 1 }))
+}
+
+-- Fills its own frame over the one a callee built its value in.
+fun noise() -> int {
+  imu fill: (int, int, int, int, int, int, int, int) =
+    (9, 9, 9, 9, 9, 9, 9, 9);
+
+  fill.0 + fill.7
+}
+
+fun main() {
+  imu counted: Option<int> = count(5);
+
+  match counted {
+    Option::Some(v) => showln(v),
+    Option::None => showln(0),
+  }
+
+  imu number: Shape = shape(7);
+
+  match number {
+    Shape::Number(n) => showln(n),
+    Shape::Empty => showln(0),
+  }
+
+  imu outer: Outer = held(3);
+
+  showln(noise());
+
+  match outer {
+    Outer::Held(maybe) => showln(1),
+    Outer::Deep(maybe, n) => showln(n),
+    Outer::Bare => showln(0),
+  }
+
+  match deep(44) {
+    Outer::Held(maybe) => showln(1),
+    Outer::Deep(maybe, n) => showln(n),
+    Outer::Bare => showln(0),
+  }
+
+  match found(8) {
+    Option::Some(v) => showln(v),
+    Option::None => showln(0),
+  }
+
+  imu kept: Option<Inner> = passed(60);
+
+  showln(noise());
+
+  match kept {
+    Option::Some(i) => showln(i.x * 100 + i.y),
+    Option::None => showln(0),
+  }
+}
+
+-- EXPECTED OUTPUT:
+-- 5
+-- 1
+-- 7
+-- 18
+-- 1
+-- 44
+-- 9
+-- 18
+-- 6061

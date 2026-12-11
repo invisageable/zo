@@ -2,7 +2,8 @@ use crate::RegAlloc;
 use crate::allocator::{AllocCtx, allocate_function};
 use crate::copies::{OperandCopy, STORE_OPERAND};
 use crate::layout::{
-  CopyStep, RUN_MIN_WORDS, aggregate_layout, aggregate_words, enum_block_words,
+  CopyStep, RUN_MIN_WORDS, VariantSteps, aggregate_layout, aggregate_words,
+  enum_block_words, enum_construct_words,
 };
 
 use zo_interner::Interner;
@@ -921,6 +922,111 @@ fn enum_block_is_as_wide_as_the_largest_variant() {
 
   assert_eq!(enum_block_words(SHAPE_TY, &tys, &ty_table), Some(3));
   assert_eq!(result.function_info[&0].struct_size, 32);
+}
+
+/// An enum field gets its own block after the words of the
+/// struct, then room for the block of the variant that holds one.
+/// The copy of that block sits behind a test of the tag, and a
+/// construct of the enum reserves the same room.
+#[test]
+fn layout_copies_the_block_of_the_live_variant() {
+  let mut interner = Interner::new();
+  let mut ty_table = TyTable::new();
+
+  let int_ty = TyId(0);
+  let inner_ty = TyId(1);
+  let shape_ty = TyId(2);
+  let holder_ty = TyId(3);
+
+  let inner = ty_table.intern_struct(
+    interner.intern("Inner"),
+    &[
+      (interner.intern("x"), int_ty, false),
+      (interner.intern("y"), int_ty, false),
+    ],
+  );
+
+  let shape = ty_table.intern_enum(
+    interner.intern("Shape"),
+    &[
+      (interner.intern("Empty"), 0, Vec::new()),
+      (interner.intern("Dot"), 1, vec![inner_ty]),
+      (interner.intern("Wide"), 2, vec![int_ty, int_ty]),
+    ],
+  );
+
+  let holder = ty_table.intern_struct(
+    interner.intern("Holder"),
+    &[
+      (interner.intern("shape"), shape_ty, false),
+      (interner.intern("last"), int_ty, false),
+    ],
+  );
+
+  let tys = [
+    Ty::Bool,
+    Ty::Struct(inner),
+    Ty::Enum(shape),
+    Ty::Struct(holder),
+  ];
+
+  let layout = aggregate_layout(holder_ty, &tys, &ty_table);
+
+  // Two words of `Holder`, three of the enum, two of `Inner`.
+  assert_eq!(layout.words, 7);
+  assert_eq!(aggregate_words(holder_ty, &tys, &ty_table), Some(7));
+  assert_eq!(aggregate_words(shape_ty, &tys, &ty_table), Some(5));
+  assert_eq!(
+    enum_construct_words(shape_ty, 0, Some((&tys, &ty_table))),
+    5,
+  );
+
+  assert_eq!(
+    layout.steps,
+    vec![
+      CopyStep::Nested {
+        field_word: 0,
+        block_word: 2,
+      },
+      CopyStep::Leaf {
+        path: vec![0, 0],
+        dst_word: 2,
+      },
+      CopyStep::Leaf {
+        path: vec![0, 1],
+        dst_word: 3,
+      },
+      CopyStep::Leaf {
+        path: vec![0, 2],
+        dst_word: 4,
+      },
+      CopyStep::Variants {
+        tag_path: vec![0, 0],
+        tag_word: 2,
+        cases: vec![VariantSteps {
+          discriminant: 1,
+          steps: vec![
+            CopyStep::Nested {
+              field_word: 3,
+              block_word: 5,
+            },
+            CopyStep::Leaf {
+              path: vec![0, 1, 0],
+              dst_word: 5,
+            },
+            CopyStep::Leaf {
+              path: vec![0, 1, 1],
+              dst_word: 6,
+            },
+          ],
+        }],
+      },
+      CopyStep::Leaf {
+        path: vec![1],
+        dst_word: 1,
+      },
+    ],
+  );
 }
 
 /// A fixed-array field gets its own block after the words of the

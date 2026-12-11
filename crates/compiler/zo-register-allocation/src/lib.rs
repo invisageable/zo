@@ -8,14 +8,14 @@ mod tests;
 pub use layout::aggregate_words;
 
 use copies::OperandCopies;
-use layout::EnumReturnLayout;
+use layout::{fixed_array_len, is_block_ty, return_layout};
 
 use zo_interner::{Interner, Symbol};
-use zo_sir::Insn;
+use zo_sir::{Insn, LoadSource};
 use zo_ty::{Ty, TyId, TyTable};
 use zo_value::{FunctionKind, ValueId};
 
-use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 // Re-export liveness utilities so existing consumers
 // don't need to add zo-liveness directly.
@@ -250,9 +250,9 @@ pub struct RegAlloc {
   pub operand_copies: OperandCopies,
 }
 
-/// `(field_index, substituted_struct_ty_id)` for one
-/// variant payload field whose concrete type resolves
-/// to a struct.
+/// `(field_index, substituted_ty_id)` for one variant
+/// payload field whose concrete type is a block: a struct,
+/// a tuple, a fixed array or an enum.
 pub type EnumVariantStructFields = Vec<(u32, TyId)>;
 
 /// `(name, owning_pack)` → list of [`EnumVariantStructFields`],
@@ -436,18 +436,8 @@ fn build_struct_return_map(
   type_view: Option<(&[Ty], &TyTable)>,
 ) -> (HashMap<FnKey, u32>, EnumPayloadFields) {
   let mut map = HashMap::default();
-  let mut payload_map: EnumPayloadFields = HashMap::default();
-  // Caller → list of callees observed in the caller's
-  // body. After the main pass we propagate
-  // `payload_map[callee]` into any empty variant slot of
-  // `payload_map[caller]` — covers passthrough functions
-  // whose body returns the result of a call via a
-  // match-arm join slot (no local `EnumConstruct` for
-  // that variant). Lookup uses the per-function map only;
-  // a TyId-keyed shortcut conflates `Result<X,int>` and
-  // `Result<Y,int>` because zo doesn't intern
-  // monomorphized enum TyIds.
-  let mut callees_of: HashMap<FnKey, Vec<FnKey>> = HashMap::default();
+  let mut payloads = ReturnedPayloads::default();
+  let mut scan = FunctionScan::default();
   let mut cur_fn: Option<FnKey> = None;
   let mut cur_fn_return_ty: Option<TyId> = None;
   let mut return_tys: Vec<(FnKey, TyId)> = Vec::new();
@@ -476,6 +466,16 @@ fn build_struct_return_map(
         return_ty,
         ..
       } => {
+        if let Some(function) = cur_fn {
+          payloads.absorb(function, &mut scan);
+        }
+
+        // Only an enum return has payloads to hand its caller,
+        // so every other function skips the bookkeeping.
+        scan.return_enum = type_view
+          .map(|(tys, _)| resolve_ty(tys, *return_ty))
+          .filter(|ty| matches!(ty, Ty::Enum(_)));
+
         cur_fn = Some((*name, *owning_pack));
         cur_fn_return_ty = Some(*return_ty);
         return_tys.push(((*name, *owning_pack), *return_ty));
@@ -496,7 +496,11 @@ fn build_struct_return_map(
         last_ty = Some(*ty_id);
       }
       Insn::EnumConstruct {
-        fields, variant, ..
+        dst,
+        fields,
+        variant,
+        ty_id,
+        ..
       } => {
         // Slot budget: 1 (discriminant) + payload fields +
         // each struct-typed payload's recursive cost. The
@@ -512,7 +516,7 @@ fn build_struct_return_map(
         if let Some((tys, tt)) = type_view {
           for (i, field_vid) in fields.iter().enumerate() {
             if let Some(&fty) = value_ty.get(&field_vid.0)
-              && matches!(resolve_ty(tys, fty), Ty::Struct(_))
+              && is_block_ty(fty, tys, tt)
             {
               total += aggregate_words(fty, tys, tt).unwrap_or(1);
               variant_struct_fields.push((i as u32, fty));
@@ -520,21 +524,19 @@ fn build_struct_return_map(
           }
         }
 
-        // Record the per-variant substituted struct payload
-        // fields for the codegen's enum-deep-copy site.
-        // Indexed by discriminant; gaps get pre-filled with
-        // empty Vecs so a later variant's discriminant slot
-        // is in-bounds.
-        let disc_idx = *variant as usize;
+        // The caller copies the payloads of the enum this
+        // function returns. An enum of another type built on the
+        // way says nothing about them.
+        let builds_the_return = type_view.is_some_and(|(tys, _)| {
+          scan.return_enum == Some(resolve_ty(tys, *ty_id))
+        });
 
-        if let Some(fname) = cur_fn {
-          let entry = payload_map.entry(fname).or_default();
-
-          if entry.len() <= disc_idx {
-            entry.resize(disc_idx + 1, Vec::new());
-          }
-
-          entry[disc_idx] = variant_struct_fields.clone();
+        if builds_the_return {
+          scan.built.push(BuiltEnum {
+            value: dst.0,
+            variant: *variant,
+            payloads: variant_struct_fields,
+          });
         }
 
         // Different variants of the same enum SHARE the
@@ -548,18 +550,45 @@ fn build_struct_return_map(
         last_ty = None;
       }
       Insn::Call {
-        name, callee_pack, ..
-      } => {
-        if let Some(fname) = cur_fn {
-          let entry = callees_of.entry(fname).or_default();
-          let callee = (*name, *callee_pack);
-
-          if !entry.contains(&callee) {
-            entry.push(callee);
+        dst,
+        name,
+        callee_pack,
+        args,
+        ..
+      } if scan.return_enum.is_some() => {
+        scan.called.push(CalledFunction {
+          value: dst.0,
+          callee: (*name, *callee_pack),
+          arguments: args.iter().map(|argument| argument.0).collect(),
+        });
+      }
+      Insn::VarDef { name, .. } if scan.return_enum.is_some() => {
+        *scan.bindings.entry(*name).or_default() += 1;
+      }
+      Insn::Load { dst, src, .. } if scan.return_enum.is_some() => {
+        let source = match src {
+          LoadSource::Local(name) => {
+            Some(ValueSource::Variable(scan.binding(*name)))
           }
+          LoadSource::Param(index) => Some(ValueSource::Parameter(*index)),
+          LoadSource::Capture(_) => None,
+        };
+
+        if let Some(source) = source {
+          scan.loads.insert(dst.0, source);
         }
       }
-      Insn::Return { value: Some(_), .. } => {
+      Insn::Store { name, value, .. } if scan.return_enum.is_some() => {
+        scan.stores.push((scan.binding(*name), value.0));
+      }
+      Insn::Return {
+        value: Some(returned),
+        ..
+      } => {
+        if scan.return_enum.is_some() {
+          scan.returned.push(returned.0);
+        }
+
         let return_is_composite = cur_fn_return_ty
           .and_then(|rty| struct_return_slots(rty, type_view))
           .is_some();
@@ -602,67 +631,25 @@ fn build_struct_return_map(
     }
   }
 
-  // Propagate `payload_map` variant entries from each
-  // callee into its caller, filling any per-variant slot
-  // the caller didn't construct locally. Covers the
-  // match-arm passthrough case: `get { match parse_url
-  // ... => Result::Fail(e), Result::Pass(_) =>
-  // parse_response(text) }` — `get` constructs only the
-  // `Fail` variant locally, but `parse_response`'s
-  // `Pass` variant carries the `Response` struct payload
-  // that `main`'s deep-copy at the `get` call site still
-  // needs. Fixpoint covers transitive call chains
-  // (`A { B() }; B { C() }`); a well-typed program never
-  // dispatches a single match through callees with
-  // different substituted payload types in the same
-  // variant slot, so a callee's non-empty slot is
-  // unambiguous even though `Result<X,int>` and
-  // `Result<Y,int>` share the same outer enum `TyId`.
-  let mut changed = true;
-
-  while changed {
-    changed = false;
-
-    let pairs: Vec<(FnKey, FnKey)> = callees_of
-      .iter()
-      .flat_map(|(c, cs)| cs.iter().map(move |callee| (*c, *callee)))
-      .collect();
-
-    for (caller, callee) in pairs {
-      let Some(callee_entry) = payload_map.get(&callee).cloned() else {
-        continue;
-      };
-
-      let caller_entry = payload_map.entry(caller).or_default();
-
-      if caller_entry.len() < callee_entry.len() {
-        caller_entry.resize(callee_entry.len(), Vec::new());
-      }
-
-      for (i, callee_v) in callee_entry.iter().enumerate() {
-        if !callee_v.is_empty() && caller_entry[i].is_empty() {
-          caller_entry[i] = callee_v.clone();
-          changed = true;
-        }
-      }
-    }
+  if let Some(function) = cur_fn {
+    payloads.absorb(function, &mut scan);
   }
 
+  let payload_map = payloads.resolve(&return_tys, type_view);
+
   // A caller copies an enum from the layout below, which knows
-  // the struct payloads only once the pass above has handed each
-  // forwarding function the payloads of its callees. The budget
-  // comes from the same layout, so the copy fits the room.
+  // the payloads a generic enum is built with only once the pass
+  // above has handed each forwarding function the payloads of its
+  // callees. The budget comes from the same layout, so the copy
+  // fits the room.
   if let Some((tys, ty_table)) = type_view {
     for (function, return_ty) in return_tys {
-      let struct_fields = payload_map.get(&function).map(Vec::as_slice);
-
-      let Some(layout) =
-        EnumReturnLayout::new(return_ty, struct_fields, (tys, ty_table))
-      else {
+      if !matches!(resolve_ty(tys, return_ty), Ty::Enum(_)) {
         continue;
-      };
+      }
 
-      let words = layout.words(tys, ty_table);
+      let payloads = payload_map.get(&function).map(Vec::as_slice);
+      let words = return_layout(return_ty, payloads, tys, ty_table).words;
 
       map
         .entry(function)
@@ -672,6 +659,287 @@ fn build_struct_return_map(
   }
 
   (map, payload_map)
+}
+
+/// An enum a function builds with the type it returns.
+struct BuiltEnum {
+  /// The value the construct produces.
+  value: u32,
+  /// Tag of the variant built.
+  variant: u32,
+  /// Payload words built with a block type.
+  payloads: EnumVariantStructFields,
+}
+
+/// A call inside a function that returns an enum.
+struct CalledFunction {
+  /// The value the call produces.
+  value: u32,
+  /// The function called.
+  callee: FnKey,
+  /// The values passed, by position.
+  arguments: Vec<u32>,
+}
+
+/// One binding of a variable: its name, and how many definitions
+/// of that name the function had seen when it was made. Two
+/// variables of one name in sibling blocks are two bindings.
+type Binding = (Symbol, u32);
+
+/// Where a `Load` reads its value from.
+#[derive(Clone, Copy)]
+enum ValueSource {
+  /// A variable of the function.
+  Variable(Binding),
+  /// A parameter, by position.
+  Parameter(u32),
+}
+
+/// What reaches the `Return`s of a function.
+#[derive(Default)]
+struct Returned {
+  /// Values of the function: the ones returned, and the ones a
+  /// returned value is read or forwarded from.
+  values: Vec<u32>,
+  /// Parameters the function returns as they are.
+  parameters: Vec<u32>,
+}
+
+/// What one function shows about the enum it returns.
+#[derive(Default)]
+struct FunctionScan {
+  /// The enum type the function returns. `None` for any other
+  /// return type: nothing below is recorded then.
+  return_enum: Option<Ty>,
+  /// Every construct of that enum.
+  built: Vec<BuiltEnum>,
+  /// Every call.
+  called: Vec<CalledFunction>,
+  /// Definitions seen so far, by variable name.
+  bindings: HashMap<Symbol, u32>,
+  /// Source of each `Load`, by the value it produces.
+  loads: HashMap<u32, ValueSource>,
+  /// Each `Store`: the binding it writes and the value written.
+  stores: Vec<(Binding, u32)>,
+  /// Values given to a `Return`.
+  returned: Vec<u32>,
+}
+
+impl FunctionScan {
+  /// The binding the name `name` refers to at this point of the
+  /// function.
+  fn binding(&self, name: Symbol) -> Binding {
+    (name, self.bindings.get(&name).copied().unwrap_or(0))
+  }
+
+  /// Everything that reaches a `Return`.
+  ///
+  /// A returned value read from a variable leads to what is
+  /// stored there: a `match` or a `when` in return position joins
+  /// its arms through such a variable. The result of a call to a
+  /// function that returns one of its parameters leads to the
+  /// argument passed for it; `forwarded` lists those parameters
+  /// by function.
+  fn returned(&self, forwarded: &HashMap<FnKey, Vec<u32>>) -> Returned {
+    let mut reached = Returned {
+      values: self.returned.clone(),
+      parameters: Vec::new(),
+    };
+
+    let mut followed: Vec<Binding> = Vec::new();
+    let mut next = 0;
+
+    while let Some(&value) = reached.values.get(next) {
+      next += 1;
+
+      let mut leads_to: Vec<u32> = Vec::new();
+
+      match self.loads.get(&value) {
+        Some(ValueSource::Variable(binding)) => {
+          if !followed.contains(binding) {
+            followed.push(*binding);
+
+            leads_to.extend(
+              self
+                .stores
+                .iter()
+                .filter(|(written, _)| written == binding)
+                .map(|&(_, stored)| stored),
+            );
+          }
+        }
+        Some(ValueSource::Parameter(index))
+          if !reached.parameters.contains(index) =>
+        {
+          reached.parameters.push(*index);
+        }
+        Some(ValueSource::Parameter(_)) | None => {}
+      }
+
+      let call = self.called.iter().find(|call| call.value == value);
+
+      if let Some(call) = call
+        && let Some(parameters) = forwarded.get(&call.callee)
+      {
+        leads_to.extend(
+          parameters
+            .iter()
+            .filter_map(|&index| call.arguments.get(index as usize)),
+        );
+      }
+
+      for value in leads_to {
+        if !reached.values.contains(&value) {
+          reached.values.push(value);
+        }
+      }
+    }
+
+    reached
+  }
+}
+
+/// The block payloads each function returns in an enum, while the
+/// program is scanned.
+///
+/// A function builds an enum, calls another that returns one, and
+/// may return neither. Only what reaches its `Return` says what
+/// its caller receives: `Option<Kind>` and `Option<int>` are one
+/// enum type, so a construct or a call that stays inside the
+/// function would hand the caller a payload type it never gets.
+#[derive(Default)]
+struct ReturnedPayloads {
+  /// What each function that returns an enum showed.
+  scans: Vec<(FnKey, FunctionScan)>,
+}
+
+impl ReturnedPayloads {
+  /// Keep what `scan` saw of `function`, and clear `scan` for the
+  /// next one.
+  fn absorb(&mut self, function: FnKey, scan: &mut FunctionScan) {
+    let scan = std::mem::take(scan);
+
+    if scan.return_enum.is_some() {
+      self.scans.push((function, scan));
+    }
+  }
+
+  /// The parameters each function returns as they are, its own or
+  /// through a function it forwards. A chain of forwards settles
+  /// one link a turn.
+  fn forwarded_parameters(&self) -> HashMap<FnKey, Vec<u32>> {
+    let mut forwarded: HashMap<FnKey, Vec<u32>> = HashMap::default();
+    let mut changed = true;
+
+    while changed {
+      changed = false;
+
+      for (function, scan) in &self.scans {
+        let parameters = scan.returned(&forwarded).parameters;
+
+        if parameters.is_empty() {
+          continue;
+        }
+
+        let known = forwarded.entry(*function).or_default();
+
+        if known.len() < parameters.len() {
+          *known = parameters;
+          changed = true;
+        }
+      }
+    }
+
+    forwarded
+  }
+
+  /// The payloads each function returns, by tag: the ones of the
+  /// constructs that reach its `Return`, then, for the variants
+  /// it does not build itself, the ones of the callees whose
+  /// result it returns.
+  fn resolve(
+    self,
+    return_tys: &[(FnKey, TyId)],
+    type_view: Option<(&[Ty], &TyTable)>,
+  ) -> EnumPayloadFields {
+    let mut map: EnumPayloadFields = HashMap::default();
+
+    let Some((tys, _)) = type_view else {
+      return map;
+    };
+
+    let forwarded = self.forwarded_parameters();
+    let mut built_here: HashSet<(FnKey, u32)> = HashSet::default();
+    let mut forwards: Vec<(FnKey, FnKey)> = Vec::new();
+
+    for (function, scan) in self.scans {
+      let returned = scan.returned(&forwarded).values;
+
+      for built in scan.built {
+        if !returned.contains(&built.value) {
+          continue;
+        }
+
+        let entry = map.entry(function).or_default();
+        let tag = built.variant as usize;
+
+        if entry.len() <= tag {
+          entry.resize(tag + 1, Vec::new());
+        }
+
+        entry[tag] = built.payloads;
+        built_here.insert((function, built.variant));
+      }
+
+      for call in &scan.called {
+        let forward = (function, call.callee);
+
+        if returned.contains(&call.value) && !forwards.contains(&forward) {
+          forwards.push(forward);
+        }
+      }
+    }
+
+    let return_enums: HashMap<FnKey, Ty> = return_tys
+      .iter()
+      .map(|&(function, ty_id)| (function, resolve_ty(tys, ty_id)))
+      .collect();
+
+    let mut changed = true;
+
+    while changed {
+      changed = false;
+
+      for &(caller, callee) in &forwards {
+        if return_enums.get(&caller) != return_enums.get(&callee) {
+          continue;
+        }
+
+        let Some(callee_entry) = map.get(&callee).cloned() else {
+          continue;
+        };
+
+        let caller_entry = map.entry(caller).or_default();
+
+        if caller_entry.len() < callee_entry.len() {
+          caller_entry.resize(callee_entry.len(), Vec::new());
+        }
+
+        for (tag, payloads) in callee_entry.into_iter().enumerate() {
+          let fills = !payloads.is_empty()
+            && caller_entry[tag].is_empty()
+            && !built_here.contains(&(caller, tag as u32));
+
+          if fills {
+            caller_entry[tag] = payloads;
+            changed = true;
+          }
+        }
+      }
+    }
+
+    map
+  }
 }
 
 /// Record `insn.dst → insn.ty` in `value_ty` when the
@@ -706,10 +974,11 @@ fn record_value_ty(insn: &Insn, value_ty: &mut HashMap<u32, TyId>) {
   }
 }
 
-/// Slots a struct-returning fn claims in its caller's frame.
+/// Slots a fn that returns a block claims in its caller's frame.
 ///
-/// @note — `None` when `return_ty` isn't a struct, or when
-/// the type-view is absent / the struct id is missing.
+/// @note — `None` when `return_ty` is one word, a `[]T` included
+/// (its buffer is on the heap), or when the type-view is absent /
+/// the type id is missing.
 /// Drives `build_struct_return_map`'s registration filter.
 fn struct_return_slots(
   return_ty: TyId,
@@ -719,6 +988,11 @@ fn struct_return_slots(
 
   match resolve_ty(tys, return_ty) {
     Ty::Struct(_) | Ty::Tuple(_) | Ty::Enum(_) => {
+      aggregate_words(return_ty, tys, tt)
+    }
+    Ty::Array(_) => {
+      fixed_array_len(return_ty, tys, tt)?;
+
       aggregate_words(return_ty, tys, tt)
     }
     _ => None,

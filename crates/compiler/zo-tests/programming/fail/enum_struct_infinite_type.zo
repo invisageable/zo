@@ -1,0 +1,31 @@
+-! # how to errors: enum_struct_infinite_type.zo
+-!
+-! @cmd: `zo build enum_struct_infinite_type.zo`
+-!
+-! A struct and an enum are values: each holds its fields and its
+-! payloads inside itself. A struct that holds an enum whose payload
+-! is that struct has no finite size. A `[]T` field breaks the
+-! cycle, because its elements live on the heap.
+
+enum Tree {
+  Leaf,
+  Branch(Node),
+}
+
+struct Node {
+  value: int,
+  next: Tree,
+}
+
+fun main() {
+  showln(1);
+}
+
+-- EXPECTED OUTPUT:
+-- [E0305] Error • Infinite type (occurs check failed)
+--     ╭─[ enum_struct_infinite_type.zo:17:3 ]
+--     │
+--  17 │   next: Tree,
+--     │   ──┬─
+--     │     ╰─── type references itself infinitely
+-- ────╯

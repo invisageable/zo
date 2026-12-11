@@ -1,0 +1,82 @@
+-- tests-run-pass: a fixed array returned from a call is copied into
+-- the caller's frame, with the blocks of its elements. The callee's
+-- frame is gone when the next call starts, so a result passed
+-- straight to another function has to be the caller's own.
+-- @cmd — zo run array_fixed_return_owned.zo
+
+struct Point { x: int, y: int }
+
+fun numbers(k: int) -> [3]int {
+  [k + 1, k + 2, k + 3]
+}
+
+fun points(k: int) -> [2]Point {
+  [Point { x = k, y = k + 1 }, Point { x = k + 2, y = k + 3 }]
+}
+
+fun wide(k: int) -> [12]int {
+  [k, k, k, k, k, k, k, k, k, k, k, k + 9]
+}
+
+fun same(xs: [3]int) -> [3]int {
+  xs
+}
+
+-- Each reader fills its own frame first, over the one the array
+-- was built in.
+fun sum(xs: [3]int) -> int {
+  imu fill: (int, int, int, int, int, int, int, int) =
+    (9, 9, 9, 9, 9, 9, 9, 9);
+
+  xs[0] + xs[1] + xs[2] + fill.0 - 9
+}
+
+fun last(ps: [2]Point) -> int {
+  imu fill: (int, int, int, int, int, int, int, int) =
+    (9, 9, 9, 9, 9, 9, 9, 9);
+
+  ps[0].x * 100 + ps[1].y + fill.7 - 9
+}
+
+fun end(xs: [12]int) -> int {
+  imu fill: (int, int, int, int, int, int, int, int) =
+    (9, 9, 9, 9, 9, 9, 9, 9);
+
+  xs[0] + xs[11] + fill.3 - 9
+}
+
+fun main() {
+  showln(sum(numbers(10)));
+  showln(last(points(10)));
+  showln(end(wide(10)));
+  showln(sum(same(numbers(20))));
+  showln(numbers(30)[2] + sum(numbers(0)));
+
+  mut total: int = 0;
+
+  for x := numbers(5) {
+    total += x + sum(numbers(0));
+  }
+
+  showln(total);
+
+  -- Two results of one call site are two values.
+  mut kept: [2][3]int = [numbers(0), numbers(0)];
+
+  for k := 0..2 {
+    kept[k] = numbers(k * 10);
+  }
+
+  showln(kept[0][0]);
+  showln(kept[1][2]);
+}
+
+-- EXPECTED OUTPUT:
+-- 36
+-- 1013
+-- 29
+-- 66
+-- 39
+-- 39
+-- 1
+-- 13

@@ -8111,6 +8111,98 @@ impl<'a> Executor<'a> {
     }
   }
 
+  /// The struct or enum the identifier at `idx` names, as the
+  /// type of an enum payload.
+  ///
+  /// The back end copies a payload by its type: one left as an
+  /// inference variable is one word to it, and a struct payload
+  /// then stays in the frame that built it.
+  ///
+  /// `None` for the name of a type parameter (`$T`), which every
+  /// construction binds anew, and for a name that is no struct or
+  /// enum yet.
+  fn enum_payload_named_ty(&mut self, idx: usize) -> Option<TyId> {
+    if idx > 0 && self.tree.nodes[idx - 1].token == Token::Dollar {
+      return None;
+    }
+
+    let Some(NodeValue::Symbol(name)) = self.node_value(idx) else {
+      return None;
+    };
+
+    let ty = self.ty_checker.resolve_ty_name(name)?;
+
+    matches!(self.ty_checker.kind_of(ty), Ty::Struct(_) | Ty::Enum(_))
+      .then_some(ty)
+  }
+
+  /// Whether a value of type `ty` holds, inside its own words, a
+  /// value of the struct or enum named `target`.
+  ///
+  /// A struct, a tuple, a fixed array and an enum hold their
+  /// parts by value. A `[]T` keeps its elements on the heap, so
+  /// the search stops there: a struct may hold a list of itself.
+  fn ty_holds_by_value(&mut self, ty: TyId, target: Symbol) -> bool {
+    let mut pending = vec![ty];
+    let mut seen: Vec<Ty> = Vec::new();
+
+    while let Some(ty) = pending.pop() {
+      let kind = self.ty_checker.kind_of(ty);
+
+      if seen.contains(&kind) {
+        continue;
+      }
+
+      seen.push(kind);
+
+      let table = &self.ty_checker.ty_table;
+
+      match kind {
+        Ty::Struct(id) => {
+          let Some(struct_ty) = table.struct_ty(id) else {
+            continue;
+          };
+
+          if struct_ty.name == target {
+            return true;
+          }
+
+          let fields = table.struct_fields(struct_ty);
+
+          pending.extend(fields.iter().map(|field| field.ty_id));
+        }
+        Ty::Enum(id) => {
+          let Some(enum_ty) = table.enum_ty(id) else {
+            continue;
+          };
+
+          if enum_ty.name == target {
+            return true;
+          }
+
+          for variant in table.enum_variants(enum_ty) {
+            pending.extend(table.variant_fields(variant));
+          }
+        }
+        Ty::Tuple(id) => {
+          if let Some(tuple) = table.tuple(id) {
+            pending.extend(table.tuple_elems(tuple));
+          }
+        }
+        Ty::Array(id) => {
+          if let Some(array) = table.array(id)
+            && array.size.is_some()
+          {
+            pending.push(array.elem_ty);
+          }
+        }
+        _ => {}
+      }
+    }
+
+    false
+  }
+
   fn resolve_type_token(&mut self, idx: usize) -> TyId {
     match self.tree.nodes[idx].token {
       Token::IntType => self.ty_checker.int_type(),
@@ -12321,39 +12413,89 @@ impl<'a> Executor<'a> {
             if idx < end_idx && self.tree.nodes[idx].token == Token::LParen {
               idx += 1; // skip (
 
+              // The arguments of a generic payload type
+              // (`Maybe<Inner>`) belong to that one payload:
+              // counting each as a payload would declare words no
+              // construct writes. The tree puts `<` after its
+              // first argument, so that argument has been read
+              // as a payload by the time `<` shows up, and a
+              // nested `>>` may come before the `<` it closes:
+              // the depth is signed and only zero is "outside".
+              let mut payload_start = fields.len();
+              let mut argument_depth = 0i32;
+              // Node of each payload, parallel to `fields`.
+              let mut payload_nodes: Vec<usize> = Vec::new();
+
               while idx < end_idx {
                 match self.tree.nodes[idx].token {
                   Token::RParen => {
                     idx += 1;
                     break;
                   }
-                  Token::Comma => idx += 1,
+                  Token::Comma => {
+                    if argument_depth == 0 {
+                      payload_start = fields.len();
+                    }
+
+                    idx += 1;
+                  }
+                  Token::Lt | Token::LAngle => {
+                    fields.truncate(payload_start + 1);
+                    payload_nodes.truncate(payload_start + 1);
+                    argument_depth += 1;
+                    idx += 1;
+                  }
+                  Token::Gt | Token::RAngle => {
+                    argument_depth -= 1;
+                    idx += 1;
+                  }
+                  Token::RShift => {
+                    argument_depth -= 2;
+                    idx += 1;
+                  }
+                  _ if argument_depth != 0 => idx += 1,
                   _ if self.tree.nodes[idx].token.is_ty() => {
                     let ty = self.resolve_type_token(idx);
+
                     fields.push(ty);
+                    payload_nodes.push(idx);
                     idx += 1;
                   }
                   Token::Ident => {
-                    // Named type (e.g. error). Reject direct
-                    // recursion `enum Foo { Bar(Foo) }` — the
-                    // payload would need infinite size without
-                    // a heap indirection (Box / `&`), neither of
-                    // which is available in v1 enums.
-                    if let Some(NodeValue::Symbol(payload_sym)) =
-                      self.node_value(idx)
-                      && payload_sym == name
-                    {
-                      let span = self.tree.spans[idx];
+                    let ty = self
+                      .enum_payload_named_ty(idx)
+                      .unwrap_or_else(|| self.ty_checker.fresh_var());
 
-                      self.report(ErrorKind::InfiniteType, span);
-                    }
-
-                    let ty = self.ty_checker.fresh_var();
                     fields.push(ty);
+                    payload_nodes.push(idx);
                     idx += 1;
                   }
                   _ => idx += 1,
                 }
+              }
+
+              // A payload that holds this enum by value, itself
+              // or through a struct that holds it back, would
+              // need infinite size: v1 enums have no heap
+              // indirection (Box / `&`). The check waits for the
+              // whole list, so that a type argument read as a
+              // payload and then dropped is not mistaken for one.
+              for (field, &node) in fields.iter_mut().zip(&payload_nodes) {
+                let names_itself = matches!(
+                  self.node_value(node),
+                  Some(NodeValue::Symbol(payload)) if payload == name
+                ) && self.tree.nodes[node].token
+                  == Token::Ident;
+
+                if !names_itself && !self.ty_holds_by_value(*field, name) {
+                  continue;
+                }
+
+                if !self.prescan_only {
+                  self.report(ErrorKind::InfiniteType, self.tree.spans[node]);
+                }
+
+                *field = self.ty_checker.fresh_var();
               }
             }
 
@@ -13407,6 +13549,16 @@ impl<'a> Executor<'a> {
     // Intern struct type.
     let struct_ty_id = self.ty_checker.ty_table.intern_struct(name, &fields);
     let ty_id = self.ty_checker.intern_ty(Ty::Struct(struct_ty_id));
+
+    // A field that holds this struct by value, itself or through
+    // other types, gives the struct no finite size.
+    if !self.prescan_only {
+      for (field, span) in fields.iter().zip(&field_spans) {
+        if self.ty_holds_by_value(field.1, name) {
+          self.report(ErrorKind::InfiniteType, *span);
+        }
+      }
+    }
 
     if !self.type_params.is_empty() {
       let params: Vec<TyId> =

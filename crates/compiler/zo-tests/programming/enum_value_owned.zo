@@ -1,0 +1,134 @@
+-- tests-run-pass: an enum is a value. Its block and the struct its
+-- live variant holds go with it into a returned struct, a returned
+-- array, a pushed element, a binding and a store, so no owner
+-- reads a frame that is gone or a block another turn of a loop
+-- wrote.
+-- @cmd — zo run enum_value_owned.zo
+
+struct Inner { x: int, y: int }
+
+enum Shape {
+  Empty,
+  Dot(Inner),
+  Wide(int, int, int),
+}
+
+struct Holder { id: int, shape: Shape, last: int }
+
+fun dot(k: int) -> Shape {
+  Shape::Dot(Inner { x = k + 1, y = k + 2 })
+}
+
+fun hold(k: int) -> Holder {
+  Holder { id = k, shape = dot(k), last = k + 9 }
+}
+
+fun three(k: int) -> [3]Shape {
+  [dot(k), Shape::Empty, Shape::Wide(k, k + 1, k + 2)]
+}
+
+fun pushed() -> []Shape {
+  mut shapes: []Shape = [];
+
+  for k := 0..3 {
+    shapes.push(Shape::Dot(Inner { x = k, y = k * 10 }));
+  }
+
+  shapes
+}
+
+-- Fills its own frame over the one a callee built its value in.
+fun noise() -> int {
+  imu fill: (int, int, int, int, int, int, int, int) =
+    (9, 9, 9, 9, 9, 9, 9, 9);
+
+  fill.0 + fill.7
+}
+
+fun code(shape: Shape) -> int {
+  match shape {
+    Shape::Dot(inner) => inner.x * 100 + inner.y,
+    Shape::Wide(a, b, c) => a + b + c,
+    Shape::Empty => 0,
+  }
+}
+
+fun main() {
+  -- An enum field of a returned struct.
+  imu first: Holder = hold(10);
+  imu second: Holder = hold(20);
+
+  showln(noise());
+  showln(code(first.shape));
+  showln(code(second.shape));
+  showln(first.last);
+
+  -- A returned fixed array of enums.
+  imu row: [3]Shape = three(30);
+
+  showln(noise());
+  showln(code(row[0]));
+  showln(code(row[1]));
+  showln(code(row[2]));
+
+  -- Each pushed enum keeps the struct of its own turn.
+  imu shapes: []Shape = pushed();
+
+  showln(noise());
+  showln(code(shapes[0]));
+  showln(code(shapes[1]));
+  showln(code(shapes[2]));
+
+  -- A binding is a copy: a store to the field leaves it alone.
+  mut holder: Holder = hold(40);
+  imu before: Shape = holder.shape;
+
+  holder.shape = Shape::Wide(1, 2, 3);
+  showln(code(before));
+  showln(code(holder.shape));
+
+  -- A store over a variant that held no struct.
+  holder.shape = Shape::Empty;
+  holder.shape = dot(50);
+  showln(noise());
+  showln(code(holder.shape));
+  showln(holder.last);
+
+  -- An index store in a loop gives each element its own struct.
+  mut kept: [3]Shape = [Shape::Empty, Shape::Empty, Shape::Empty];
+
+  for k := 0..3 {
+    kept[k] = Shape::Dot(Inner { x = k, y = k + 1 });
+  }
+
+  showln(code(kept[0]));
+  showln(code(kept[1]));
+  showln(code(kept[2]));
+
+  -- A value stored over itself stays whole.
+  kept[1] = kept[1];
+  showln(code(kept[1]));
+}
+
+-- EXPECTED OUTPUT:
+-- 18
+-- 1112
+-- 2122
+-- 19
+-- 18
+-- 3132
+-- 0
+-- 93
+-- 18
+-- 0
+-- 110
+-- 220
+-- 4142
+-- 6
+-- 18
+-- 5152
+-- 49
+-- 1
+-- 102
+-- 203
+-- 102

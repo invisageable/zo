@@ -22,8 +22,8 @@ use zo_register_allocation::copies::{
   OperandCopy, PUSH_OPERAND, STORE_OPERAND,
 };
 use zo_register_allocation::layout::{
-  AggregateLayout, CopyStep, EnumReturnLayout, aggregate_layout,
-  block_word_tys, enum_construct_words, is_block_ty,
+  AggregateLayout, CopyStep, VariantSteps, aggregate_layout,
+  enum_construct_words, is_block_ty, return_layout,
 };
 use zo_register_allocation::{
   AllocInput, EmitTiming, EnumPayloadFields, FnKey, IO_RESULT_FRAME_SLOTS,
@@ -330,6 +330,58 @@ struct FieldRun<'a> {
   path: &'a [u32],
   /// Number of words in the block.
   words: u32,
+  /// Where the words go in the aggregate that receives them.
+  destination: StoredWord<'a>,
+}
+
+/// A word of the aggregate an in-place store writes: the block
+/// that holds it and its position there.
+#[derive(Clone, Copy)]
+struct StoredWord<'a> {
+  /// Word offsets that lead from the aggregate to the block.
+  block: &'a [u32],
+  /// Position of the word in the block.
+  word: u32,
+}
+
+/// The enum an in-place store is copying the blocks of.
+///
+/// A struct that receives a value keeps the blocks its own fields
+/// point to. An enum cannot: the variant it held may have no block
+/// where the new one has one. Its block is followed by room for
+/// the blocks of any variant, laid out as the copy plans them, so
+/// every step under the enum writes at an offset from its block.
+#[derive(Clone, Copy)]
+struct EnumRoom<'a> {
+  /// Word offsets that lead from the receiving aggregate to the
+  /// enum's block.
+  block: &'a [u32],
+  /// Word of the layout the enum's block starts at.
+  word: u32,
+}
+
+impl<'a> EnumRoom<'a> {
+  /// The word of the receiving aggregate that the layout calls
+  /// `dst_word`.
+  fn stored(self, dst_word: u32) -> StoredWord<'a> {
+    StoredWord {
+      block: self.block,
+      word: dst_word - self.word,
+    }
+  }
+}
+
+/// An in-place store: the slot that points to the aggregate
+/// written, the value read, and the enum being copied when the
+/// steps are those of one of its variants.
+#[derive(Clone, Copy)]
+struct BlockStore<'a> {
+  /// The word that holds the address of the aggregate written.
+  slot: BlockSlot,
+  /// Register holding the address of the value read.
+  source: Register,
+  /// The enum whose variant the steps copy, when under one.
+  room: Option<EnumRoom<'a>>,
 }
 
 /// Registers a copy borrows for a [`WordRun`]. It needs two, and
@@ -5987,57 +6039,40 @@ impl<'a> ARM64Gen<'a> {
             {
               let dst_base = self.struct_base + self.next_struct_slot;
 
-              // Walk the call's return type so we know
-              // which fields are themselves structs (those
-              // need the recursive copy). With no
-              // `type_view` we fall back to the flat per-
-              // word copy — same semantics as the pre-fix
-              // code, safe whenever the program doesn't
-              // return nested-struct shapes.
               let ret_ty = *call_ret_ty;
 
-              // Enum returns need a different deep-copy
-              // shape: outer slots are shallow-copied,
-              // then per-variant logic deep-copies any
-              // struct payloads and rewrites the in-
-              // payload pointer to the caller's copy.
-              // See `emit_enum_deep_copy_after_call`.
-              let enum_layout = self.type_view.and_then(|view| {
-                // A forwarding callee has the struct payloads
-                // of the functions it calls, so its own entry
-                // is enough.
-                let struct_fields = self
-                  .enum_payload_struct_fields
-                  .get(&(*name, *callee_pack))
-                  .map(Vec::as_slice);
+              // A generic enum declares `$T` for a payload, and
+              // only the callee knows the block it builds there.
+              // A forwarding callee has the payloads of the
+              // functions it calls, so its own entry is enough.
+              let layout = self
+                .type_view
+                .filter(|_| self.is_block(ret_ty))
+                .map(|view| {
+                  let payloads = self
+                    .enum_payload_struct_fields
+                    .get(&(*name, *callee_pack))
+                    .map(Vec::as_slice);
 
-                EnumReturnLayout::new(
-                  ret_ty,
-                  struct_fields,
-                  (view.tys, view.ty_table),
-                )
-              });
+                  return_layout(ret_ty, payloads, view.tys, view.ty_table)
+                });
 
-              if let Some(layout) = enum_layout {
-                self.emit_enum_deep_copy_after_call(&layout, dst_base);
+              if let Some(layout) = layout {
+                self.emit_frame_copy_steps(
+                  StructSource::Register(X0),
+                  &layout.steps,
+                  dst_base,
+                );
               } else {
-                if self.struct_words(ret_ty).is_some() {
-                  self.emit_aggregate_copy_to_frame(
-                    StructSource::Register(X0),
-                    ret_ty,
-                    dst_base,
-                  );
-                } else {
-                  // Without type tables the callee's type is
-                  // unknown and `deep_slots` is its field count:
-                  // copy that many words as they are.
-                  for i in 0..deep_slots {
-                    let src_off = field_offset(i * STACK_SLOT_SIZE);
-                    let dst_off = dst_base + i * STACK_SLOT_SIZE;
+                // Without type tables the callee's type is
+                // unknown and `deep_slots` is its field count:
+                // copy that many words as they are.
+                for i in 0..deep_slots {
+                  let src_off = field_offset(i * STACK_SLOT_SIZE);
+                  let dst_off = dst_base + i * STACK_SLOT_SIZE;
 
-                    self.emitter.emit_ldr(X16, X0, src_off);
-                    self.emit_str_sp(X16, dst_off);
-                  }
+                  self.emitter.emit_ldr(X16, X0, src_off);
+                  self.emit_str_sp(X16, dst_off);
                 }
               }
 
@@ -11519,140 +11554,6 @@ impl<'a> ARM64Gen<'a> {
       .is_some_and(|view| matches!(resolve_ty(view.tys, ty), Ty::Struct(_)))
   }
 
-  /// Recursive deep-copy of enum payload struct fields
-  /// emitted in the caller's frame immediately after `BL`.
-  ///
-  /// The callee returns with `X0` pointing at its own
-  /// frame's enum slot — only the outer slots
-  /// (`discriminant + max(variant.field_count)` words)
-  /// were actually constructed there. Any struct-typed
-  /// payload lives at a SEPARATE address in the callee
-  /// frame, and the payload slot holds only a pointer to
-  /// it. That callee frame disappears as soon as the
-  /// next stack write happens in the caller, so the
-  /// pointer immediately dangles.
-  ///
-  /// To make `match` patterns on the returned enum read
-  /// real bytes, this routine:
-  ///
-  /// Sequence:
-  ///
-  /// - Shallow-copy the outer slots from the callee
-  ///   frame into the caller's `dst_base` block.
-  /// - For every variant whose payload contains struct
-  ///   fields, branch on the discriminant and: (a)
-  ///   dereference the still-valid callee pointer to
-  ///   read the struct bytes; (b) write them into the
-  ///   caller's nested-slot scratch area (reserved by
-  ///   `aggregate_words` in the enum branch); (c)
-  ///   rewrite the payload slot in the shallow copy to
-  ///   point at the caller-side bytes.
-  ///
-  /// After this, the enum on the caller frame is fully
-  /// self-contained — subsequent field reads through
-  /// the payload pointer land in valid memory.
-  ///
-  /// Scratch register convention: `X16` for value
-  /// transfer / address materialisation, `X17` for the
-  /// callee-side struct pointer. Both are AAPCS-IPC
-  /// scratches with no live values across the call.
-  fn emit_enum_deep_copy_after_call(
-    &mut self,
-    layout: &EnumReturnLayout,
-    dst_base: u32,
-  ) {
-    let outer_slots = layout.block_words();
-
-    // Step 1: shallow-copy outer enum slots.
-    for i in 0..outer_slots {
-      let src_off = field_offset(i * STACK_SLOT_SIZE);
-      let dst_off = dst_base + i * STACK_SLOT_SIZE;
-      self.emitter.emit_ldr(X16, X0, src_off);
-      self.emit_str_sp(X16, dst_off);
-    }
-
-    // Step 2: per-variant deep-copy + pointer rewrite.
-    let view = match self.type_view {
-      Some(v) => v,
-      None => return,
-    };
-
-    let nested_base = dst_base + outer_slots * STACK_SLOT_SIZE;
-    let mut end_fixups: Vec<usize> = Vec::new();
-
-    for variant in &layout.variants {
-      // One variant is live, so each starts at the same word:
-      // the frame reserves the room of the widest one.
-      let mut nested_cursor = nested_base;
-
-      let has_struct = variant
-        .field_tys
-        .iter()
-        .any(|f| matches!(resolve_ty(view.tys, *f), Ty::Struct(_)));
-
-      if !has_struct {
-        continue;
-      }
-
-      // CMP discriminant, BNE skip.
-      self.emit_ldr_sp(X16, dst_base);
-      self.emit_cmp_discriminant(X16, variant.discriminant);
-
-      let bne_pos = self.emitter.current_offset();
-      self.emitter.emit_bne(0);
-
-      // Per-field deep-copy.
-      for (i, &field_ty) in variant.field_tys.iter().enumerate() {
-        if !matches!(resolve_ty(view.tys, field_ty), Ty::Struct(_)) {
-          continue;
-        }
-
-        let payload_off = dst_base + (i as u32 + 1) * STACK_SLOT_SIZE;
-        let struct_slots =
-          aggregate_words(field_ty, view.tys, view.ty_table).unwrap_or(1);
-
-        // The payload word still holds the address of the struct
-        // in the callee's frame, which nothing has written over
-        // yet. The struct is copied from its layout: its words
-        // are fewer than `struct_slots` when it has nested blocks,
-        // and those are reached through its fields.
-        self.emit_ldr_sp(X13, payload_off);
-        self.emit_aggregate_copy_to_frame(
-          StructSource::Register(X13),
-          field_ty,
-          nested_cursor,
-        );
-
-        // Rewrite the payload pointer to target the
-        // caller-side copy.
-        self.emit_add_sp_offset(X16, nested_cursor);
-        self.emit_str_sp(X16, payload_off);
-
-        nested_cursor += struct_slots * STACK_SLOT_SIZE;
-      }
-
-      // Done with this variant — skip the remaining
-      // variant comparisons.
-      let b_pos = self.emitter.current_offset();
-      self.emitter.emit_b(0);
-      end_fixups.push(b_pos as usize);
-
-      // Patch BNE forward to the next variant's
-      // comparison (or the end label).
-      let after_body = self.emitter.current_offset() as i32;
-      self
-        .emitter
-        .patch_bcond_at(bne_pos as usize, after_body - bne_pos as i32);
-    }
-
-    // Patch every variant's B end-fixup to one shared
-    // end-of-dispatch label.
-    let end_label = self.emitter.current_offset() as i32;
-    for pos in end_fixups {
-      self.emitter.patch_b_at(pos, end_label - pos as i32);
-    }
-  }
-
   /// Copy the aggregate at `root` into this frame at `dst_base`,
   /// nested blocks included.
   ///
@@ -11672,7 +11573,18 @@ impl<'a> ARM64Gen<'a> {
   ) {
     let layout = self.struct_cell_layout(ty_id);
 
-    for step in &layout.steps {
+    self.emit_frame_copy_steps(root, &layout.steps, dst_base);
+  }
+
+  /// Run `steps` of a layout: copy the aggregate at `root` into
+  /// this frame at `dst_base`. `X16` and `X17` are overwritten.
+  fn emit_frame_copy_steps(
+    &mut self,
+    root: StructSource,
+    steps: &[CopyStep],
+    dst_base: u32,
+  ) {
+    for step in steps {
       match step {
         CopyStep::Leaf { path, dst_word } => {
           self.emit_walk(root, path, X16);
@@ -11697,7 +11609,57 @@ impl<'a> ARM64Gen<'a> {
           self.emit_add_sp_offset(X16, dst_base + block_word * STACK_SLOT_SIZE);
           self.emit_str_sp(X16, dst_base + field_word * STACK_SLOT_SIZE);
         }
+        CopyStep::Variants {
+          tag_path, cases, ..
+        } => {
+          self.emit_walk(root, tag_path, X16);
+          self.emit_variant_dispatch(X16, cases, |codegen, steps| {
+            codegen.emit_frame_copy_steps(root, steps, dst_base);
+          });
+        }
       }
+    }
+  }
+
+  /// Emit `body` once per variant of `cases`, each behind a test
+  /// of the tag in `tag`, so that only the steps of the live
+  /// variant run. A variant with no steps has no case and falls
+  /// through.
+  ///
+  /// A body may overwrite `tag`: once a case matches, no later
+  /// test reads it. A test against a tag past the compare
+  /// immediate goes through `X16`, or `X17` when `tag` is `X16`.
+  fn emit_variant_dispatch(
+    &mut self,
+    tag: Register,
+    cases: &[VariantSteps],
+    mut body: impl FnMut(&mut Self, &[CopyStep]),
+  ) {
+    let mut end_fixups = Vec::with_capacity(cases.len());
+
+    for case in cases {
+      self.emit_cmp_discriminant(tag, case.discriminant);
+
+      let skip = self.emitter.current_offset();
+
+      self.emitter.emit_bne(0);
+
+      body(self, &case.steps);
+
+      end_fixups.push(self.emitter.current_offset());
+      self.emitter.emit_b(0);
+
+      let next = self.emitter.current_offset() as i32;
+
+      self
+        .emitter
+        .patch_bcond_at(skip as usize, next - skip as i32);
+    }
+
+    let end = self.emitter.current_offset() as i32;
+
+    for fixup in end_fixups {
+      self.emitter.patch_b_at(fixup as usize, end - fixup as i32);
     }
   }
 
@@ -11959,22 +11921,38 @@ impl<'a> ARM64Gen<'a> {
   fn emit_nested_block_addresses(&mut self, block: Register, ty_id: TyId) {
     let layout = self.struct_cell_layout(ty_id);
 
-    for step in &layout.steps {
-      let CopyStep::Nested {
-        field_word,
-        block_word,
-      } = step
-      else {
-        continue;
-      };
+    self.emit_block_address_steps(block, &layout.steps);
+  }
 
-      let field = WordAddress {
-        base: block,
-        offset: field_word * STACK_SLOT_SIZE,
-      };
+  /// Run the steps of `steps` that point a field at its block, on
+  /// the aggregate laid out at the address in `block`. The tag of
+  /// an enum is read from that aggregate. `X16` and `X17` are
+  /// overwritten, so `block` is neither.
+  fn emit_block_address_steps(&mut self, block: Register, steps: &[CopyStep]) {
+    for step in steps {
+      match step {
+        CopyStep::Nested {
+          field_word,
+          block_word,
+        } => {
+          let field = WordAddress {
+            base: block,
+            offset: field_word * STACK_SLOT_SIZE,
+          };
 
-      self.emit_add_offset(X16, block, block_word * STACK_SLOT_SIZE);
-      self.emit_str_at(X16, field, X17);
+          self.emit_add_offset(X16, block, block_word * STACK_SLOT_SIZE);
+          self.emit_str_at(X16, field, X17);
+        }
+        CopyStep::Variants {
+          tag_word, cases, ..
+        } => {
+          self.emit_ldr_at(X16, block, tag_word * STACK_SLOT_SIZE);
+          self.emit_variant_dispatch(X16, cases, |codegen, steps| {
+            codegen.emit_block_address_steps(block, steps);
+          });
+        }
+        CopyStep::Leaf { .. } | CopyStep::Run { .. } => {}
+      }
     }
   }
 
@@ -12747,19 +12725,35 @@ impl<'a> ARM64Gen<'a> {
     self.emit_extern_bl(SYM_STATE_STAGE_STRUCT);
     self.emit_ldr_sp(X17, scratch);
 
-    // X0 is the staging buffer, X17 the source, X16 the word in
-    // transit. Each leaf walks from the source again, so no
-    // register has to hold an inner block across the copy.
-    for step in &layout.steps {
+    self.emit_state_stage_steps(&layout.steps);
+
+    // The reload comes after the copy: until it runs, the
+    // caller-saved registers are free for a run to use.
+    self.emit_caller_save_reload();
+
+    // Then the runtime copies the staged words into the cell, and
+    // each nested struct field is pointed at its block there.
+    self.emit_caller_save_spill();
+    self.emit_mov_imm_64(X1, u64::from(words));
+    self.emitter.emit_mov_imm(X0, slot as u16);
+    self.emit_extern_bl(SYM_STATE_SET_STRUCT);
+    self.emit_caller_save_reload();
+
+    self.emit_block_address_steps(X0, &layout.steps);
+  }
+
+  /// Run `steps` of a layout into the runtime's staging buffer.
+  ///
+  /// `X0` is the staging buffer, `X17` the source and `X16` the
+  /// word in transit. Each leaf walks from the source again, so no
+  /// register has to hold an inner block across the copy. The
+  /// caller-saved registers are free here: a run uses `X13` to
+  /// `X15`.
+  fn emit_state_stage_steps(&mut self, steps: &[CopyStep]) {
+    for step in steps {
       match step {
         CopyStep::Leaf { path, dst_word } => {
-          let mut base = X17;
-
-          for word in path {
-            self.emit_ldr_at(X16, base, word * STACK_SLOT_SIZE);
-
-            base = X16;
-          }
+          self.emit_block_address(X17, path, X16);
 
           let staged = WordAddress {
             base: X0,
@@ -12784,37 +12778,17 @@ impl<'a> ARM64Gen<'a> {
           });
         }
         CopyStep::Nested { .. } => {}
+        // The tag is read into X15: a test of it against a large
+        // tag goes through X16, and X17 holds the source.
+        CopyStep::Variants {
+          tag_path, cases, ..
+        } => {
+          self.emit_block_address(X17, tag_path, X15);
+          self.emit_variant_dispatch(X15, cases, |codegen, steps| {
+            codegen.emit_state_stage_steps(steps);
+          });
+        }
       }
-    }
-
-    // The reload comes after the copy: until it runs, the
-    // caller-saved registers are free for a run to use.
-    self.emit_caller_save_reload();
-
-    // Then the runtime copies the staged words into the cell, and
-    // each nested struct field is pointed at its block there.
-    self.emit_caller_save_spill();
-    self.emit_mov_imm_64(X1, u64::from(words));
-    self.emitter.emit_mov_imm(X0, slot as u16);
-    self.emit_extern_bl(SYM_STATE_SET_STRUCT);
-    self.emit_caller_save_reload();
-
-    for step in &layout.steps {
-      let CopyStep::Nested {
-        field_word,
-        block_word,
-      } = step
-      else {
-        continue;
-      };
-
-      let field = WordAddress {
-        base: X0,
-        offset: field_word * STACK_SLOT_SIZE,
-      };
-
-      self.emit_add_offset(X16, X0, block_word * STACK_SLOT_SIZE);
-      self.emit_str_at(X16, field, X17);
     }
   }
 
@@ -12847,15 +12821,6 @@ impl<'a> ARM64Gen<'a> {
         words: 1,
       },
     }
-  }
-
-  /// The type of each word of the block a value of type `ty_id`
-  /// points to, when the type is a struct or a tuple. `None` for
-  /// every other type, which is copied as the one word it is.
-  fn struct_words(&self, ty_id: TyId) -> Option<Vec<TyId>> {
-    let view = self.type_view?;
-
-    block_word_tys(ty_id, view.tys, view.ty_table)
   }
 
   /// Whether a value of type `ty_id` is the address of a block: a
@@ -12894,58 +12859,155 @@ impl<'a> ARM64Gen<'a> {
   fn emit_block_store(&mut self, slot: BlockSlot, source: AggregateSource) {
     let layout = self.struct_cell_layout(source.ty_id);
 
-    for step in &layout.steps {
-      let path = match step {
-        CopyStep::Leaf { path, .. } => path,
-        CopyStep::Run { path, words, .. } => {
+    let store = BlockStore {
+      slot,
+      source: source.reg,
+      room: None,
+    };
+
+    self.emit_block_store_steps(store, &layout.steps);
+  }
+
+  /// Run `steps` of a layout as an in-place store. `X16` and `X17`
+  /// are overwritten.
+  fn emit_block_store_steps(
+    &mut self,
+    store: BlockStore<'_>,
+    steps: &[CopyStep],
+  ) {
+    for step in steps {
+      match step {
+        CopyStep::Leaf { path, dst_word } => {
+          let Some((leaf, blocks)) = path.split_last() else {
+            continue;
+          };
+
+          let destination = match store.room {
+            Some(room) => room.stored(*dst_word),
+            None => StoredWord {
+              block: blocks,
+              word: *leaf,
+            },
+          };
+
+          // X16 walks the source down to the word, X17 walks the
+          // destination down to the block that receives it.
+          self.emit_block_address(store.source, path, X16);
+          self.emit_block_slot_load(store.slot, X17);
+          self.emit_block_address(X17, destination.block, X17);
+
+          // The next word walks the destination from its slot
+          // again, so a far store may leave its address in X17.
+          let received = WordAddress {
+            base: X17,
+            offset: destination.word * STACK_SLOT_SIZE,
+          };
+
+          self.emit_str_at(X16, received, X17);
+        }
+        CopyStep::Run {
+          path,
+          dst_word,
+          words,
+        } => {
+          let destination = match store.room {
+            Some(room) => room.stored(*dst_word),
+            None => StoredWord {
+              block: path,
+              word: 0,
+            },
+          };
+
           self.emit_block_store_run(
-            slot,
+            store.slot,
             FieldRun {
-              source: source.reg,
+              source: store.source,
               path,
               words: *words,
+              destination,
             },
           );
-
-          continue;
         }
-        CopyStep::Nested { .. } => continue,
-      };
+        // A field outside an enum keeps the block it points to.
+        // One under an enum is pointed at its block once every
+        // word of the variant has been read.
+        CopyStep::Nested { .. } => {}
+        CopyStep::Variants {
+          tag_path,
+          tag_word,
+          cases,
+        } => {
+          let Some((_, enum_block)) = tag_path.split_last() else {
+            continue;
+          };
 
-      let Some((leaf, blocks)) = path.split_last() else {
-        continue;
-      };
+          // An enum under another one writes in the room of the
+          // outer one, which the layout plans as one run of words.
+          let room = store.room.unwrap_or(EnumRoom {
+            block: enum_block,
+            word: *tag_word,
+          });
 
-      // X16 walks the source down to the word, X17 walks the
-      // destination down to the block that receives it.
-      let mut source_base = source.reg;
+          let inner = BlockStore {
+            room: Some(room),
+            ..store
+          };
 
-      for word in path {
-        self.emit_ldr_at(X16, source_base, word * STACK_SLOT_SIZE);
+          self.emit_block_address(store.source, tag_path, X16);
+          self.emit_variant_dispatch(X16, cases, |codegen, steps| {
+            codegen.emit_block_store_steps(inner, steps);
+          });
 
-        source_base = X16;
+          // The value may be the very aggregate it is stored to.
+          // Its fields are then the ones just read through, so
+          // they are pointed into the room last.
+          self.emit_block_address(store.source, tag_path, X16);
+          self.emit_variant_dispatch(X16, cases, |codegen, steps| {
+            codegen.emit_block_store_addresses(inner.slot, room, steps);
+          });
+        }
       }
-
-      self.emit_block_slot_load(slot, X17);
-
-      for word in blocks {
-        self.emit_ldr_at(X17, X17, word * STACK_SLOT_SIZE);
-      }
-
-      // The next word walks the destination from its slot again,
-      // so a far store may leave its address in X17.
-      let received = WordAddress {
-        base: X17,
-        offset: leaf * STACK_SLOT_SIZE,
-      };
-
-      self.emit_str_at(X16, received, X17);
     }
   }
 
-  /// Copy a block of plain words of the value in `run.source` over
-  /// the same block of the aggregate `slot` points to. `run.path`
-  /// leads from either aggregate to the block.
+  /// Point each field of `steps` at its block in the room of the
+  /// enum an in-place store is copying. The fields of an enum
+  /// under it are pointed by that enum's own steps.
+  fn emit_block_store_addresses(
+    &mut self,
+    slot: BlockSlot,
+    room: EnumRoom<'_>,
+    steps: &[CopyStep],
+  ) {
+    for step in steps {
+      let CopyStep::Nested {
+        field_word,
+        block_word,
+      } = step
+      else {
+        continue;
+      };
+
+      let field = room.stored(*field_word);
+      let block = room.stored(*block_word);
+
+      self.emit_block_slot_load(slot, X17);
+      self.emit_block_address(X17, room.block, X17);
+      self.emit_add_offset(X16, X17, block.word * STACK_SLOT_SIZE);
+
+      let pointed = WordAddress {
+        base: X17,
+        offset: field.word * STACK_SLOT_SIZE,
+      };
+
+      self.emit_str_at(X16, pointed, X17);
+    }
+  }
+
+  /// Copy a block of plain words of the value in `run.source` into
+  /// the aggregate `slot` points to. `run.path` leads from the
+  /// value to the block, `run.destination` from the aggregate to
+  /// the first word written.
   ///
   /// The loop needs four registers and a store owns two, `X16`
   /// and `X17`. The other two are borrowed: saved in the frame's
@@ -12955,6 +13017,7 @@ impl<'a> ARM64Gen<'a> {
       source,
       path,
       words,
+      destination,
     } = run;
     let scratch = self.array_push_scratch_base;
 
@@ -12973,12 +13036,15 @@ impl<'a> ARM64Gen<'a> {
     let source = self.emit_block_address(source, path, block);
 
     self.emit_block_slot_load(slot, X17);
+    self.emit_block_address(X17, destination.block, X17);
 
-    let destination = self.emit_block_address(X17, path, X17);
+    if destination.word > 0 {
+      self.emit_add_offset(X17, X17, destination.word * STACK_SLOT_SIZE);
+    }
 
     self.emit_word_run_copy(WordRun {
       source,
-      destination,
+      destination: X17,
       counter,
       words,
     });
