@@ -1,0 +1,80 @@
+-- tests-headless-pass: a handler assigns a tuple to a field of a
+-- reactive struct. The tuple is copied into the cell, so the next
+-- event reads it whole after the handler's frame is gone.
+
+load core::zsx::*;
+
+struct Outer {
+  pair: (int, int),
+  rank: int,
+}
+
+fun main() {
+  mut outer: Outer = Outer { pair = (1, 2), rank = 3 };
+  mut seen: int = 0;
+
+  imu assign: Fn() = fn() => {
+    imu k: int = 40;
+
+    outer.pair = (k + 1, k + 2);
+  };
+
+  imu peek: Fn() = fn() => {
+    seen = outer.pair.0 * 10000 + outer.pair.1 * 100 + outer.rank;
+  };
+
+  imu app: </> ::= <>
+    <button @click={assign}>assign</button>
+    <button @click={peek}>peek</button>
+    {seen}
+  </>;
+
+  #render app;
+}
+
+-- SCRIPT: click:1: ; click:0: ; click:1:
+-- EXPECTED RENDER:
+-- @@ZO_HEADLESS_STEP 0
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT assign
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT peek
+-- /ELEM
+-- TEXT 0
+-- @@ZO_HEADLESS_END 0
+-- @@ZO_HEADLESS_STEP 1
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT assign
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT peek
+-- /ELEM
+-- TEXT 10203
+-- @@ZO_HEADLESS_END 1
+-- @@ZO_HEADLESS_STEP 2
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT assign
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT peek
+-- /ELEM
+-- TEXT 10203
+-- @@ZO_HEADLESS_END 2
+-- @@ZO_HEADLESS_STEP 3
+-- ELEM Button
+-- EVENT Click __closure_0
+-- TEXT assign
+-- /ELEM
+-- ELEM Button
+-- EVENT Click __closure_1
+-- TEXT peek
+-- /ELEM
+-- TEXT 414203
+-- @@ZO_HEADLESS_END 3

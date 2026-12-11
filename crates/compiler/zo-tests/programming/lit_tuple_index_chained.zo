@@ -1,0 +1,19 @@
+-- tests-run-pass: `t.1.0` indexes a tuple inside a tuple. The index
+-- after a `.` stops at its last digit and is not read as the float
+-- `1.0`.
+-- @cmd — zo run lit_tuple_index_chained.zo
+
+fun main() {
+  imu t: (int, (int, int), float) = (5, (6, 7), 1.5);
+
+  showln(t.0);
+  showln(t.1.0);
+  showln(t.1.1);
+  showln(t.2);
+}
+
+-- EXPECTED OUTPUT:
+-- 5
+-- 6
+-- 7
+-- 1.5

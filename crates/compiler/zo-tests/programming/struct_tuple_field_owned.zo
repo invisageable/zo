@@ -1,0 +1,63 @@
+-- tests-run-pass: a tuple field belongs to its struct. It comes
+-- along when the struct is returned from a call, and assigning the
+-- field copies the tuple into it.
+-- @cmd — zo run struct_tuple_field_owned.zo
+
+struct Span { tag: int, range: (int, int), last: int }
+
+apply Span {
+  fun move_to(mut self, k: int) {
+    self.range = (k + 1, k + 2);
+  }
+}
+
+fun make(k: int) -> Span {
+  Span { tag = k, range = (k + 1, k + 2), last = k + 3 }
+}
+
+-- Overwrites the stack `make` and `move_to` used.
+fun noise(a: int) -> int {
+  imu one: (int, int) = (a * 7, a * 9);
+  imu two: Span = make(a * 100);
+
+  one.0 + two.range.1
+}
+
+fun main() {
+  mut span: Span = make(10);
+  imu other: Span = make(20);
+
+  showln(span.range.0);
+  showln(span.range.1);
+  showln(span.last);
+  showln(other.range.0);
+
+  span.move_to(40);
+
+  imu n: int = noise(5);
+
+  showln(n);
+  showln(span.range.0);
+  showln(span.range.1);
+  showln(span.tag);
+
+  mut source: (int, int) = (70, 80);
+
+  span.range = source;
+  source.0 = 99;
+
+  showln(span.range.0);
+  showln(span.range.1);
+}
+
+-- EXPECTED OUTPUT:
+-- 11
+-- 12
+-- 13
+-- 21
+-- 537
+-- 41
+-- 42
+-- 10
+-- 70
+-- 80

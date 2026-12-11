@@ -693,7 +693,7 @@ impl TyTable {
 
 /// Word count of `ty_id` serialized flat into a `Vec` slot:
 /// each scalar / `str` leaf is one word, a struct sums its
-/// fields recursively. Distinct from `flat_struct_slots_of`
+/// fields recursively. Distinct from `aggregate_words`
 /// (live slots) — the serialized form inlines leaves so the
 /// stored bytes hold no stack pointers. The one source the
 /// executor's slot size and codegen's offset walks share.

@@ -18,10 +18,13 @@ use zo_emitter_arm::{
 };
 use zo_interner::{DenseMap, Interner, Sentinel, Symbol};
 use zo_module_resolver::{AbstractDef, AbstractImpl};
+use zo_register_allocation::layout::{
+  AggregateLayout, CopyStep, aggregate_layout, block_word_tys,
+};
 use zo_register_allocation::{
   AllocInput, EmitTiming, EnumPayloadFields, FnKey, IO_RESULT_FRAME_SLOTS,
   IO_SHARED_BUF_SLOTS, RegAlloc, RegisterClass, SPAWN_ARGS_SLOTS, SpillKind,
-  flat_struct_slots_of, lowers_to_runtime_call, resolve_ty,
+  aggregate_words, lowers_to_runtime_call, resolve_ty,
 };
 use zo_sir::{BinOp, Insn, ListItemCmd, LoadSource, Sir, SpawnKind, UnOp};
 use zo_token::Base;
@@ -257,43 +260,6 @@ struct AggregateSource {
   reg: Register,
   /// Type of the value.
   ty_id: TyId,
-}
-
-/// One step of copying a struct into its reactive state cell.
-enum CellCopy {
-  /// Copy one word. `path` is the word offset to follow at each
-  /// level, from the struct's address down to the word.
-  Leaf {
-    /// Word offsets from the struct's address to the word.
-    path: Vec<u32>,
-    /// Word of the cell that receives it.
-    dst_word: u32,
-  },
-  /// Point a nested struct's field at that struct's block inside
-  /// the cell.
-  Nested {
-    /// Word of the cell that holds the field.
-    field_word: u32,
-    /// First word of the nested struct's block in the cell.
-    block_word: u32,
-  },
-}
-
-/// How a struct is laid out in its reactive state cell.
-struct CellLayout {
-  /// The copy, in order.
-  steps: Vec<CellCopy>,
-  /// Size of the cell in 8-byte words.
-  words: u32,
-}
-
-/// A block of a state cell being planned.
-#[derive(Default)]
-struct CellBlock {
-  /// First word of the block in the cell.
-  word: u32,
-  /// Word offsets that lead from the root struct to this block.
-  path: Vec<u32>,
 }
 
 /// An integer type narrower than a 64-bit register. A value of
@@ -3168,7 +3134,7 @@ impl<'a> ARM64Gen<'a> {
 
     // Reuse the deep-slot map regalloc already built. It
     // ran the same FunDef → StructConstruct → Return scan
-    // (with the same `flat_struct_slots_of` recursion) to
+    // (with the same `aggregate_words` recursion) to
     // budget stack space; copying the map shares one
     // source of truth. No SIR re-scan.
     if let Some(reg_alloc) = self.reg_alloc.as_ref() {
@@ -5879,7 +5845,7 @@ impl<'a> ARM64Gen<'a> {
             // own struct area before x0 becomes stale.
             // The recorded slot count is the *deep* one
             // (regalloc + this codegen agree via
-            // `flat_struct_slots_of`), so nested-struct
+            // `aggregate_words`), so nested-struct
             // fields are flattened into adjacent caller
             // slots — without this, the field slot held a
             // pointer back into the freed callee frame.
@@ -5956,42 +5922,18 @@ impl<'a> ARM64Gen<'a> {
               if let Some(layout) = enum_layout {
                 self.emit_enum_deep_copy_after_call(&layout, dst_base);
               } else {
-                let outer_field_tys: Option<Vec<TyId>> =
-                  self.type_view.and_then(|view| {
-                    let Ty::Struct(sid) = resolve_ty(view.tys, ret_ty) else {
-                      return None;
-                    };
-                    let st = view.ty_table.struct_ty(sid)?;
-                    Some(
-                      view
-                        .ty_table
-                        .struct_fields(st)
-                        .iter()
-                        .map(|f| f.ty_id)
-                        .collect(),
-                    )
-                  });
+                if self.struct_words(ret_ty).is_some() {
+                  self.emit_struct_return_copy(ret_ty, dst_base);
+                } else {
+                  // Without type tables the callee's type is
+                  // unknown and `deep_slots` is its field count:
+                  // copy that many words as they are.
+                  for i in 0..deep_slots {
+                    let src_off = field_offset(i * STACK_SLOT_SIZE);
+                    let dst_off = dst_base + i * STACK_SLOT_SIZE;
 
-                match outer_field_tys {
-                  Some(_) => {
-                    self.emit_struct_return_copy(ret_ty, dst_base);
-                  }
-                  None => {
-                    // Flat fallback — caller didn't
-                    // supply a type view, so we can't
-                    // tell which fields are structs.
-                    // `deep_slots` then equals the flat
-                    // field count (see
-                    // `build_struct_return_map`'s
-                    // `None` branch), so this still
-                    // matches the budget.
-                    for i in 0..deep_slots {
-                      let src_off = field_offset(i * STACK_SLOT_SIZE);
-                      let dst_off = dst_base + i * STACK_SLOT_SIZE;
-
-                      self.emitter.emit_ldr(X16, X0, src_off);
-                      self.emit_str_sp(X16, dst_off);
-                    }
+                    self.emitter.emit_ldr(X16, X0, src_off);
+                    self.emit_str_sp(X16, dst_off);
                   }
                 }
               }
@@ -7293,6 +7235,10 @@ impl<'a> ARM64Gen<'a> {
         if let Some(dst_reg) = self.reg_for_insn(idx) {
           self.emit_add_sp_offset(dst_reg, base);
         }
+
+        // A returned tuple with no register is found again from
+        // its frame slot, as a struct is.
+        self.composite_value_slots.insert(*dst, base);
 
         self.next_struct_slot += elements.len() as u32 * STACK_SLOT_SIZE;
 
@@ -10545,7 +10491,7 @@ impl<'a> ARM64Gen<'a> {
     if is_struct {
       let live_words = self
         .type_view
-        .and_then(|view| flat_struct_slots_of(elem_ty, view.tys, view.ty_table))
+        .and_then(|view| aggregate_words(elem_ty, view.tys, view.ty_table))
         .unwrap_or(val_words);
 
       self.next_struct_slot += live_words * STACK_SLOT_SIZE;
@@ -11401,7 +11347,7 @@ impl<'a> ARM64Gen<'a> {
   ///   dereference the still-valid callee pointer to
   ///   read the struct bytes; (b) write them into the
   ///   caller's nested-slot scratch area (reserved by
-  ///   `flat_struct_slots_of` in the enum branch); (c)
+  ///   `aggregate_words` in the enum branch); (c)
   ///   rewrite the payload slot in the shallow copy to
   ///   point at the caller-side bytes.
   ///
@@ -11462,7 +11408,7 @@ impl<'a> ARM64Gen<'a> {
 
         let payload_off = dst_base + (i as u32 + 1) * STACK_SLOT_SIZE;
         let struct_slots =
-          flat_struct_slots_of(field_ty, view.tys, view.ty_table).unwrap_or(1);
+          aggregate_words(field_ty, view.tys, view.ty_table).unwrap_or(1);
 
         // X17 = callee-side struct pointer (still
         // dangling but valid until the next caller
@@ -11523,7 +11469,7 @@ impl<'a> ARM64Gen<'a> {
 
     for step in &layout.steps {
       match step {
-        CellCopy::Leaf { path, dst_word } => {
+        CopyStep::Leaf { path, dst_word } => {
           let mut base = X0;
 
           for word in path {
@@ -11538,7 +11484,7 @@ impl<'a> ARM64Gen<'a> {
 
           self.emit_str_sp(X16, dst_base + dst_word * STACK_SLOT_SIZE);
         }
-        CellCopy::Nested {
+        CopyStep::Nested {
           field_word,
           block_word,
         } => {
@@ -12211,7 +12157,7 @@ impl<'a> ARM64Gen<'a> {
     // transit. Each leaf walks from the source again, so no
     // register has to hold an inner block across the copy.
     for step in &layout.steps {
-      let CellCopy::Leaf { path, dst_word } = step else {
+      let CopyStep::Leaf { path, dst_word } = step else {
         continue;
       };
 
@@ -12239,7 +12185,7 @@ impl<'a> ARM64Gen<'a> {
     self.emit_caller_save_reload();
 
     for step in &layout.steps {
-      let CellCopy::Nested {
+      let CopyStep::Nested {
         field_word,
         block_word,
       } = step
@@ -12268,92 +12214,35 @@ impl<'a> ARM64Gen<'a> {
   fn struct_cell_words(&self, ty_id: TyId) -> u32 {
     let budgeted = self
       .type_view
-      .and_then(|view| flat_struct_slots_of(ty_id, view.tys, view.ty_table))
+      .and_then(|view| aggregate_words(ty_id, view.tys, view.ty_table))
       .unwrap_or(1);
 
     budgeted.max(self.struct_cell_layout(ty_id).words)
   }
 
-  /// How an aggregate of type `ty_id` is laid out in a state cell:
-  /// its own words first, then the block of each nested aggregate,
-  /// in depth-first order. The `Leaf` steps alone describe a copy
-  /// between two aggregates that each keep their own blocks.
-  fn struct_cell_layout(&self, ty_id: TyId) -> CellLayout {
-    let top_level = self.struct_words(ty_id).map_or(1, |words| words.len());
-
-    let mut layout = CellLayout {
-      steps: Vec::new(),
-      words: top_level as u32,
-    };
-
-    self.plan_struct_cell(ty_id, CellBlock::default(), &mut layout);
-
-    layout
-  }
-
-  /// Add to `layout` the steps that copy the aggregate `ty_id`
-  /// into the cell block `block`.
-  fn plan_struct_cell(
-    &self,
-    ty_id: TyId,
-    block: CellBlock,
-    layout: &mut CellLayout,
-  ) {
-    let Some(words) = self.struct_words(ty_id) else {
-      layout.steps.push(CellCopy::Leaf {
-        path: [block.path.as_slice(), &[0]].concat(),
-        dst_word: block.word,
-      });
-
-      return;
-    };
-
-    for (index, word_ty) in words.iter().enumerate() {
-      let index = index as u32;
-      let path = [block.path.as_slice(), &[index]].concat();
-      let field_word = block.word + index;
-
-      match self.struct_words(*word_ty).map(|w| (*word_ty, w)) {
-        Some((inner_ty, inner_words)) => {
-          let block_word = layout.words;
-
-          layout.words += inner_words.len() as u32;
-          layout.steps.push(CellCopy::Nested {
-            field_word,
-            block_word,
-          });
-
-          self.plan_struct_cell(
-            inner_ty,
-            CellBlock {
-              word: block_word,
-              path,
-            },
-            layout,
-          );
-        }
-        None => layout.steps.push(CellCopy::Leaf {
-          path,
-          dst_word: field_word,
-        }),
-      }
+  /// How a value of type `ty_id` is laid out when it is copied
+  /// into contiguous words. Without type tables every type is one
+  /// word.
+  fn struct_cell_layout(&self, ty_id: TyId) -> AggregateLayout {
+    match self.type_view {
+      Some(view) => aggregate_layout(ty_id, view.tys, view.ty_table),
+      None => AggregateLayout {
+        steps: vec![CopyStep::Leaf {
+          path: vec![0],
+          dst_word: 0,
+        }],
+        words: 1,
+      },
     }
   }
 
   /// The type of each word of the block a value of type `ty_id`
-  /// points to, when the type is a struct. `None` for every other
-  /// type, which is copied as the one word it is.
-  ///
-  /// Tuples, fixed arrays and enums are left out on purpose. A
-  /// struct returned from a call has its struct fields moved into
-  /// the caller's frame, but those three kinds still point into the
-  /// callee's: copying into them would write to a dead frame. An
-  /// array would also be copied one instruction pair per element,
-  /// and an enum built in a frame is sized for its own variant.
+  /// points to, when the type is a struct or a tuple. `None` for
+  /// every other type, which is copied as the one word it is.
   fn struct_words(&self, ty_id: TyId) -> Option<Vec<TyId>> {
-    self
-      .is_struct_ty(ty_id)
-      .then(|| self.struct_field_tys(ty_id))
+    let view = self.type_view?;
+
+    block_word_tys(ty_id, view.tys, view.ty_table)
   }
 
   /// Copy the aggregate `value` points to over the one the field
@@ -12374,7 +12263,7 @@ impl<'a> ARM64Gen<'a> {
     let layout = self.struct_cell_layout(source.ty_id);
 
     for step in &layout.steps {
-      let CellCopy::Leaf { path, .. } = step else {
+      let CopyStep::Leaf { path, .. } = step else {
         continue;
       };
 

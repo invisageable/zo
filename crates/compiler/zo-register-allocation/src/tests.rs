@@ -1,11 +1,12 @@
 use crate::RegAlloc;
 use crate::allocator::{AllocCtx, allocate_function};
+use crate::layout::{CopyStep, aggregate_layout, aggregate_words};
 
 use zo_interner::Interner;
 use zo_liveness::compute_value_ids;
 use zo_sir::Insn;
 use zo_span::Span;
-use zo_ty::{SelfKind, TyId};
+use zo_ty::{SelfKind, Ty, TyId, TyTable};
 use zo_value::{FunctionKind, Pubness, ValueId};
 
 use rustc_hash::FxHashMap as HashMap;
@@ -784,4 +785,60 @@ fn more_live_values_than_registers_across_a_call() {
       assert_ne!(lhs_reg, rhs_reg, "operands of insn {idx} share a register");
     }
   }
+}
+
+/// A struct `{ flag, pair: (bool, bool), last }` keeps its own
+/// three words first and the tuple's block after them, and the
+/// frame budget asks for the same size.
+#[test]
+fn layout_puts_a_nested_block_after_the_words_of_its_owner() {
+  let mut interner = Interner::new();
+  let mut ty_table = TyTable::new();
+
+  let bool_ty = TyId(0);
+  let pair_ty = TyId(1);
+  let owner_ty = TyId(2);
+
+  let pair = ty_table.intern_tuple(vec![bool_ty, bool_ty]);
+  let owner = ty_table.intern_struct(
+    interner.intern("Owner"),
+    &[
+      (interner.intern("flag"), bool_ty, false),
+      (interner.intern("pair"), pair_ty, false),
+      (interner.intern("last"), bool_ty, false),
+    ],
+  );
+
+  let tys = [Ty::Bool, Ty::Tuple(pair), Ty::Struct(owner)];
+  let layout = aggregate_layout(owner_ty, &tys, &ty_table);
+
+  assert_eq!(layout.words, 5);
+  assert_eq!(aggregate_words(owner_ty, &tys, &ty_table), Some(5));
+  assert_eq!(
+    layout.steps,
+    vec![
+      CopyStep::Leaf {
+        path: vec![0],
+        dst_word: 0,
+      },
+      CopyStep::Nested {
+        field_word: 1,
+        block_word: 3,
+      },
+      CopyStep::Leaf {
+        path: vec![1, 0],
+        dst_word: 3,
+      },
+      CopyStep::Leaf {
+        path: vec![1, 1],
+        dst_word: 4,
+      },
+      CopyStep::Leaf {
+        path: vec![2],
+        dst_word: 2,
+      },
+    ],
+  );
+
+  assert_eq!(aggregate_layout(bool_ty, &tys, &ty_table).words, 1);
 }

@@ -1432,12 +1432,19 @@ impl<'a> Tokenizer<'a> {
     let mut has_dot = false;
     let mut has_exp = false;
 
+    // A number right after a `.` is a tuple index. It stops at its
+    // last digit, so `pair.1.0` is two indices and not the float
+    // `1.0`.
+    let is_tuple_index = self.tokens.kinds.last() == Some(&Token::Dot);
+
     // Scan integer part
     while self.cursor < self.source.len() {
       let ch = self.current();
 
       if ch.is_ascii_digit() || ch == b'_' {
         self.cursor += 1;
+      } else if is_tuple_index {
+        break;
       } else if ch == b'.'
         && !has_dot
         && !has_exp

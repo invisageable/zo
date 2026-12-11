@@ -1,0 +1,48 @@
+-- tests-run-pass: a tuple returned from a call belongs to the caller.
+-- A later call reuses the callee's stack and must not change it, and
+-- a tuple or a struct nested inside comes along.
+-- @cmd — zo run tuple_return_owned.zo
+
+struct Point { x: int, y: int }
+
+fun pair(k: int) -> (int, int) {
+  (k + 1, k + 2)
+}
+
+fun nested(k: int) -> (int, (int, int), Point) {
+  (k, (k + 1, k + 2), Point { x = k + 3, y = k + 4 })
+}
+
+fun main() {
+  imu p: (int, int) = pair(10);
+  imu q: (int, int) = pair(20);
+
+  showln(p.0);
+  showln(p.1);
+  showln(q.0);
+  showln(q.1);
+
+  imu a: (int, (int, int), Point) = nested(100);
+  imu b: (int, (int, int), Point) = nested(200);
+
+  showln(a.0);
+  showln(a.1.0);
+  showln(a.1.1);
+  showln(a.2.x);
+  showln(a.2.y);
+  showln(b.1.1);
+  showln(b.2.y);
+}
+
+-- EXPECTED OUTPUT:
+-- 11
+-- 12
+-- 21
+-- 22
+-- 100
+-- 101
+-- 102
+-- 103
+-- 104
+-- 202
+-- 204

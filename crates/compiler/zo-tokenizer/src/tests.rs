@@ -932,3 +932,20 @@ fn radix_prefixed_integers_are_recorded() {
   assert!(result.literals.is_radix_literal(3));
   assert!(!result.literals.is_radix_literal(5));
 }
+
+#[test]
+fn test_tuple_index_stops_at_its_last_digit() {
+  assert_tokens_stream(
+    "pair.1.0 + 1.0",
+    &[
+      (Token::Ident, "pair"),
+      (Token::Dot, "."),
+      (Token::Int, "1"),
+      (Token::Dot, "."),
+      (Token::Int, "0"),
+      (Token::Plus, "+"),
+      (Token::Float, "1.0"),
+      (Token::Eof, ""),
+    ],
+  );
+}

@@ -1,7 +1,10 @@
 pub mod allocator;
+pub mod layout;
 
 #[cfg(test)]
 mod tests;
+
+pub use layout::aggregate_words;
 
 use zo_interner::{Interner, Symbol};
 use zo_sir::Insn;
@@ -500,7 +503,7 @@ fn build_struct_return_map(
             if let Some(&fty) = value_ty.get(&field_vid.0)
               && matches!(resolve_ty(tys, fty), Ty::Struct(_))
             {
-              total += flat_struct_slots_of(fty, tys, tt).unwrap_or(1);
+              total += aggregate_words(fty, tys, tt).unwrap_or(1);
               variant_struct_fields.push((i as u32, fty));
             }
           }
@@ -566,7 +569,7 @@ fn build_struct_return_map(
           // it directly.
           let deep = match (type_view, last_ty) {
             (Some((tys, tt)), Some(t)) => {
-              flat_struct_slots_of(t, tys, tt).unwrap_or(n)
+              aggregate_words(t, tys, tt).unwrap_or(n)
             }
             _ => n,
           };
@@ -668,96 +671,6 @@ fn record_value_ty(insn: &Insn, value_ty: &mut HashMap<u32, TyId>) {
   }
 }
 
-/// Slots required to deep-copy a value of type `ty_id`
-/// when it crosses a struct-return boundary. Primitives
-/// (or any non-struct) collapse to a single 8-byte slot
-/// — the AArch64 word that carries either the value or
-/// a pointer. Structs reserve one slot per top-level
-/// field PLUS the recursive cost of every nested-struct
-/// field, so the caller-side copy can root the inner
-/// payload inside its own frame instead of trailing the
-/// pointer back into the (freed) callee frame.
-///
-/// Returns `None` if the type table lookup fails (e.g.
-/// an interned struct that didn't make it across module
-/// boundaries) — caller decides the fallback. In
-/// practice the regalloc and codegen both fall back to
-/// the SIR-observed flat field count, which keeps the
-/// program building even if it can't deep-copy.
-pub fn flat_struct_slots_of(
-  ty_id: TyId,
-  tys: &[Ty],
-  ty_table: &TyTable,
-) -> Option<u32> {
-  match resolve_ty(tys, ty_id) {
-    Ty::Struct(sid) => {
-      let st = ty_table.struct_ty(sid)?;
-      let fields = ty_table.struct_fields(st);
-
-      let mut total = fields.len() as u32;
-
-      for field in fields {
-        if matches!(resolve_ty(tys, field.ty_id), Ty::Struct(_)) {
-          total += flat_struct_slots_of(field.ty_id, tys, ty_table)?;
-        }
-      }
-
-      Some(total)
-    }
-    Ty::Enum(eid) => {
-      // Layout for an enum returned across the call
-      // boundary:
-      //
-      //   [ disc ] [ payload₀ ] [ payload₁ ] ...
-      //
-      // The first `outer = 1 + max(variant.field_count)`
-      // slots hold the discriminant and per-variant
-      // payload values (or pointers to structs on the
-      // callee frame).
-      //
-      // For every variant whose payload contains struct
-      // fields, the caller ALSO needs scratch slots to
-      // deep-copy the struct out of the callee frame
-      // (which is gone after RET). We take the worst-
-      // case over all variants — variants share the
-      // same payload region, so only one variant's
-      // nested struct fields ever materialize at a
-      // time.
-      //
-      // The nested-struct slot budget is what gives the
-      // caller-side deep-copy a place to land each
-      // variant's struct payload; without it the
-      // payload pointer dangles into the (gone) callee
-      // frame.
-      let e = ty_table.enum_ty(eid)?;
-      let variants = ty_table.enum_variants(e);
-
-      let max_payload =
-        variants.iter().map(|v| v.field_count).max().unwrap_or(0);
-      let outer = 1 + max_payload;
-
-      let mut max_nested = 0u32;
-
-      for v in variants {
-        let fields = ty_table.variant_fields(v);
-        let mut nested = 0u32;
-
-        for &field_ty in fields {
-          if matches!(resolve_ty(tys, field_ty), Ty::Struct(_)) {
-            nested +=
-              flat_struct_slots_of(field_ty, tys, ty_table).unwrap_or(1);
-          }
-        }
-
-        max_nested = max_nested.max(nested);
-      }
-
-      Some(outer + max_nested)
-    }
-    _ => Some(1),
-  }
-}
-
 /// Slots a struct-returning fn claims in its caller's frame.
 ///
 /// @note — `None` when `return_ty` isn't a struct, or when
@@ -770,7 +683,9 @@ fn struct_return_slots(
   let (tys, tt) = type_view?;
 
   match resolve_ty(tys, return_ty) {
-    Ty::Struct(_) | Ty::Enum(_) => flat_struct_slots_of(return_ty, tys, tt),
+    Ty::Struct(_) | Ty::Tuple(_) | Ty::Enum(_) => {
+      aggregate_words(return_ty, tys, tt)
+    }
     _ => None,
   }
 }

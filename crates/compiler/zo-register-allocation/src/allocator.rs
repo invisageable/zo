@@ -1,6 +1,6 @@
 use crate::{
   ALLOCATABLE_FP, ALLOCATABLE_GP, EmitTiming, FnKey, FunctionInfo, RegAlloc,
-  RegisterClass, SPAWN_ARGS_SLOTS, SpillKind, SpillOp, flat_struct_slots_of,
+  RegisterClass, SPAWN_ARGS_SLOTS, SpillKind, SpillOp, aggregate_words,
   lowers_to_runtime_call,
 };
 
@@ -865,7 +865,7 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
 
         // A struct element needs more scratch than the scalar
         // budget below. These are upper bounds —
-        // `flat_struct_slots_of` covers the live layout plus
+        // `aggregate_words` covers the live layout plus
         // the flatten save slots — so they never under-reserve
         // against codegen's `next_struct_slot` bumps in
         // `emit_vec_*`, which would corrupt the frame.
@@ -874,7 +874,7 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
 
           Some((
             struct_leaf_words(*elem, tys, tt),
-            flat_struct_slots_of(*elem, tys, tt).unwrap_or(1),
+            aggregate_words(*elem, tys, tt).unwrap_or(1),
           ))
         });
 
