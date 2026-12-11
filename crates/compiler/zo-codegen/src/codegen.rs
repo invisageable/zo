@@ -1,13 +1,36 @@
 use zo_codegen_arm::ARM64Gen;
 use zo_codegen_backend::{Artifact, Backend, LinkObject, Target, Webviewing};
 use zo_codegen_clif::CliftGen;
-use zo_codegen_web::WebGen;
+use zo_codegen_web::{WebError, WebGen};
 use zo_interner::{Interner, Symbol};
 use zo_module_resolver::{AbstractDef, AbstractImpl};
 use zo_sir::Sir;
 use zo_ty::{Ty, TyTable};
 
 use rustc_hash::FxHashMap;
+
+/// A program a back end cannot generate code for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodegenError {
+  /// The web target met a page it cannot render.
+  Web(WebError),
+}
+
+impl From<WebError> for CodegenError {
+  fn from(error: WebError) -> Self {
+    Self::Web(error)
+  }
+}
+
+impl std::fmt::Display for CodegenError {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::Web(error) => error.fmt(formatter),
+    }
+  }
+}
+
+impl std::error::Error for CodegenError {}
 
 /// Optional abstract-state slice plumbed through codegen
 /// for the dynamic-dispatch (`any <Abstract>`) pipeline.
@@ -153,20 +176,24 @@ impl Codegen {
     sir: &Sir,
     type_view: Option<(&[Ty], &TyTable)>,
     abstract_state: Option<AbstractState>,
-  ) -> LinkObject {
+  ) -> Result<LinkObject, CodegenError> {
     match self.make_backend(interner, type_view, abstract_state) {
       Concrete::Arm64(codegen) => {
         let (codegen, artifact) = self.generate_arm64(*codegen, sir, type_view);
 
-        LinkObject::Macho(Box::new(codegen.into_link_object(artifact)))
+        Ok(LinkObject::Macho(Box::new(
+          codegen.into_link_object(artifact),
+        )))
       }
       Concrete::Clift(mut codegen) => {
         let artifact = codegen.generate(sir);
 
-        LinkObject::Object(artifact.code)
+        Ok(LinkObject::Object(artifact.code))
       }
       Concrete::Web(mut codegen) => {
-        LinkObject::Web(codegen.generate(interner, sir))
+        let bundle = codegen.generate(interner, sir)?;
+
+        Ok(LinkObject::Web(bundle))
       }
     }
   }

@@ -221,6 +221,7 @@ impl ErrorAggregator {
         | ErrorKind::StatementInTemplate
         | ErrorKind::UnsupportedListItem
         | ErrorKind::PackDotAccess
+        | ErrorKind::TypeNestingTooDeep
         | ErrorKind::UninitializedVariable
         | ErrorKind::InvalidSelfReference
         | ErrorKind::InvalidTypeAnnotation => {

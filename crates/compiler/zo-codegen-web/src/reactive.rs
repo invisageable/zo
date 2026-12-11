@@ -18,6 +18,37 @@ use zo_ty::Mutability;
 use zo_ui_protocol::{Attr, EventKind, PropValue, UiCommand};
 use zo_value::FunctionKind;
 
+/// A list shape the web target cannot render yet.
+///
+/// The native targets render these through the runtime's row
+/// store. The web bundle has no runtime: each row is built by
+/// in-page JS, which knows a list of strings only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebError {
+  /// A list row shows a field of a struct item (`{item.label}`).
+  ListItemField,
+  /// A list row has an event handler of its own (`@click` inside
+  /// the row).
+  ListItemEvent,
+}
+
+impl std::fmt::Display for WebError {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    let shape = match self {
+      Self::ListItemField => "a list row that shows a field of a struct item",
+      Self::ListItemEvent => "a list row with an event handler of its own",
+    };
+
+    write!(
+      formatter,
+      "the web target cannot render {shape} yet: use a list of `str` \
+       with handlers outside the rows, or build for the native target",
+    )
+  }
+}
+
+impl std::error::Error for WebError {}
+
 /// Emits the in-page reactive runtime for a `#render` program.
 pub struct ReactiveJs<'a> {
   sir: &'a Sir,
@@ -37,11 +68,13 @@ impl<'a> ReactiveJs<'a> {
   /// Reactivity is fine-grained: a write to a state var fires only the
   /// DOM patch ops that var drives — text content, element attributes,
   /// computed text, and list re-renders.
+  ///
+  /// An error when a list has a shape in-page JS cannot render.
   pub fn emit(
     &self,
     bindings: &TemplateBindings,
     commands: &[UiCommand],
-  ) -> Option<String> {
+  ) -> Result<Option<String>, WebError> {
     let mut handlers: Vec<(String, String)> = Vec::new();
     let mut state_vars: Vec<Symbol> = Vec::new();
 
@@ -85,8 +118,15 @@ impl<'a> ReactiveJs<'a> {
       }
     }
 
+    // A page with no handler is static, and its lists are left
+    // out of the script. A row it cannot render is reported all
+    // the same: the page would show an empty list and say nothing.
+    for (_, binding) in &bindings.list {
+      self.list_item_expr(&binding.item_template)?;
+    }
+
     if handlers.is_empty() {
-      return None;
+      return Ok(None);
     }
 
     // Transpile every user function the handlers and reactive
@@ -104,7 +144,9 @@ impl<'a> ReactiveJs<'a> {
       }
     }
 
-    let functions = transpiler.emit_reachable(&roots)?;
+    let Some(functions) = transpiler.emit_reachable(&roots) else {
+      return Ok(None);
+    };
 
     // The compile-time binding graph: each reactive var → the DOM patch
     // ops its writes drive. Op encodings: `["t",cmd]` text content,
@@ -160,7 +202,7 @@ impl<'a> ReactiveJs<'a> {
       add_op(&mut ops, items_var, format!("[\"l\",{cmd_idx}]"));
       lists.push((
         *cmd_idx,
-        self.list_render(items_var, &binding.item_template),
+        self.list_render(items_var, &binding.item_template)?,
       ));
     }
 
@@ -175,7 +217,7 @@ impl<'a> ReactiveJs<'a> {
       .collect::<Vec<_>>()
       .join(",");
 
-    Some(format!(
+    Ok(Some(format!(
       "(function(){{\
        {functions}\
        var state={{{state_init}}};\
@@ -200,7 +242,7 @@ impl<'a> ReactiveJs<'a> {
        if(b&&handlers[b.dataset.id])handlers[b.dataset.id](e);}});\
        for(var s in binds)fire(s);\
        }})();"
-    ))
+    )))
   }
 
   /// `"var":initial, …` for the state object. A var in `array_vars`
@@ -231,18 +273,25 @@ impl<'a> ReactiveJs<'a> {
   /// A list slot's JS body: map the backing array to per-item HTML and
   /// join it. The placeholder element's `innerHTML` is set to the
   /// result on every `fire(items_var)`.
-  fn list_render(&self, items_var: Symbol, template: &[ListItemCmd]) -> String {
-    format!(
+  fn list_render(
+    &self,
+    items_var: Symbol,
+    template: &[ListItemCmd],
+  ) -> Result<String, WebError> {
+    Ok(format!(
       "return state[{}].map(function(t){{return {};}}).join(\"\");",
       js_str(self.interner.get(items_var)),
-      self.list_item_expr(template),
-    )
+      self.list_item_expr(template)?,
+    ))
   }
 
   /// The JS string expression that renders one list item. Static tags
   /// and literal text are baked in; `TextFromItem` becomes the
   /// HTML-escaped item value (`esc(t)`).
-  fn list_item_expr(&self, template: &[ListItemCmd]) -> String {
+  fn list_item_expr(
+    &self,
+    template: &[ListItemCmd],
+  ) -> Result<String, WebError> {
     let mut parts: Vec<String> = Vec::new();
     let mut open_tags: Vec<&str> = Vec::new();
 
@@ -273,23 +322,17 @@ impl<'a> ReactiveJs<'a> {
         // literal text is markup unless it is escaped here.
         ListItemCmd::Text(text) => parts.push(js_str(&escape_html(text))),
         ListItemCmd::TextFromItem => parts.push("esc(t)".to_string()),
-        // Struct-row field rendering is not wired on the web path
-        // yet — the executor never emits this until the egui path
-        // lands (PLAN_ZSX_LIST_ITEMS phase 1).
         ListItemCmd::TextFromItemField { .. } => {
-          todo!("web list-item struct-field rendering")
+          return Err(WebError::ListItemField);
         }
-        // Per-row events are not wired on the web path yet.
-        ListItemCmd::Event { .. } => {
-          todo!("web list-item per-row events")
-        }
+        ListItemCmd::Event { .. } => return Err(WebError::ListItemEvent),
       }
     }
 
     if parts.is_empty() {
-      "\"\"".to_string()
+      Ok("\"\"".to_string())
     } else {
-      parts.join("+")
+      Ok(parts.join("+"))
     }
   }
 
@@ -731,7 +774,7 @@ pub(crate) fn js_str(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-  use super::ReactiveJs;
+  use super::{ReactiveJs, WebError};
 
   use zo_interner::Interner;
   use zo_sir::{
@@ -838,6 +881,7 @@ mod tests {
 
     let js = ReactiveJs::new(&sir, &interner)
       .emit(&bindings, &commands)
+      .expect("the bindings render on the web")
       .expect("a click handler emits a runtime");
 
     assert!(js.contains("var state={\"count\":0}"), "{js}");
@@ -854,6 +898,32 @@ mod tests {
     assert!(js.contains("state[\"count\"]=v3;fire(\"count\");"), "{js}");
   }
 
+  /// A row that shows a struct field, or has its own handler, is
+  /// reported: the bundle has no code to render it.
+  #[test]
+  fn unsupported_list_rows_are_errors() {
+    let sir = Sir::new();
+    let interner = Interner::new();
+    let reactive = ReactiveJs::new(&sir, &interner);
+
+    let field = [ListItemCmd::TextFromItemField { field: 0 }];
+
+    assert_eq!(
+      reactive.list_item_expr(&field),
+      Err(WebError::ListItemField),
+    );
+
+    let event = [ListItemCmd::Event {
+      event_kind: EventKind::Click,
+      handler: "__closure_0".into(),
+    }];
+
+    assert_eq!(
+      reactive.list_item_expr(&event),
+      Err(WebError::ListItemEvent),
+    );
+  }
+
   #[test]
   fn list_item_literal_text_and_attributes_are_html_escaped() {
     let sir = Sir::new();
@@ -867,7 +937,9 @@ mod tests {
       ListItemCmd::Text("a < b & c".into()),
       ListItemCmd::EndElement,
     ];
-    let js = reactive.list_item_expr(&template);
+    let js = reactive
+      .list_item_expr(&template)
+      .expect("a row of static tags and text renders");
 
     assert!(js.contains("a &lt; b &amp; c"), "got: {js}");
     assert!(!js.contains("onclick=\\\"x"), "got: {js}");
@@ -941,6 +1013,7 @@ mod tests {
 
     let js = ReactiveJs::new(&sir, &interner)
       .emit(&bindings, &commands)
+      .expect("a list of strings renders on the web")
       .expect("a list program with a click handler emits a runtime");
 
     // The backing array seeds empty and drives a list re-render op.

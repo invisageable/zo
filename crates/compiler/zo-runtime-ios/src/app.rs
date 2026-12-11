@@ -49,12 +49,13 @@ use objc2_ui_kit::{
   UISceneSession, UIWindowScene, UIWindowSceneDelegate,
 };
 
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 #[cfg(target_os = "ios")]
 use std::ffi::c_float;
 use std::ffi::{c_char, c_int};
 use std::path::Path;
 use std::ptr::NonNull;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
 thread_local! {
@@ -111,8 +112,10 @@ struct TickClock {
 /// `ZoRuntimeContext` and consumed by the scene delegate.
 struct Runtime {
   /// Dispatches a handler name into its compiled zo closure, then
-  /// refreshes reactive bindings into `shared`.
-  registry: EventRegistry,
+  /// refreshes reactive bindings into `shared`. Shared so that a
+  /// dispatch runs with no borrow of the runtime: a handler may
+  /// call back into this module.
+  registry: Rc<EventRegistry>,
   /// The command buffer handlers mutate; reread after each tap to
   /// reconcile the view tree.
   shared: Arc<Mutex<Vec<UiCommand>>>,
@@ -272,6 +275,22 @@ impl PlacedView {
   }
 }
 
+/// Run `f` on the runtime, when it is installed and no caller up
+/// the stack is already using it. `None` otherwise.
+///
+/// Every caller is an Objective-C callback, where a panic aborts
+/// the app. UIKit can deliver one callback from inside another:
+/// the inner one then finds the runtime in use, and is dropped in
+/// place of a borrow that would panic.
+fn with_runtime<R>(f: impl FnOnce(&mut Runtime) -> R) -> Option<R> {
+  RUNTIME.with(|cell| {
+    let mut runtime: RefMut<'_, Option<Runtime>> =
+      cell.try_borrow_mut().ok()?;
+
+    runtime.as_mut().map(f)
+  })
+}
+
 /// Stash the reactive wiring for the scene delegate to consume.
 /// Called on the main thread before `UIApplicationMain` spins up the
 /// run loop.
@@ -282,7 +301,7 @@ pub(crate) fn install(
 ) {
   RUNTIME.with(|r| {
     *r.borrow_mut() = Some(Runtime {
-      registry,
+      registry: Rc::new(registry),
       shared,
       report,
       host: None,
@@ -706,17 +725,12 @@ impl SceneDelegate {
     kind: EventKind,
     payload: EventPayload,
   ) {
-    RUNTIME.with(|r| {
-      let mut runtime = r.borrow_mut();
-      let Some(runtime) = runtime.as_mut() else {
-        return;
-      };
-
-      // Resolve the handler under a short lock, then drop it
-      // before dispatching: the registry callback re-locks
-      // `shared` to refresh bindings, so holding it here would
-      // deadlock. Rebuild the event map per event (cheap, n tiny)
-      // exactly as the desktop runtime does per frame.
+    // Resolve the handler under a short lock, then drop it
+    // before dispatching: the registry callback re-locks
+    // `shared` to refresh bindings, so holding it here would
+    // deadlock. Rebuild the event map per event (cheap, n tiny)
+    // exactly as the desktop runtime does per frame.
+    let Some((registry, handler)) = with_runtime(|runtime| {
       let handler = {
         let cmds = runtime.shared.lock().unwrap();
 
@@ -725,15 +739,24 @@ impl SceneDelegate {
           .cloned()
       };
 
-      if let Some(handler) = handler {
-        // A per-row handler reads the firing row through
-        // `zo_event_row`. Unseeded, every row of a list acts on
-        // row -1.
-        set_event_row(event_row_of_widget(&widget_id));
+      (Rc::clone(&runtime.registry), handler)
+    }) else {
+      return;
+    };
 
-        runtime.registry.dispatch(&handler, &payload);
-      }
+    // The dispatch runs with the runtime released: compiled zo
+    // may reach back into it, and a second borrow would panic
+    // inside an Objective-C callback, which aborts the app.
+    if let Some(handler) = handler {
+      // A per-row handler reads the firing row through
+      // `zo_event_row`. Unseeded, every row of a list acts on
+      // row -1.
+      set_event_row(event_row_of_widget(&widget_id));
 
+      registry.dispatch(&handler, &payload);
+    }
+
+    with_runtime(|runtime| {
       // Radio group exclusivity: a tapped radio takes the filled
       // glyph and clears its same-`name` siblings immediately — a
       // plain `UIButton` does not self-toggle the way UISwitch /
@@ -757,43 +780,41 @@ impl SceneDelegate {
   /// serialize by construction.
   #[cfg(target_os = "ios")]
   fn dispatch_tick(&self, dt_ms: f64) {
-    RUNTIME.with(|r| {
-      let mut runtime = r.borrow_mut();
-      let Some(runtime) = runtime.as_mut() else {
-        return;
-      };
+    // Dispatch goes by the Event command's own handler name — a
+    // tick can sit on any element, interactive or not. Collect
+    // the names first: the registry callback re-locks `shared`
+    // to refresh bindings, so the lock cannot span a dispatch.
+    let Some((registry, handlers)) = with_runtime(|runtime| {
+      let cmds = runtime.shared.lock().unwrap();
 
-      // Dispatch goes by the Event command's own handler name — a
-      // tick can sit on any element, interactive or not. Collect
-      // the names first: the registry callback re-locks `shared`
-      // to refresh bindings, so the lock cannot span a dispatch.
-      let handlers: Vec<String> = {
-        let cmds = runtime.shared.lock().unwrap();
+      let handlers: Vec<String> = cmds
+        .iter()
+        .filter_map(|cmd| match cmd {
+          UiCommand::Event {
+            event_kind: EventKind::Tick,
+            handler,
+            ..
+          } => Some(handler.clone()),
+          _ => None,
+        })
+        .collect();
 
-        cmds
-          .iter()
-          .filter_map(|cmd| match cmd {
-            UiCommand::Event {
-              event_kind: EventKind::Tick,
-              handler,
-              ..
-            } => Some(handler.clone()),
-            _ => None,
-          })
-          .collect()
-      };
+      (Rc::clone(&runtime.registry), handlers)
+    }) else {
+      return;
+    };
 
-      let payload = EventPayload::with_value(format!("{dt_ms:.3}"));
+    let payload = EventPayload::with_value(format!("{dt_ms:.3}"));
 
-      // A tick belongs to no row. Left as it is, the row of the
-      // last tap would reach every tick handler.
-      set_event_row(-1);
+    // A tick belongs to no row. Left as it is, the row of the
+    // last tap would reach every tick handler.
+    set_event_row(-1);
 
-      for handler in &handlers {
-        runtime.registry.dispatch(handler, &payload);
-        self.reconcile_after_event(runtime);
-      }
-    });
+    for handler in &handlers {
+      registry.dispatch(handler, &payload);
+
+      with_runtime(|runtime| self.reconcile_after_event(runtime));
+    }
   }
 
   /// Patch the view tree against the refreshed command stream — the
@@ -2053,18 +2074,19 @@ fn attach_target(
 ) -> (Retained<UIView>, CGRect) {
   let frame = local_frame(parent, rects, rect);
 
-  match parent {
-    Some(p) => match &views[p] {
-      PlacedView::GlassBackdrop(panel) => (panel.content(), frame),
-      // Descendants of a scroll container mount INSIDE it so they
-      // ride its native offset.
-      PlacedView::Scroll(view) => (Retained::into_super(view.clone()), frame),
-      // Layout never nests a leaf under any other surface, so this
-      // would be a builder/runtime mismatch — fail loud rather than
-      // misplace against an offset frame.
-      _ => panic!("nesting parent {p} is not a glass/scroll container"),
-    },
-    None => (Retained::from(container), frame),
+  match parent.and_then(|p| views.get(p)) {
+    Some(PlacedView::GlassBackdrop(panel)) => (panel.content(), frame),
+    // Descendants of a scroll container mount INSIDE it so they
+    // ride its native offset.
+    Some(PlacedView::Scroll(view)) => {
+      (Retained::into_super(view.clone()), frame)
+    }
+    // Layout never nests a leaf under any other surface, so a
+    // parent of another kind is a mismatch between the builder
+    // and this runtime. This runs inside an Objective-C callback,
+    // where a panic aborts the app: the leaf goes on the root at
+    // its absolute rect, drawn in the right place and not nested.
+    Some(_) | None => (Retained::from(container), frame_of(rect)),
   }
 }
 
@@ -2094,17 +2116,13 @@ fn local_frame(
   rects: &[(usize, Rect)],
   rect: Rect,
 ) -> CGRect {
-  match parent {
-    Some(p) => {
-      let parent_rect = rects[p].1;
-
-      frame_of(Rect {
-        x: rect.x - parent_rect.x,
-        y: rect.y - parent_rect.y,
-        width: rect.width,
-        height: rect.height,
-      })
-    }
+  match parent.and_then(|p| rects.get(p)) {
+    Some(&(_, parent_rect)) => frame_of(Rect {
+      x: rect.x - parent_rect.x,
+      y: rect.y - parent_rect.y,
+      width: rect.width,
+      height: rect.height,
+    }),
     None => frame_of(rect),
   }
 }

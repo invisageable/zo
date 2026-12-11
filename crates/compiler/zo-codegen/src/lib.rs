@@ -1,3 +1,3 @@
 pub mod codegen;
 
-pub use codegen::AbstractState;
+pub use codegen::{AbstractState, CodegenError};

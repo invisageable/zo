@@ -12,6 +12,8 @@
 mod reactive;
 mod transpile;
 
+pub use reactive::WebError;
+
 use reactive::ReactiveJs;
 
 use zo_codegen_backend::WebBundle;
@@ -52,7 +54,13 @@ impl WebGen {
   /// [`WebBundle`] — `index.html` plus any referenced `assets/`. A
   /// split `app.js` / `styles.css` and CSS `background-image` assets
   /// follow.
-  pub fn generate(&mut self, interner: &Interner, sir: &Sir) -> WebBundle {
+  ///
+  /// An error when the page has a shape the bundle cannot render.
+  pub fn generate(
+    &mut self,
+    interner: &Interner,
+    sir: &Sir,
+  ) -> Result<WebBundle, WebError> {
     let mut commands = sir.ui_commands(interner);
     let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
 
@@ -64,15 +72,15 @@ impl WebGen {
     // Emit in-page reactivity (state + handlers + binding graph) for
     // the browser. `None` for a static page — no `window.ipc` host
     // bridge, since the bundle runs with no host.
-    let reactive =
-      ReactiveJs::new(sir, interner).emit(&sir.bindings(interner), &commands);
+    let reactive = ReactiveJs::new(sir, interner)
+      .emit(&sir.bindings(interner), &commands)?;
 
     let body = self.render_body_inner(&commands);
     let html = self.document(&body, reactive.as_deref());
 
     files.insert(0, (PathBuf::from("index.html"), html.into_bytes()));
 
-    WebBundle { files }
+    Ok(WebBundle { files })
   }
 
   /// Copy every `<img>` pointing at a local absolute file into the

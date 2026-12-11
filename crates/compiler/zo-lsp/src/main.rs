@@ -2,6 +2,9 @@ mod index;
 mod position;
 mod server;
 
+#[cfg(test)]
+mod tests;
+
 use server::ZoLanguageServer;
 
 use tower_lsp::{LspService, Server};

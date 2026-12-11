@@ -1,0 +1,10 @@
+load data::*;
+
+-- `data.zo` holds bytes that are not UTF-8, so it cannot be read
+-- as source. The build stops there: compiling an empty file in
+-- its place would report `data_value` as missing and hide why.
+fun main() {
+  showln(data_value());
+}
+
+-- EXPECTED ERROR: zo: cannot read

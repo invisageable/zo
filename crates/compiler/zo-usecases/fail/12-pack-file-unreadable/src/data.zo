@@ -1,0 +1,3 @@
+pub fun data_value() -> int {
+  ÿş 7
+}

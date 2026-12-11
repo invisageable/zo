@@ -1144,7 +1144,7 @@ impl Compiler {
     self.profiler.start_sub_phase(RESOLVER_PARSE_NAME);
 
     ctx.has_lib_zo = if let Some(lib_path) = Self::discover_lib(file_path) {
-      let lib_source = fs::read_to_string(&lib_path).unwrap_or_default();
+      let lib_source = read_source(&lib_path);
       let lib_tokenization =
         Tokenizer::new(&lib_source, &mut session.interner).tokenize();
       let lib_parsing = Parser::new(&lib_tokenization, &lib_source).parse();
@@ -1756,7 +1756,7 @@ impl Compiler {
           if pack.parsed.is_none() {
             self.profiler.start_sub_phase(RESOLVER_PARSE_NAME);
 
-            let source = fs::read_to_string(&pack.path).unwrap_or_default();
+            let source = read_source(&pack.path);
             let tokenization =
               Tokenizer::new(&source, &mut session.interner).tokenize();
             let parsing = Parser::new(&tokenization, &source).parse();
@@ -2458,12 +2458,14 @@ impl Compiler {
       }
     }
 
-    let link_obj = codegen.generate(
-      &lowering.session.interner,
-      &lowering.semantic.sir,
-      type_view,
-      make_abstract_state(),
-    );
+    let link_obj = codegen
+      .generate(
+        &lowering.session.interner,
+        &lowering.semantic.sir,
+        type_view,
+        make_abstract_state(),
+      )
+      .unwrap_or_else(|error| fail_codegen(&error));
 
     self.stats.numartifacts += 1;
     self.profiler.end_phase(CODEGEN_NAME);
@@ -2726,12 +2728,9 @@ impl Compiler {
         impls: semantic.abstract_impls.clone(),
       });
 
-      let link_obj = codegen.generate(
-        &session.interner,
-        &semantic.sir,
-        type_view,
-        abstract_state,
-      );
+      let link_obj = codegen
+        .generate(&session.interner, &semantic.sir, type_view, abstract_state)
+        .unwrap_or_else(|error| fail_codegen(&error));
 
       let runtime = match zo_linker::link(link_obj, output_path, target) {
         Ok(kind) => kind,
@@ -2932,8 +2931,7 @@ fn stage_runtime_artifacts(
   let deps_dir = output_dir.join("deps");
 
   if let Err(error) = std::fs::create_dir_all(&deps_dir) {
-    eprintln!("Failed to create deps dir {deps_dir:?}: {error}");
-    return;
+    fail_io("create", &deps_dir, &error);
   }
 
   // Copy the linker-chosen runtime flavor under the
@@ -3006,7 +3004,48 @@ fn bundle_ios(target: Target, output_path: &std::path::Path, sir: &Sir) {
 
   if let Err(error) = ios::bundle(&spec) {
     eprintln!("zo: iOS bundle failed: {error}");
+
+    std::process::exit(1);
   }
+}
+
+/// Stop the build on a program the back end cannot generate
+/// code for, saying which shape it met.
+fn fail_codegen(error: &zo_codegen::CodegenError) -> ! {
+  eprintln!("zo: {error}");
+
+  std::process::exit(1);
+}
+
+/// Stop the build on an I/O failure, saying what could not be
+/// done to which file and why.
+///
+/// Going on would build something else than what was asked for:
+/// an unreadable source compiled as an empty file, or a binary
+/// shipped without the library it loads.
+fn fail_io(action: &str, path: &Path, error: &std::io::Error) -> ! {
+  eprintln!("zo: cannot {action} {}: {error}", path.display());
+
+  std::process::exit(1);
+}
+
+/// The text of the source file at `path`.
+///
+/// An unreadable file is an error of the build, reported with the
+/// reason the system gives, and reads as an empty file so that
+/// the analysis goes on: the language server runs this path too
+/// and must outlive a file it cannot read.
+fn read_source(path: &Path) -> String {
+  fs::read_to_string(path).unwrap_or_else(|error| {
+    eprintln!("zo: cannot read {}: {error}", path.display());
+
+    report_error(Error::new(
+      ErrorKind::PackFileNotFound,
+      Span { start: 0, len: 0 },
+    ));
+
+    String::new()
+  })
 }
 
 /// Copy one runtime dylib next to a freshly-built user
@@ -3089,10 +3128,21 @@ fn stage_dylib_as(
       let tmp =
         output_dir.join(format!(".{}.{}.tmp", dest, std::process::id()));
 
-      if std::fs::copy(src, &tmp).is_ok() {
-        let _ = std::fs::rename(&tmp, &destination);
-      } else {
-        let _ = std::fs::remove_file(&tmp);
+      if let Err(error) = std::fs::copy(src, &tmp) {
+        // The copy may have left a partial file behind. Failing
+        // to remove it changes nothing: the build stops on the
+        // copy error either way.
+        if let Err(cleanup) = std::fs::remove_file(&tmp)
+          && cleanup.kind() != std::io::ErrorKind::NotFound
+        {
+          eprintln!("zo: cannot remove {}: {cleanup}", tmp.display());
+        }
+
+        fail_io("copy", src, &error);
+      }
+
+      if let Err(error) = std::fs::rename(&tmp, &destination) {
+        fail_io("stage", &destination, &error);
       }
 
       return;

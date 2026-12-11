@@ -8,7 +8,7 @@
 //! with owning the stack.
 
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -23,6 +23,14 @@ const TEXT: &str = "text/plain; charset=utf-8";
 
 /// The `404` response body.
 const NOT_FOUND: &[u8] = b"404 not found";
+
+/// The `414` response body.
+const TOO_LONG: &[u8] = b"414 request line too long";
+
+/// Most bytes read for a request line. A client that never sends
+/// a newline would otherwise have the server buffer whatever it
+/// sends, for as long as it sends.
+const MAX_REQUEST_LINE: u64 = 8 * 1024;
 
 /// Whether [`Server::serve`] opens the system browser on start.
 #[derive(Clone, Copy, Default)]
@@ -145,7 +153,16 @@ impl Server {
   ) -> io::Result<()> {
     let mut request_line = String::new();
 
-    reader.read_line(&mut request_line)?;
+    Read::take(&mut reader, MAX_REQUEST_LINE).read_line(&mut request_line)?;
+
+    // A line cut at the limit has no newline: its path is not
+    // the one the client asked for.
+    let is_cut = request_line.len() as u64 == MAX_REQUEST_LINE
+      && !request_line.ends_with('\n');
+
+    if is_cut {
+      return Self::reply(writer, 414, "URI Too Long", TEXT, TOO_LONG);
+    }
 
     // "GET /path HTTP/1.1" — the path is the second whitespace field.
     let request_path = request_line.split_whitespace().nth(1).unwrap_or("/");
@@ -309,6 +326,21 @@ mod tests {
       .expect("handle should not fail");
 
     String::from_utf8(response).expect("response is UTF-8 in these tests")
+  }
+
+  /// A client that sends bytes with no newline gets a `414` once
+  /// the limit is read, not a server that reads for ever.
+  #[test]
+  fn request_line_without_an_end_is_refused() {
+    let server = Server::new(&bundle());
+    let endless = std::io::BufReader::new(std::io::repeat(b'a'));
+    let mut response = Vec::new();
+
+    server
+      .handle(endless, &mut response)
+      .expect("handle should not fail");
+
+    assert!(response.starts_with(b"HTTP/1.1 414 URI Too Long"));
   }
 
   #[test]

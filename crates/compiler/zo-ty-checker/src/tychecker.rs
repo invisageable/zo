@@ -8,6 +8,11 @@ use zo_ty::{InferVarId, IntWidth, Ty, TyId, TyTable};
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
+/// Most levels a type may nest: an array of an array, a tuple in
+/// a tuple. Far past what a program writes, and far under what
+/// the checker's recursion can take.
+pub const MAX_TYPE_NESTING: u32 = 64;
+
 /// Type scheme for let-polymorphism (∀α. τ)
 /// Represents a polymorphic type with quantified type variables
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -56,6 +61,11 @@ pub struct TyChecker {
   /// Substitution environment (for W algorithm)
   /// Maps inference variable ID to resolved type
   substitutions: HashMap<InferVarId, TyId>,
+  /// Levels each type nests, as far as it has been asked. See
+  /// [`TyChecker::is_nested_too_deep`]. Rebuilt on demand, so it
+  /// stays out of the serialized checker.
+  #[serde(skip)]
+  nesting: HashMap<TyId, u32>,
   /// Undo log for `substitutions` — pairs each
   /// (var, previous_value) so `pop_scope` can roll back
   /// every binding added during the just-closed scope.
@@ -123,6 +133,7 @@ impl TyChecker {
       intern_map: HashMap::default(),
       ty_table: TyTable::new(),
       substitutions: HashMap::default(),
+      nesting: HashMap::default(),
       var_levels: HashMap::default(),
       current_level: 0,
       ty_env: HashMap::default(),
@@ -353,6 +364,91 @@ impl TyChecker {
   /// Get or create the error type (for error recovery)
   pub fn error_type(&mut self) -> TyId {
     self.intern_ty(Ty::Error)
+  }
+
+  /// Whether `ty` nests more than [`MAX_TYPE_NESTING`] levels: an
+  /// array of an array, a tuple in a tuple, a function type in a
+  /// parameter. `int` is no level and `[]int` is one. A struct or
+  /// an enum is no level whatever it holds: its fields are reached
+  /// by name, not walked here.
+  ///
+  /// The checker walks a type by recursion, one frame per level,
+  /// so the type of `[[[[…]]]]` nested without bound would
+  /// overflow the compiler's own stack. The depth of each type is
+  /// remembered: a tuple that holds one type twice would otherwise
+  /// be walked twice at every level.
+  pub fn is_nested_too_deep(&mut self, ty: TyId) -> bool {
+    self.nesting_of(ty) > MAX_TYPE_NESTING
+  }
+
+  /// Levels `ty` nests, counted up to one past the limit.
+  fn nesting_of(&mut self, ty: TyId) -> u32 {
+    if let Some(&known) = self.nesting.get(&ty) {
+      return known;
+    }
+
+    // The executor asks about each type as it builds it, inner
+    // types first, so a child's depth is already known and the
+    // recursion below is short. The cap ends it in any case.
+    let deepest_child = match self.kind_of(ty) {
+      Ty::Array(array) => self
+        .ty_table
+        .array(array)
+        .map(|array| array.elem_ty)
+        .map_or(0, |elem| self.nesting_of(elem)),
+      Ty::Ref(reference) => self
+        .ty_table
+        .reference(reference)
+        .map(|reference| reference.inner_ty)
+        .map_or(0, |inner| self.nesting_of(inner)),
+      Ty::Tuple(tuple) => {
+        let elems = self
+          .ty_table
+          .tuple(tuple)
+          .map(|tuple| self.ty_table.tuple_elems(tuple).to_vec())
+          .unwrap_or_default();
+
+        self.deepest_of(&elems)
+      }
+      Ty::Fun(fun) => {
+        let parts = self
+          .ty_table
+          .fun(&fun)
+          .map(|fun| {
+            let mut parts = self.ty_table.fun_params(fun).to_vec();
+
+            parts.push(fun.return_ty);
+            parts
+          })
+          .unwrap_or_default();
+
+        self.deepest_of(&parts)
+      }
+      // An unbound variable may yet become a deep type: its depth
+      // is not remembered. Any other type is a leaf.
+      _ => return 0,
+    };
+
+    let nesting = (deepest_child + 1).min(MAX_TYPE_NESTING + 1);
+
+    self.nesting.insert(ty, nesting);
+
+    nesting
+  }
+
+  /// The deepest nesting among `tys`, zero when there is none.
+  fn deepest_of(&mut self, tys: &[TyId]) -> u32 {
+    let mut deepest = 0;
+
+    for &ty in tys {
+      deepest = deepest.max(self.nesting_of(ty));
+
+      if deepest > MAX_TYPE_NESTING {
+        break;
+      }
+    }
+
+    deepest
   }
 
   /// Get or create the template type

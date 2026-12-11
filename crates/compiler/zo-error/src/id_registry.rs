@@ -194,6 +194,7 @@ const fn entry(kind: ErrorKind) -> (&'static str, u16) {
     ErrorKind::UnsupportedListItem => ("unsupported-list-item", 360),
     ErrorKind::MissingStructField => ("missing-struct-field", 361),
     ErrorKind::UnsupportedFieldDefault => ("unsupported-field-default", 362),
+    ErrorKind::TypeNestingTooDeep => ("type-nesting-too-deep", 363),
 
     // --- Constants & arithmetic (E0500 .. E0599) ---
     ErrorKind::DivisionByZero => ("division-by-zero", 500),

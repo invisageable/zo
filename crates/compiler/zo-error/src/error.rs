@@ -612,4 +612,9 @@ pub enum ErrorKind {
   /// dot member access does not apply — only the `::` path
   /// resolves a pack's items.
   PackDotAccess,
+  /// A type nested past the limit: `[][][]…int`, a tuple of a
+  /// tuple of a tuple, or the type of a literal nested that far.
+  /// The type checker walks a type by its nesting, so an unbounded
+  /// one would overflow the compiler's own stack.
+  TypeNestingTooDeep,
 }

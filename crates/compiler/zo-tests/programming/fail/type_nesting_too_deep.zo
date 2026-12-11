@@ -1,0 +1,24 @@
+-! # how to errors: type_nesting_too_deep.zo
+-!
+-! @cmd: `zo build type_nesting_too_deep.zo`
+-!
+-! A type nests at most 64 levels: an array of an array, a tuple
+-! in a tuple. The compiler walks a type level by level, so it
+-! refuses one deeper than that in place of running out of stack.
+
+fun main() {
+  imu deep: [][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][]int = [];
+
+  showln(1);
+}
+
+-- EXPECTED OUTPUT:
+-- [E0363] Error • Type nested too deep
+--     ╭─[ type_nesting_too_deep.zo:10:13 ]
+--     │
+--  10 │   imu deep: [][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][]int = [];
+--     │             ┬
+--     │             ╰── this type nests more than 64 levels deep
+--     │
+--     │ Help • Name the inner levels with a struct or a `type` alias, or flatten the data
+-- ────╯

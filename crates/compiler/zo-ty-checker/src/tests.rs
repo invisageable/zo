@@ -8,12 +8,53 @@
 mod common;
 mod errors;
 
-use crate::TyChecker;
+use crate::{MAX_TYPE_NESTING, TyChecker};
 
 use zo_interner::Interner;
 use zo_sir::{BinOp, UnOp};
 use zo_span::Span;
 use zo_ty::{IntWidth, Mutability, Ty};
+
+// ===== TYPE NESTING TESTS =====
+
+/// An array type is too deep one level past the limit, and not at
+/// the limit.
+#[test]
+fn test_array_nesting_is_bounded() {
+  let mut checker = TyChecker::new();
+  let mut ty = checker.int_type();
+
+  // `int` is no level, and each array adds one.
+  for _ in 0..MAX_TYPE_NESTING {
+    let array = checker.ty_table.intern_array(ty, None);
+
+    ty = checker.intern_ty(Ty::Array(array));
+  }
+
+  assert!(!checker.is_nested_too_deep(ty));
+
+  let array = checker.ty_table.intern_array(ty, None);
+  let deeper = checker.intern_ty(Ty::Array(array));
+
+  assert!(checker.is_nested_too_deep(deeper));
+}
+
+/// A tuple that holds one type twice, forty levels over, is a
+/// trillion leaves if each level is walked twice. The depth of a
+/// type is remembered, so the answer comes at once.
+#[test]
+fn test_shared_tuple_nesting_is_not_walked_twice() {
+  let mut checker = TyChecker::new();
+  let mut ty = checker.int_type();
+
+  for _ in 0..40 {
+    let tuple = checker.ty_table.intern_tuple(vec![ty, ty]);
+
+    ty = checker.intern_ty(Ty::Tuple(tuple));
+
+    assert!(!checker.is_nested_too_deep(ty));
+  }
+}
 
 // ===== LITERAL TYPING TESTS =====
 

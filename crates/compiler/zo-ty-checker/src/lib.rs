@@ -3,4 +3,4 @@ mod tychecker;
 #[cfg(test)]
 mod tests;
 
-pub use tychecker::{TyChecker, TyCheckerBaseline};
+pub use tychecker::{MAX_TYPE_NESTING, TyChecker, TyCheckerBaseline};

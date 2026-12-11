@@ -423,6 +423,7 @@ pub(crate) fn error_message(kind: ErrorKind) -> &'static str {
     }
     ErrorKind::UnsupportedListItem => "Unsupported list item",
     ErrorKind::PackDotAccess => "Pack item reached with `.` instead of `::`",
+    ErrorKind::TypeNestingTooDeep => "Type nested too deep",
     ErrorKind::UninitializedVariable => "Uninitialized variable",
     ErrorKind::InvalidSelfReference => "Invalid `self` reference",
     ErrorKind::InvalidTypeAnnotation => "Invalid type annotation",
@@ -634,6 +635,7 @@ fn error_label(kind: ErrorKind) -> &'static str {
     }
     ErrorKind::UnsupportedListItem => "this list item can't be rendered yet",
     ErrorKind::PackDotAccess => "a pack is not a value — use `::` here",
+    ErrorKind::TypeNestingTooDeep => "this type nests more than 64 levels deep",
     ErrorKind::UninitializedVariable => "used before initialization",
     ErrorKind::InvalidSelfReference => "`self` used outside of `apply` block",
     ErrorKind::InvalidTypeAnnotation => "invalid type here",
@@ -751,6 +753,10 @@ fn error_help(kind: ErrorKind) -> Option<&'static str> {
     ErrorKind::PackDotAccess => {
       Some("Reach a pack's items with the `::` path, e.g. `pack::item()`")
     }
+    ErrorKind::TypeNestingTooDeep => Some(
+      "Name the inner levels with a struct or a `type` alias, or \
+       flatten the data",
+    ),
     ErrorKind::EventOnComponent => Some(
       "Declare a function parameter on the component (e.g. `on_click: \
        Fn() -> unit`), wire it inside the body with \

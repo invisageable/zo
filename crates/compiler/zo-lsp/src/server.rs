@@ -16,7 +16,7 @@ use tower_lsp::lsp_types::{
 use tower_lsp::{Client, LanguageServer};
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub struct ZoLanguageServer {
   client: Client,
@@ -29,6 +29,18 @@ impl ZoLanguageServer {
       client,
       index: Mutex::new(SymbolIndex::new()),
     }
+  }
+
+  /// The index, whatever happened to the last request that held
+  /// it.
+  ///
+  /// A request that panics while it holds the lock poisons it. The
+  /// index is rebuilt per file on each change, so what it holds is
+  /// still usable: giving up on a poisoned lock would stop every
+  /// later update, and the editor would work from a stale file
+  /// until the server is restarted.
+  fn lock_index(&self) -> MutexGuard<'_, SymbolIndex> {
+    self.index.lock().unwrap_or_else(PoisonError::into_inner)
   }
 
   /// Find the smallest span in the tree containing `offset`.
@@ -94,9 +106,7 @@ impl LanguageServer for ZoLanguageServer {
       .to_file_path()
       .unwrap_or_else(|_| PathBuf::from(uri.path()));
 
-    if let Ok(mut idx) = self.index.lock() {
-      idx.update(&uri, &source, &path);
-    }
+    self.lock_index().update(&uri, &source, &path);
   }
 
   async fn did_change(&self, params: DidChangeTextDocumentParams) {
@@ -110,9 +120,7 @@ impl LanguageServer for ZoLanguageServer {
       .to_file_path()
       .unwrap_or_else(|_| PathBuf::from(uri.path()));
 
-    if let Ok(mut idx) = self.index.lock() {
-      idx.update(&uri, &change.text, &path);
-    }
+    self.lock_index().update(&uri, &change.text, &path);
   }
 
   async fn goto_definition(
@@ -122,16 +130,13 @@ impl LanguageServer for ZoLanguageServer {
     let uri = params.text_document_position_params.text_document.uri;
     let pos = params.text_document_position_params.position;
 
-    let idx = match self.index.lock() {
-      Ok(g) => g,
-      Err(_) => return Ok(None),
-    };
+    let idx = self.lock_index();
 
     let Some(state) = idx.get(&uri) else {
       return Ok(None);
     };
 
-    let offset = state.line_index.offset(pos.line, pos.character);
+    let offset = state.line_index.offset(pos);
 
     let Some(node_idx) = Self::find_node_at_offset(state, offset) else {
       return Ok(None);

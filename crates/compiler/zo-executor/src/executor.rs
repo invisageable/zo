@@ -22,7 +22,7 @@ use zo_template_optimizer::TemplateOptimizer;
 use zo_token::{Base, InterpSegment, LiteralStore, Token};
 use zo_tree::{NodeHeader, NodeValue, Tree};
 use zo_ty::{Annotation, FloatWidth, IntWidth, Mutability, SelfKind, Ty, TyId};
-use zo_ty_checker::TyChecker;
+use zo_ty_checker::{MAX_TYPE_NESTING, TyChecker};
 use zo_ui_protocol::{
   Attr, ElementTag, EventKind, PropValue, StyleScope, UiCommand,
 };
@@ -750,6 +750,11 @@ pub struct Executor<'a> {
   /// Active type parameters: `$T → TyId`. Set during
   /// generic function definition, cleared after.
   type_params: Vec<(Symbol, TyId)>,
+  /// Levels of tuple and function types the type being read is
+  /// nested in. Each level is one call of the resolver, so the
+  /// count is what keeps a type nested without bound from
+  /// overflowing the stack.
+  type_syntax_depth: u32,
   /// Generic constraints: `$T: Eq` maps the type param name
   /// to the abstract name(s). Verified at call site by
   /// `register_mono_instantiation`. The `Vec` shape supports
@@ -1197,6 +1202,7 @@ impl<'a> Executor<'a> {
       global_constants: Vec::new(),
       pack_constants: HashMap::default(),
       type_params: Vec::new(),
+      type_syntax_depth: 0,
       type_constraints: HashMap::default(),
       implicit_param_counter: 0,
       generic_aliases: HashMap::default(),
@@ -3911,6 +3917,7 @@ impl<'a> Executor<'a> {
             // Build tuple type.
             let tuple_ty_id = self.ty_checker.ty_table.intern_tuple(elem_tys);
             let ty_id = self.ty_checker.intern_ty(Ty::Tuple(tuple_ty_id));
+            let ty_id = self.bounded_ty(ty_id, idx);
             let dst = ValueId(self.sir.next_value_id);
 
             self.sir.next_value_id += 1;
@@ -5801,6 +5808,7 @@ impl<'a> Executor<'a> {
               .intern_array(elem_ty, Some(final_count as u32));
 
             let arr_ty = self.ty_checker.intern_ty(Ty::Array(arr_ty_id));
+            let arr_ty = self.bounded_ty(arr_ty, idx);
 
             let dst = ValueId(self.sir.next_value_id);
             self.sir.next_value_id += 1;
@@ -7960,6 +7968,13 @@ impl<'a> Executor<'a> {
     let base_ty = self.resolve_type_token(j);
     j += step;
 
+    // Checked before the loop below builds one type per level.
+    if dims.len() > MAX_TYPE_NESTING as usize {
+      self.report_type_nesting(start);
+
+      return Some((self.ty_checker.error_type(), j));
+    }
+
     // Build from inside out:
     // [2][3]int → [3]int → [2][3]int.
     let mut ty = base_ty;
@@ -7969,7 +7984,8 @@ impl<'a> Executor<'a> {
       ty = self.ty_checker.intern_ty(Ty::Array(aid));
     }
 
-    Some((ty, j))
+    // The element may be deep itself: a tuple of arrays of tuples.
+    Some((self.bounded_ty(ty, start), j))
   }
 
   /// Resolves a type token at `idx` to a [`TyId`].
@@ -8108,6 +8124,28 @@ impl<'a> Executor<'a> {
       *idx = gt_idx;
     } else {
       *idx = arg_idx;
+    }
+  }
+
+  /// The type `ty` written or built at node `idx`, or the error
+  /// type, with a report, when it nests past the limit. A type
+  /// built on an error type starts counting again, so a literal
+  /// nested without bound never builds a type that deep.
+  fn bounded_ty(&mut self, ty: TyId, idx: usize) -> TyId {
+    if !self.ty_checker.is_nested_too_deep(ty) {
+      return ty;
+    }
+
+    self.report_type_nesting(idx);
+    self.ty_checker.error_type()
+  }
+
+  /// Report the type at node `idx` as nested too deep. The
+  /// prescan reads every declaration once before the main pass
+  /// reads it again: only the main pass reports.
+  fn report_type_nesting(&mut self, idx: usize) {
+    if !self.prescan_only {
+      self.report(ErrorKind::TypeNestingTooDeep, self.tree.spans[idx]);
     }
   }
 
@@ -8411,6 +8449,59 @@ impl<'a> Executor<'a> {
   /// Returns `(TyId, skip_to)` where skip_to is the index
   /// past the last consumed node.
   fn resolve_fn_type(&mut self, idx: usize) -> (TyId, usize) {
+    self.resolve_nested_type(idx, Self::resolve_fn_type_levels)
+  }
+
+  /// Read the tuple or function type at `idx` with `resolve`, one
+  /// level deeper than the type it sits in. Past the limit the
+  /// type is reported and skipped whole, without another call.
+  fn resolve_nested_type(
+    &mut self,
+    idx: usize,
+    resolve: fn(&mut Self, usize) -> (TyId, usize),
+  ) -> (TyId, usize) {
+    if self.type_syntax_depth >= MAX_TYPE_NESTING {
+      self.report_type_nesting(idx);
+
+      return (self.ty_checker.error_type(), self.skip_parenthesized(idx));
+    }
+
+    self.type_syntax_depth += 1;
+
+    let (ty, next) = resolve(self, idx);
+
+    self.type_syntax_depth -= 1;
+
+    // The counter bounds the calls. The type may still be deeper
+    // than they are: each level can hold a run of arrays.
+    (self.bounded_ty(ty, idx), next)
+  }
+
+  /// Index of the node after the parenthesized group that opens at
+  /// or after `idx`, or the end of the tree when it never closes.
+  fn skip_parenthesized(&self, idx: usize) -> usize {
+    let mut depth = 0u32;
+
+    for (at, node) in self.tree.nodes.iter().enumerate().skip(idx) {
+      match node.token {
+        Token::LParen => depth += 1,
+        Token::RParen => {
+          depth = depth.saturating_sub(1);
+
+          if depth == 0 {
+            return at + 1;
+          }
+        }
+        _ => {}
+      }
+    }
+
+    self.tree.nodes.len()
+  }
+
+  /// The levels of [`Self::resolve_fn_type`]: the function type
+  /// at `idx` and the types nested in it.
+  fn resolve_fn_type_levels(&mut self, idx: usize) -> (TyId, usize) {
     let len = self.tree.nodes.len();
     let mut j = idx + 1;
     let mut param_tys = Vec::new();
@@ -8520,6 +8611,12 @@ impl<'a> Executor<'a> {
   /// Scans forward from `(` to consume the full pattern.
   /// Returns `(TyId, skip_to)`.
   fn resolve_tuple_type(&mut self, idx: usize) -> (TyId, usize) {
+    self.resolve_nested_type(idx, Self::resolve_tuple_type_levels)
+  }
+
+  /// The levels of [`Self::resolve_tuple_type`]: the tuple type
+  /// at `idx` and the types nested in it.
+  fn resolve_tuple_type_levels(&mut self, idx: usize) -> (TyId, usize) {
     let len = self.tree.nodes.len();
     let mut j = idx + 1; // Skip (
     let mut elem_tys = Vec::new();
