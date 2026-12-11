@@ -1,0 +1,118 @@
+-- tests-run-pass: every element of a `[]T` owns its value. A literal
+-- and a push box each struct, tuple or fixed array they are given,
+-- so an index store that copies into an element leaves the variable
+-- the element was built from as it was.
+-- @cmd — zo run array_dynamic_elements_owned.zo
+
+struct P { x: int, y: int }
+
+fun set(mut xs: []P, i: int, v: P) {
+  xs[i] = v;
+}
+
+fun make() -> []P {
+  imu made: []P = [P { x = 5, y = 6 }, P { x = 7, y = 8 }];
+
+  return made;
+}
+
+fun pair<$T>(a: $T, b: $T) -> []$T {
+  imu out: []$T = [a, b];
+
+  return out;
+}
+
+-- Overwrites the stack the calls before it used.
+fun noise() -> int {
+  mut junk: [8]int = [91, 92, 93, 94, 95, 96, 97, 98];
+  mut sum: int = 0;
+
+  for v := junk {
+    sum += v;
+  }
+
+  return sum;
+}
+
+fun main() {
+  imu zero: P = P { x = 0, y = 0 };
+  mut src: [3]P = [P { x = 1, y = 1 }, P { x = 2, y = 2 }, P { x = 3, y = 3 }];
+  mut filled: []P = [zero, zero, zero];
+
+  for k := 0..3 {
+    imu q: P = src[k];
+
+    filled[k] = q;
+  }
+
+  showln(filled[0].x);
+  showln(filled[1].x);
+  showln(filled[2].x);
+  showln(zero.x);
+
+  mut view: []P = [src[0], src[1]];
+  imu nine: P = P { x = 9, y = 9 };
+
+  view[0] = nine;
+  showln(src[0].x);
+
+  set(view, 1, nine);
+  showln(src[1].x);
+  showln(view[1].x);
+
+  -- A fixed array pushed in a loop is boxed on each turn.
+  mut rows: [][3]int = [];
+
+  for k := 0..3 {
+    rows.push([k, k + 1, k + 2]);
+  }
+
+  showln(rows[0][0]);
+  showln(rows[1][1]);
+  showln(rows[2][2]);
+
+  imu row: [3]int = [1, 2, 3];
+  imu other: [3]int = [7, 8, 9];
+
+  rows.push(row);
+  rows[3] = other;
+  showln(row[0]);
+  showln(rows[3][0]);
+
+  -- An array returned from a call keeps its elements on the heap.
+  imu made: []P = make();
+  imu again: []P = make();
+
+  showln(noise());
+  showln(made[0].x);
+  showln(made[1].y);
+  showln(again[1].x);
+
+  -- A literal in a generic function boxes its elements too.
+  imu kept: P = P { x = 1, y = 1 };
+  mut generic: []P = pair(kept, nine);
+
+  generic[0] = nine;
+  showln(kept.x);
+  showln(generic[0].x);
+}
+
+-- EXPECTED OUTPUT:
+-- 1
+-- 2
+-- 3
+-- 0
+-- 1
+-- 2
+-- 9
+-- 0
+-- 2
+-- 4
+-- 1
+-- 7
+-- 756
+-- 5
+-- 8
+-- 7
+-- 1
+-- 9

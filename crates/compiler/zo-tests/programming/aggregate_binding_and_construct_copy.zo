@@ -1,0 +1,98 @@
+-- tests-run-pass: a struct, tuple or fixed array is a value. Binding
+-- it to a name, or putting it in a struct, a tuple, an array or an
+-- enum, copies it: a later write to the original does not show in
+-- the copy, and a write to the copy does not show in the original.
+-- @cmd — zo run aggregate_binding_and_construct_copy.zo
+
+struct P { x: int, y: int }
+struct Outer { tag: int, inner: P }
+struct Row { id: int, cells: [3]int }
+struct Board { tag: int, row: Row }
+
+enum Opt {
+  None,
+  Some(P),
+}
+
+fun row(k: int) -> Row {
+  Row { id = k, cells = [k + 1, k + 2, k + 3] }
+}
+
+fun main() {
+  mut a: P = P { x = 1, y = 2 };
+  mut b: P = a;
+
+  b.x = 9;
+  showln(a.x);
+
+  imu c: P = a;
+
+  a.y = 7;
+  showln(c.y);
+
+  mut i: P = P { x = 3, y = 4 };
+  imu o: Outer = Outer { tag = 1, inner = i };
+
+  i.x = 5;
+  showln(o.inner.x);
+
+  imu t: (P, P) = (i, i);
+
+  i.y = 6;
+  showln(t.1.y);
+
+  mut arr: [2]P = [i, i];
+
+  arr[0].x = 8;
+  showln(arr[1].x);
+  showln(i.x);
+
+  imu e: Opt = Opt::Some(i);
+
+  i.x = 11;
+
+  match e {
+    Opt::Some(p) => showln(p.x),
+    Opt::None => showln(0),
+  }
+
+  mut d: P = P { x = 20, y = 21 };
+
+  d = a;
+  d.x = 30;
+  showln(a.x);
+
+  -- A construct that reads its own previous value: both operands
+  -- are read before either block is written.
+  mut pair: (P, P) = (P { x = 1, y = 2 }, P { x = 3, y = 4 });
+
+  for k := 0..3 {
+    pair = (pair.1, pair.0);
+  }
+
+  showln(pair.0.x);
+  showln(pair.1.x);
+
+  -- A field store copies into the struct's own array, not into the
+  -- array the struct was built from.
+  imu small: [3]int = [1, 2, 3];
+  mut board: Board = Board { tag = 1, row = Row { id = 7, cells = small } };
+
+  board.row = row(40);
+  showln(small[0]);
+  showln(board.row.cells[0]);
+}
+
+-- EXPECTED OUTPUT:
+-- 1
+-- 2
+-- 3
+-- 4
+-- 5
+-- 5
+-- 5
+-- 1
+-- 3
+-- 1
+-- 1
+-- 41

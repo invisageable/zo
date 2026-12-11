@@ -18,9 +18,12 @@ use zo_emitter_arm::{
 };
 use zo_interner::{DenseMap, Interner, Sentinel, Symbol};
 use zo_module_resolver::{AbstractDef, AbstractImpl};
+use zo_register_allocation::copies::{
+  OperandCopy, PUSH_OPERAND, STORE_OPERAND,
+};
 use zo_register_allocation::layout::{
   AggregateLayout, CopyStep, EnumReturnLayout, aggregate_layout,
-  block_word_tys, enum_construct_words,
+  block_word_tys, enum_construct_words, is_block_ty,
 };
 use zo_register_allocation::{
   AllocInput, EmitTiming, EnumPayloadFields, FnKey, IO_RESULT_FRAME_SLOTS,
@@ -243,14 +246,45 @@ const BYTE_BITS: u8 = 8;
 /// `TyChecker` id of `u64`.
 const U64_TYPE_ID: u32 = 14;
 
-/// Where the address of a struct value is when it is stored.
+/// Where an aggregate value is when it is copied or stored.
 #[derive(Clone, Copy)]
 enum StructSource {
-  /// In a register.
+  /// Its address is in a register.
   Register(Register),
-  /// At this offset of the frame, where a value with no register
-  /// is kept: a call result or a literal.
+  /// Its block is at this offset of the frame, where a value with
+  /// no register is kept: a call result or a literal.
   Frame(u32),
+  /// Its address is in the frame word at this offset: the value
+  /// had no register left at the instruction that reads it.
+  Spilled(u32),
+}
+
+/// One operand of a construct: its value, and the frame offset of
+/// its copy when the construct owns one.
+#[derive(Clone, Copy)]
+struct ConstructOperand {
+  /// The operand.
+  value: ValueId,
+  /// Offset of the block the operand was copied into.
+  copy: Option<u32>,
+}
+
+/// A block of plain words copied into the frame.
+#[derive(Clone, Copy)]
+struct FrameRun {
+  /// Frame offset of the first word written.
+  destination: u32,
+  /// Number of words in the block.
+  words: u32,
+}
+
+/// The block of the operand at `position`, among the copies a
+/// construct made of its operands.
+fn copy_of(copies: &[(u32, u32)], position: usize) -> Option<u32> {
+  copies
+    .iter()
+    .find(|(copied, _)| *copied as usize == position)
+    .map(|&(_, block)| block)
 }
 
 /// An aggregate value about to be copied: the register that holds
@@ -298,10 +332,40 @@ struct FieldRun<'a> {
   words: u32,
 }
 
-/// Registers a field store borrows for a [`WordRun`]. It needs
-/// two, and two of these four are never the struct or the value
-/// the store already reads.
-const FIELD_STORE_RUN_REGISTERS: [Register; 4] = [X9, X10, X11, X12];
+/// Registers a copy borrows for a [`WordRun`]. It needs two, and
+/// a store into an array element already reads three: the array,
+/// the index and the value. Two of these five are always free.
+const FIELD_STORE_RUN_REGISTERS: [Register; 5] = [X9, X10, X11, X12, X13];
+
+/// The word that holds the address of the block a store copies
+/// into.
+#[derive(Clone, Copy)]
+enum BlockSlot {
+  /// Field `index` of the struct whose address is in `base`.
+  Field {
+    /// Register holding the address of the struct.
+    base: Register,
+    /// Position of the field.
+    index: u32,
+  },
+  /// Element `index` of the array whose address is in `array`.
+  Element {
+    /// Register holding the address of the array.
+    array: Register,
+    /// Register holding the position of the element.
+    index: Register,
+  },
+}
+
+impl BlockSlot {
+  /// Whether the slot reads `register` to find its word.
+  fn reads(self, register: Register) -> bool {
+    match self {
+      Self::Field { base, .. } => base == register,
+      Self::Element { array, index } => array == register || index == register,
+    }
+  }
+}
 
 /// An integer type narrower than a 64-bit register. A value of
 /// such a type lives in a full register, extended by its own
@@ -4373,6 +4437,10 @@ impl<'a> ARM64Gen<'a> {
       "the executor rejects a spawn with more than {SPAWN_ARGS_SLOTS} arguments"
     );
 
+    // An argument with blocks under it is laid out in the frame
+    // while its register still holds it.
+    let laid_out = self.emit_operand_copies(args, all_insns);
+
     let block = self.struct_base + self.next_struct_slot;
 
     self.next_struct_slot += SPAWN_ARGS_SLOTS * STACK_SLOT_SIZE;
@@ -4390,6 +4458,21 @@ impl<'a> ARM64Gen<'a> {
         self.emit_str_sp(X16, slot);
       } else if let Some(reg) = self.alloc_reg(*arg) {
         self.emit_str_sp(reg, slot);
+      }
+    }
+
+    // A struct, tuple or fixed-array argument is the address of a
+    // block in this frame, which a loop writes again on its next
+    // turn and which is gone when this function returns. The task
+    // may run after either, so it gets a copy on the heap. Every
+    // argument is in its slot by now, so the calls below disturb
+    // none of them.
+    for position in 0..args.len() {
+      let slot = block + position as u32 * STACK_SLOT_SIZE;
+      let flat = StructSource::Spilled(slot);
+
+      if self.emit_operand_box(position, &laid_out, flat) {
+        self.emit_str_sp(X0, slot);
       }
     }
 
@@ -5939,7 +6022,11 @@ impl<'a> ARM64Gen<'a> {
                 self.emit_enum_deep_copy_after_call(&layout, dst_base);
               } else {
                 if self.struct_words(ret_ty).is_some() {
-                  self.emit_aggregate_copy_to_frame(X0, ret_ty, dst_base);
+                  self.emit_aggregate_copy_to_frame(
+                    StructSource::Register(X0),
+                    ret_ty,
+                    dst_base,
+                  );
                 } else {
                   // Without type tables the callee's type is
                   // unknown and `deep_slots` is its field count:
@@ -6345,6 +6432,26 @@ impl<'a> ARM64Gen<'a> {
           return;
         }
 
+        // A value that has another owner is copied, and the name
+        // is bound to the copy.
+        let copied =
+          self.emit_operand_copies(std::slice::from_ref(value), all_insns);
+
+        if let Some(block) = copy_of(&copied, STORE_OPERAND as usize) {
+          if let Some(dst) = self.promotion.reg_of(*name) {
+            self.emit_add_sp_offset(dst, block);
+
+            return;
+          }
+
+          let offset = self.mutable_slot_of(name.as_u32());
+
+          self.emit_add_sp_offset(X16, block);
+          self.emit_str_sp(X16, offset);
+
+          return;
+        }
+
         // Register promotion: the local lives in a dedicated
         // callee-saved register, so the write is a register
         // move with no memory store and no slot minting. The
@@ -6408,8 +6515,9 @@ impl<'a> ARM64Gen<'a> {
 
               self.array_var_blocks.insert(slot_key, off);
               // Reserve the block's full footprint so a later
-              // scalar Store doesn't land inside it.
-              self.next_mut_slot += 2 + n;
+              // scalar Store doesn't land inside it: the array's
+              // own words, then the blocks of its elements.
+              self.next_mut_slot += self.array_variable_words(*ty_id, n);
 
               off
             };
@@ -6419,57 +6527,20 @@ impl<'a> ARM64Gen<'a> {
             None => return,
           };
 
-          // Word-by-word memcpy. N is bounded by what the
-          // type literal carried, so the unrolled loop stays
-          // tight for typical sizes.
-          for i in 0..(2 + n) {
-            self.emit_ldr_at(X16, src_reg, i * STACK_SLOT_SIZE);
-            self.emit_str_sp(X16, block_off + i * STACK_SLOT_SIZE);
-          }
+          // The layout brings the block of every element along,
+          // so the variable shares nothing with the value.
+          self.emit_aggregate_copy_to_frame(
+            StructSource::Register(src_reg),
+            *ty_id,
+            block_off,
+          );
 
           return;
         }
 
         // Scalar (or `[]T` heap-pointer) path: STR the value
-        // to a single 8-byte slot. Allocate on first Store,
-        // reuse after.
-        //
-        // For `mut` parameters, alias the mutable slot to
-        // the param's spill slot — Loads still come through
-        // `LoadSource::Param(idx)` from that same offset,
-        // so reads see the latest write. Without this,
-        // `Store` would mint a fresh slot via `next_mut_slot`
-        // and writes would never reach the location reads
-        // come from, so a `while n > 1 { n = n / 2; }` loop
-        // over a `mut n: int` arg would read the original
-        // arg register every iteration and never terminate.
-        let offset = if let Some(&off) = self.mutable_slots.get(&slot_key) {
-          off
-        } else if let Some(&(param_off, _)) =
-          self.param_sym_slots.get(&slot_key)
-        {
-          self.mutable_slots.insert(slot_key, param_off);
-
-          param_off
-        } else {
-          let base = self
-            .current_fn_start
-            .and_then(|s| {
-              self
-                .reg_alloc
-                .as_ref()
-                .and_then(|a| a.function_info.get(&s))
-            })
-            .map(|info| info.spill_size)
-            .unwrap_or(0);
-
-          let off = base + self.next_mut_slot * STACK_SLOT_SIZE;
-
-          self.mutable_slots.insert(slot_key, off);
-          self.next_mut_slot += 1;
-
-          off
-        };
+        // to a single 8-byte slot.
+        let offset = self.mutable_slot_of(slot_key);
 
         if let Some(src_reg) = self.alloc_reg(*value) {
           self.emit_str_sp(src_reg, offset);
@@ -6592,6 +6663,7 @@ impl<'a> ARM64Gen<'a> {
           .get(&ty_id.0)
           .is_some_and(|m| m.size.is_some())
         {
+          let copied = self.emit_operand_copies(elements, all_insns);
           let base = self.struct_base + self.next_struct_slot;
 
           self.emitter.emit_mov_imm(X16, n as u16);
@@ -6602,7 +6674,12 @@ impl<'a> ARM64Gen<'a> {
             let off =
               base + ARRAY_HEADER_SIZE as u32 + i as u32 * STACK_SLOT_SIZE;
 
-            self.emit_array_element_store_sp(*elem, all_insns, off);
+            let operand = ConstructOperand {
+              value: *elem,
+              copy: copy_of(&copied, i),
+            };
+
+            self.emit_construct_operand_store(operand, all_insns, off);
           }
 
           if let Some(dst) = self.reg_for_insn(idx) {
@@ -6613,6 +6690,10 @@ impl<'a> ARM64Gen<'a> {
 
           return;
         }
+
+        // An element with blocks under it is laid out in the
+        // frame while its register still holds it.
+        let laid_out = self.emit_operand_copies(elements, all_insns);
 
         // Empty arrays over-provision (cap = 1024) so the
         // first 1024 pushes don't pay realloc. Non-empty
@@ -6692,7 +6773,38 @@ impl<'a> ARM64Gen<'a> {
           }
         }
 
-        if window > 0 {
+        // The buffer outlives this frame and the turn of a loop,
+        // so each struct, tuple or fixed-array element gets a box
+        // of its own. Every element is in the buffer by now, and
+        // each is read back from there: the calls below disturb
+        // no register that still matters.
+        let mut boxed_any = false;
+
+        for position in 0..elements.len() {
+          let element = WordAddress {
+            base: X16,
+            offset: ARRAY_HEADER_SIZE as u32
+              + position as u32 * STACK_SLOT_SIZE,
+          };
+
+          if self.operand_copy(position as u32).is_none() {
+            continue;
+          }
+
+          self.emit_ldr_sp(X16, base);
+          self.emit_ldr_at(X0, X16, element.offset);
+
+          let flat = StructSource::Register(X0);
+
+          if self.emit_operand_box(position, &laid_out, flat) {
+            self.emit_ldr_sp(X16, base);
+            self.emit_str_at(X0, element, X17);
+
+            boxed_any = true;
+          }
+        }
+
+        if window > 0 || boxed_any {
           self.emit_ldr_sp(r_buf, base);
         }
 
@@ -6807,6 +6919,29 @@ impl<'a> ARM64Gen<'a> {
         let arr_reg = self.alloc_reg(*array).unwrap_or(X0);
         let idx_reg = self.alloc_reg(*index).unwrap_or(X1);
 
+        // An element that is a struct, a tuple or a fixed array
+        // owns its block: the value is copied into it. Storing
+        // the address would leave the element in a frame block
+        // that the next turn of a loop writes again.
+        let value_ty = self.type_of(*value).unwrap_or(*ty_id);
+
+        if self.is_block(value_ty)
+          && let Some(source_reg) = self.alloc_reg(*value)
+        {
+          self.emit_block_store(
+            BlockSlot::Element {
+              array: arr_reg,
+              index: idx_reg,
+            },
+            AggregateSource {
+              reg: source_reg,
+              ty_id: value_ty,
+            },
+          );
+
+          return;
+        }
+
         // Compute element address.
         self.emitter.emit_lsl(X16, idx_reg, ARRAY_ELEMENT_SHIFT);
         self.emitter.emit_add(X16, arr_reg, X16);
@@ -6890,6 +7025,13 @@ impl<'a> ARM64Gen<'a> {
           return;
         }
 
+        // A value with blocks under it is laid out in the frame
+        // first, so the box below takes it as one run of bytes.
+        // The copy uses the push scratch and X16 / X17, so it
+        // comes before the push puts anything in them.
+        let laid_out =
+          self.emit_operand_copies(std::slice::from_ref(value), all_insns);
+
         let arr_reg = self.alloc_reg(*array).unwrap_or(X0);
 
         // X16 = len, X17 = cap.
@@ -6972,11 +7114,15 @@ impl<'a> ARM64Gen<'a> {
           .and_then(|vt| self.struct_metas.get(&vt.0))
           .map(|m| m.fields.len() as u32);
 
+        // The frame plan knows the type of a pushed struct, tuple
+        // or fixed array. Without type tables there is no plan,
+        // and a struct is boxed by its field count.
+        let planned = self.operand_copy(PUSH_OPERAND).is_some();
+
         if is_flt {
           let fp = self.alloc_fp_reg(*value).unwrap_or(D0);
           self.emitter.emit_str_fp(fp, X17, 0);
-        } else if let Some(slots) = struct_slots {
-          let bytes = slots * STACK_SLOT_SIZE;
+        } else if planned || struct_slots.is_some() {
           let push_scratch = self.array_push_scratch_base;
 
           // Save arr_reg + the dest slot (X17). `len` lives
@@ -6986,9 +7132,15 @@ impl<'a> ARM64Gen<'a> {
           self.emit_str_sp(arr_reg, push_scratch);
           self.emit_str_sp(X17, push_scratch + 8);
 
-          self.emitter.emit_mov_reg(X0, val_reg);
-          self.emit_mov_imm_64(X1, bytes as u64);
-          self.emit_extern_call("_zo_box_alloc");
+          let flat = StructSource::Register(val_reg);
+
+          if !self.emit_operand_box(PUSH_OPERAND as usize, &laid_out, flat) {
+            let bytes = struct_slots.unwrap_or(0) * STACK_SLOT_SIZE;
+
+            self.emitter.emit_mov_reg(X0, val_reg);
+            self.emit_mov_imm_64(X1, bytes as u64);
+            self.emit_extern_call("_zo_box_alloc");
+          }
 
           self.emit_ldr_sp(arr_reg, push_scratch);
           self.emit_ldr_sp(X17, push_scratch + 8);
@@ -7166,6 +7318,8 @@ impl<'a> ARM64Gen<'a> {
         ty_id,
         ..
       } => {
+        let copied = self.emit_operand_copies(fields, all_insns);
+
         // The block is as wide as the largest variant of the
         // enum, so a copy of the value reads the same number of
         // words for every variant and stays inside the block.
@@ -7199,7 +7353,12 @@ impl<'a> ARM64Gen<'a> {
         for (i, field) in fields.iter().enumerate() {
           let off = base + (i as u32 + 1) * STACK_SLOT_SIZE;
 
-          self.emit_array_element_store_sp(*field, all_insns, off);
+          let operand = ConstructOperand {
+            value: *field,
+            copy: copy_of(&copied, i),
+          };
+
+          self.emit_construct_operand_store(operand, all_insns, off);
         }
 
         if let Some(dst_reg) = self.reg_for_insn(idx) {
@@ -7220,12 +7379,18 @@ impl<'a> ARM64Gen<'a> {
       // next_struct_slot is this struct's start offset
       // from SP.
       Insn::StructConstruct { dst, fields, .. } => {
+        let copied = self.emit_operand_copies(fields, all_insns);
         let base = self.struct_base + self.next_struct_slot;
 
         for (i, field) in fields.iter().enumerate() {
           let off = base + i as u32 * STACK_SLOT_SIZE;
 
-          self.emit_array_element_store_sp(*field, all_insns, off);
+          let operand = ConstructOperand {
+            value: *field,
+            copy: copy_of(&copied, i),
+          };
+
+          self.emit_construct_operand_store(operand, all_insns, off);
         }
 
         // Set dst register to point at this struct's
@@ -7248,12 +7413,18 @@ impl<'a> ARM64Gen<'a> {
       // Tuple construction: same layout as structs.
       // Store each element at pre-allocated frame slots.
       Insn::TupleLiteral { dst, elements, .. } => {
+        let copied = self.emit_operand_copies(elements, all_insns);
         let base = self.struct_base + self.next_struct_slot;
 
         for (i, elem) in elements.iter().enumerate() {
           let off = base + i as u32 * STACK_SLOT_SIZE;
 
-          self.emit_array_element_store_sp(*elem, all_insns, off);
+          let operand = ConstructOperand {
+            value: *elem,
+            copy: copy_of(&copied, i),
+          };
+
+          self.emit_construct_operand_store(operand, all_insns, off);
         }
 
         if let Some(dst_reg) = self.reg_for_insn(idx) {
@@ -7348,7 +7519,7 @@ impl<'a> ARM64Gen<'a> {
           return;
         }
 
-        if self.struct_words(*ty_id).is_some() {
+        if self.is_block(*ty_id) {
           // The allocator reloads both operands of a field store
           // into registers, so a missing one is its bug: stop here
           // in place of storing through a made-up register.
@@ -7359,9 +7530,11 @@ impl<'a> ARM64Gen<'a> {
             .alloc_reg(*value)
             .expect("the value of a field store has a register");
 
-          self.emit_field_store_aggregate(
-            base_reg,
-            *index,
+          self.emit_block_store(
+            BlockSlot::Field {
+              base: base_reg,
+              index: *index,
+            },
             AggregateSource {
               reg: source_reg,
               ty_id: *ty_id,
@@ -11444,7 +11617,11 @@ impl<'a> ARM64Gen<'a> {
         // are fewer than `struct_slots` when it has nested blocks,
         // and those are reached through its fields.
         self.emit_ldr_sp(X13, payload_off);
-        self.emit_aggregate_copy_to_frame(X13, field_ty, nested_cursor);
+        self.emit_aggregate_copy_to_frame(
+          StructSource::Register(X13),
+          field_ty,
+          nested_cursor,
+        );
 
         // Rewrite the payload pointer to target the
         // caller-side copy.
@@ -11476,22 +11653,20 @@ impl<'a> ARM64Gen<'a> {
     }
   }
 
-  /// Copy the aggregate whose address is in `root` into this
-  /// frame at `dst_base`, nested blocks included.
+  /// Copy the aggregate at `root` into this frame at `dst_base`,
+  /// nested blocks included.
   ///
-  /// It runs right after a call: the callee built the aggregate
-  /// in its own frame, which the next call reuses. The copy lays
-  /// it out the way a state cell does: its own words first, then
-  /// one block per nested aggregate, each nested field pointing at
-  /// its block in this frame.
+  /// The copy lays the aggregate out the way a state cell does:
+  /// its own words first, then one block per nested aggregate,
+  /// each nested field pointing at its block in this frame.
   ///
   /// Each word walks down from `root` again, so the copy needs no
-  /// register to hold an inner block and `root` stays the callee's
-  /// address until the last word is read. `X14` to `X17` are
-  /// overwritten, so `root` is none of them.
+  /// register to hold an inner block, and `root` stays valid until
+  /// the last word is read. `X16` and `X17` are overwritten, so a
+  /// register root is neither.
   fn emit_aggregate_copy_to_frame(
     &mut self,
-    root: Register,
+    root: StructSource,
     ty_id: TyId,
     dst_base: u32,
   ) {
@@ -11500,14 +11675,7 @@ impl<'a> ARM64Gen<'a> {
     for step in &layout.steps {
       match step {
         CopyStep::Leaf { path, dst_word } => {
-          let mut base = root;
-
-          for word in path {
-            self.emit_ldr_at(X16, base, word * STACK_SLOT_SIZE);
-
-            base = X16;
-          }
-
+          self.emit_walk(root, path, X16);
           self.emit_str_sp(X16, dst_base + dst_word * STACK_SLOT_SIZE);
         }
         CopyStep::Run {
@@ -11515,17 +11683,12 @@ impl<'a> ARM64Gen<'a> {
           dst_word,
           words,
         } => {
-          // The call is over and its result is not yet in a
-          // register, so every caller-saved register is free.
-          let source = self.emit_block_address(root, path, X17);
-
-          self.emit_add_sp_offset(X15, dst_base + dst_word * STACK_SLOT_SIZE);
-          self.emit_word_run_copy(WordRun {
-            source,
-            destination: X15,
-            counter: X14,
+          let run = FrameRun {
+            destination: dst_base + dst_word * STACK_SLOT_SIZE,
             words: *words,
-          });
+          };
+
+          self.emit_frame_run(root, path, run);
         }
         CopyStep::Nested {
           field_word,
@@ -11535,6 +11698,345 @@ impl<'a> ARM64Gen<'a> {
           self.emit_str_sp(X16, dst_base + field_word * STACK_SLOT_SIZE);
         }
       }
+    }
+  }
+
+  /// Follow `path` from the aggregate at `root`, one load per
+  /// word, and leave the last word loaded in `into`. The path has
+  /// at least one word.
+  fn emit_walk(&mut self, root: StructSource, path: &[u32], into: Register) {
+    let Some((first, rest)) = path.split_first() else {
+      return;
+    };
+
+    let first = first * STACK_SLOT_SIZE;
+
+    match root {
+      StructSource::Register(reg) => self.emit_ldr_at(into, reg, first),
+      StructSource::Frame(offset) => self.emit_ldr_sp(into, offset + first),
+      StructSource::Spilled(offset) => {
+        self.emit_ldr_sp(into, offset);
+        self.emit_ldr_at(into, into, first);
+      }
+    }
+
+    for word in rest {
+      self.emit_ldr_at(into, into, word * STACK_SLOT_SIZE);
+    }
+  }
+
+  /// Copy the block of plain words `path` leads to, from the
+  /// aggregate at `root`, into the frame.
+  ///
+  /// The loop needs two registers besides `X16` and `X17`. It
+  /// borrows them: saved in the frame's scratch words, then given
+  /// back, so the copy is safe wherever it is emitted.
+  fn emit_frame_run(
+    &mut self,
+    root: StructSource,
+    path: &[u32],
+    run: FrameRun,
+  ) {
+    let scratch = self.array_push_scratch_base;
+
+    let root_register = match root {
+      StructSource::Register(reg) => Some(reg),
+      StructSource::Frame(_) | StructSource::Spilled(_) => None,
+    };
+
+    let mut borrowed = FIELD_STORE_RUN_REGISTERS
+      .into_iter()
+      .filter(|register| Some(*register) != root_register);
+
+    let (Some(block), Some(counter)) = (borrowed.next(), borrowed.next())
+    else {
+      unreachable!("four of five registers differ from one other");
+    };
+
+    self.emit_str_sp(block, scratch);
+    self.emit_str_sp(counter, scratch + STACK_SLOT_SIZE);
+
+    let source = if path.is_empty() {
+      match root {
+        StructSource::Register(reg) => reg,
+        StructSource::Frame(offset) => {
+          self.emit_add_sp_offset(block, offset);
+
+          block
+        }
+        StructSource::Spilled(offset) => {
+          self.emit_ldr_sp(block, offset);
+
+          block
+        }
+      }
+    } else {
+      self.emit_walk(root, path, block);
+
+      block
+    };
+
+    self.emit_add_sp_offset(X17, run.destination);
+    self.emit_word_run_copy(WordRun {
+      source,
+      destination: X17,
+      counter,
+      words: run.words,
+    });
+
+    self.emit_ldr_sp(block, scratch);
+    self.emit_ldr_sp(counter, scratch + STACK_SLOT_SIZE);
+  }
+
+  /// Copy the operands the frame plan says a binding or a
+  /// construct owns, each into its own block of this frame.
+  /// Returns the position of each copied operand with the frame
+  /// offset of its block.
+  ///
+  /// It runs before the construct takes its own block, so the
+  /// blocks never overlap it.
+  fn emit_operand_copies(
+    &mut self,
+    operands: &[ValueId],
+    all_insns: &[Insn],
+  ) -> Vec<(u32, u32)> {
+    let mut copies = Vec::new();
+    let mut staged = Vec::new();
+
+    for (position, value) in operands.iter().enumerate() {
+      let position = position as u32;
+
+      let Some(copy) = self.operand_copy(position) else {
+        continue;
+      };
+
+      if !copy.in_frame {
+        continue;
+      }
+
+      let words = self.struct_cell_layout(copy.ty_id).words * STACK_SLOT_SIZE;
+
+      // The plan reserves, in this order: a word to park the
+      // operand's address in, a staging block when it asks for
+      // one, and the block the owner keeps.
+      let parking = self.take_struct_words(STACK_SLOT_SIZE);
+      let stage = copy.staged.then(|| self.take_struct_words(words));
+      let block = self.take_struct_words(words);
+
+      let Some(root) = self.operand_copy_root(*value, all_insns, parking)
+      else {
+        continue;
+      };
+
+      self.emit_aggregate_copy_to_frame(
+        root,
+        copy.ty_id,
+        stage.unwrap_or(block),
+      );
+
+      if let Some(stage) = stage {
+        staged.push((stage, block, copy.ty_id));
+      }
+
+      copies.push((position, block));
+    }
+
+    // Every operand has been read. Only now are the blocks the
+    // owner keeps written, which an operand may have been read
+    // from.
+    for (stage, block, ty_id) in staged {
+      self.emit_aggregate_copy_to_frame(
+        StructSource::Frame(stage),
+        ty_id,
+        block,
+      );
+    }
+
+    copies
+  }
+
+  /// Frame offset of the 8-byte slot of the variable `slot_key`,
+  /// allocated on its first store and reused after.
+  ///
+  /// A `mut` parameter keeps the slot its argument was spilled to:
+  /// its reads come from there through `LoadSource::Param`, so a
+  /// store to a fresh slot would never reach them and a loop such
+  /// as `while n > 1 { n = n / 2; }` would not end.
+  fn mutable_slot_of(&mut self, slot_key: u32) -> u32 {
+    if let Some(&offset) = self.mutable_slots.get(&slot_key) {
+      return offset;
+    }
+
+    if let Some(&(param_offset, _)) = self.param_sym_slots.get(&slot_key) {
+      self.mutable_slots.insert(slot_key, param_offset);
+
+      return param_offset;
+    }
+
+    let base = self
+      .current_fn_start
+      .and_then(|start| {
+        self
+          .reg_alloc
+          .as_ref()
+          .and_then(|alloc| alloc.function_info.get(&start))
+      })
+      .map(|info| info.spill_size)
+      .unwrap_or(0);
+
+    let offset = base + self.next_mut_slot * STACK_SLOT_SIZE;
+
+    self.mutable_slots.insert(slot_key, offset);
+    self.next_mut_slot += 1;
+
+    offset
+  }
+
+  /// Words of the frame block a `[N]T` variable of type `ty_id`
+  /// owns: the array's own `2 + len` words and the blocks of its
+  /// elements. The frame budget counts the same number.
+  fn array_variable_words(&self, ty_id: TyId, len: u32) -> u32 {
+    self
+      .type_view
+      .and_then(|view| aggregate_words(ty_id, view.tys, view.ty_table))
+      .unwrap_or(2 + len)
+  }
+
+  /// What the frame plan says about the operand at `position` of
+  /// the current instruction, when it copies it.
+  fn operand_copy(&self, position: u32) -> Option<OperandCopy> {
+    self
+      .reg_alloc
+      .as_ref()?
+      .operand_copies
+      .get(&(self.current_emit_idx, position))
+      .copied()
+  }
+
+  /// Box on the heap the operand at `position` of the current
+  /// instruction, when the frame plan says its type is a block.
+  /// Returns whether it did, with the address of the box in `X0`.
+  ///
+  /// `flat` is where the operand's words are when it has no block
+  /// under it. An operand with blocks under it was laid out in
+  /// the frame by [`Self::emit_operand_copies`], whose result is
+  /// `laid_out`; its nested fields are pointed into the box.
+  ///
+  /// The call overwrites `X0`, `X16` and `X17`.
+  fn emit_operand_box(
+    &mut self,
+    position: usize,
+    laid_out: &[(u32, u32)],
+    flat: StructSource,
+  ) -> bool {
+    let Some(copy) = self.operand_copy(position as u32) else {
+      return false;
+    };
+
+    let frame_copy = copy_of(laid_out, position);
+
+    match frame_copy.map_or(flat, StructSource::Frame) {
+      StructSource::Register(reg) => self.emitter.emit_mov_reg(X0, reg),
+      StructSource::Frame(offset) => self.emit_add_sp_offset(X0, offset),
+      StructSource::Spilled(offset) => self.emit_ldr_sp(X0, offset),
+    }
+
+    let words = self.struct_cell_layout(copy.ty_id).words;
+
+    self.emit_mov_imm_64(X1, u64::from(words * STACK_SLOT_SIZE));
+    self.emit_extern_call("_zo_box_alloc");
+
+    if frame_copy.is_some() {
+      self.emit_nested_block_addresses(X0, copy.ty_id);
+    }
+
+    true
+  }
+
+  /// Point every nested field of the aggregate laid out at the
+  /// address in `block` at its own block inside it. `X16` and
+  /// `X17` are overwritten.
+  fn emit_nested_block_addresses(&mut self, block: Register, ty_id: TyId) {
+    let layout = self.struct_cell_layout(ty_id);
+
+    for step in &layout.steps {
+      let CopyStep::Nested {
+        field_word,
+        block_word,
+      } = step
+      else {
+        continue;
+      };
+
+      let field = WordAddress {
+        base: block,
+        offset: field_word * STACK_SLOT_SIZE,
+      };
+
+      self.emit_add_offset(X16, block, block_word * STACK_SLOT_SIZE);
+      self.emit_str_at(X16, field, X17);
+    }
+  }
+
+  /// Take `bytes` of the frame's block area and return their
+  /// offset.
+  fn take_struct_words(&mut self, bytes: u32) -> u32 {
+    let offset = self.struct_base + self.next_struct_slot;
+
+    self.next_struct_slot += bytes;
+
+    offset
+  }
+
+  /// Where the copy of the operand `value` reads it from. `None`
+  /// when the value is nowhere a copy can reach, and the owner
+  /// then shares its block.
+  fn operand_copy_root(
+    &mut self,
+    value: ValueId,
+    all_insns: &[Insn],
+    parking: u32,
+  ) -> Option<StructSource> {
+    if let Some(reg) = self.alloc_reg(value) {
+      return Some(StructSource::Register(reg));
+    }
+
+    if let Some(offset) = self.stack_slot_of(value) {
+      return Some(StructSource::Spilled(offset));
+    }
+
+    if let Some(&offset) = self.composite_value_slots.get(&value) {
+      return Some(StructSource::Frame(offset));
+    }
+
+    // A value with no register and no slot of its own is loaded
+    // again from where it lives, into X16. The copy needs its
+    // address for longer than X16 holds it, so the address is
+    // parked in a frame word.
+    if self.materialize_value_into_x16(value, all_insns, 0) {
+      self.emit_str_sp(X16, parking);
+
+      return Some(StructSource::Spilled(parking));
+    }
+
+    None
+  }
+
+  /// Store one operand of a construct in the word at `off`: the
+  /// address of its copy when the construct owns one, the operand
+  /// itself otherwise.
+  fn emit_construct_operand_store(
+    &mut self,
+    operand: ConstructOperand,
+    all_insns: &[Insn],
+    off: u32,
+  ) {
+    match operand.copy {
+      Some(block) => {
+        self.emit_add_sp_offset(X16, block);
+        self.emit_str_sp(X16, off);
+      }
+      None => self.emit_array_element_store_sp(operand.value, all_insns, off),
     }
   }
 
@@ -12228,6 +12730,10 @@ impl<'a> ARM64Gen<'a> {
         self.emit_add_sp_offset(X16, offset);
         self.emit_str_sp(X16, scratch);
       }
+      StructSource::Spilled(offset) => {
+        self.emit_ldr_sp(X16, offset);
+        self.emit_str_sp(X16, scratch);
+      }
     }
 
     self.ensure_runtime_dylib_registered();
@@ -12352,30 +12858,48 @@ impl<'a> ARM64Gen<'a> {
     block_word_tys(ty_id, view.tys, view.ty_table)
   }
 
-  /// Copy the aggregate `value` points to over the one the field
-  /// `index` of `base` points to, word by word.
+  /// Whether a value of type `ty_id` is the address of a block: a
+  /// struct, a tuple or a fixed array.
+  fn is_block(&self, ty_id: TyId) -> bool {
+    self
+      .type_view
+      .is_some_and(|view| is_block_ty(ty_id, view.tys, view.ty_table))
+  }
+
+  /// Load into `into` the address `slot` holds: the block of a
+  /// field or of an array element.
+  fn emit_block_slot_load(&mut self, slot: BlockSlot, into: Register) {
+    match slot {
+      BlockSlot::Field { base, index } => {
+        self.emit_ldr_at(into, base, index * STACK_SLOT_SIZE);
+      }
+      BlockSlot::Element { array, index } => {
+        self.emitter.emit_lsl(into, index, ARRAY_ELEMENT_SHIFT);
+        self.emitter.emit_add(into, array, into);
+        self.emitter.emit_ldr(into, into, ARRAY_HEADER_SIZE as i16);
+      }
+    }
+  }
+
+  /// Copy the aggregate `source` points to over the one `slot`
+  /// points to, word by word.
   ///
   /// An aggregate is the address of its words, and a nested one is
   /// the address of another block. Storing the address would make
-  /// the field share the value's storage, which is a dead frame as
-  /// soon as the function that built the value returns. So the
-  /// destination keeps its own blocks, reached through its own
+  /// the destination share the value's storage, which is a dead
+  /// frame as soon as the function that built the value returns,
+  /// and another turn's value as soon as a loop comes round. So
+  /// the destination keeps its own blocks, reached through its own
   /// pointers, and only the leaf words move.
-  fn emit_field_store_aggregate(
-    &mut self,
-    base: Register,
-    index: u32,
-    source: AggregateSource,
-  ) {
+  fn emit_block_store(&mut self, slot: BlockSlot, source: AggregateSource) {
     let layout = self.struct_cell_layout(source.ty_id);
 
     for step in &layout.steps {
       let path = match step {
         CopyStep::Leaf { path, .. } => path,
         CopyStep::Run { path, words, .. } => {
-          self.emit_field_store_run(
-            base,
-            index,
+          self.emit_block_store_run(
+            slot,
             FieldRun {
               source: source.reg,
               path,
@@ -12402,16 +12926,14 @@ impl<'a> ARM64Gen<'a> {
         source_base = X16;
       }
 
-      self
-        .emitter
-        .emit_ldr(X17, base, field_offset(index * STACK_SLOT_SIZE));
+      self.emit_block_slot_load(slot, X17);
 
       for word in blocks {
         self.emit_ldr_at(X17, X17, word * STACK_SLOT_SIZE);
       }
 
-      // The next word walks the destination from `base` again, so
-      // a far store may leave its address in X17.
+      // The next word walks the destination from its slot again,
+      // so a far store may leave its address in X17.
       let received = WordAddress {
         base: X17,
         offset: leaf * STACK_SLOT_SIZE,
@@ -12421,19 +12943,14 @@ impl<'a> ARM64Gen<'a> {
     }
   }
 
-  /// Copy a block of `words` words of the value in `source` over
-  /// the same block of the field `index` of `base`. `path` leads
-  /// from either aggregate to the block.
+  /// Copy a block of plain words of the value in `run.source` over
+  /// the same block of the aggregate `slot` points to. `run.path`
+  /// leads from either aggregate to the block.
   ///
-  /// The loop needs four registers and a field store owns two,
-  /// `X16` and `X17`. The other two are borrowed: saved in the
-  /// frame's scratch words, then given back.
-  fn emit_field_store_run(
-    &mut self,
-    base: Register,
-    index: u32,
-    run: FieldRun<'_>,
-  ) {
+  /// The loop needs four registers and a store owns two, `X16`
+  /// and `X17`. The other two are borrowed: saved in the frame's
+  /// scratch words, then given back.
+  fn emit_block_store_run(&mut self, slot: BlockSlot, run: FieldRun<'_>) {
     let FieldRun {
       source,
       path,
@@ -12443,11 +12960,11 @@ impl<'a> ARM64Gen<'a> {
 
     let mut borrowed = FIELD_STORE_RUN_REGISTERS
       .into_iter()
-      .filter(|register| *register != base && *register != source);
+      .filter(|register| !slot.reads(*register) && *register != source);
 
     let (Some(block), Some(counter)) = (borrowed.next(), borrowed.next())
     else {
-      unreachable!("two of four registers differ from two others");
+      unreachable!("two of five registers differ from three others");
     };
 
     self.emit_str_sp(block, scratch);
@@ -12455,9 +12972,7 @@ impl<'a> ARM64Gen<'a> {
 
     let source = self.emit_block_address(source, path, block);
 
-    self
-      .emitter
-      .emit_ldr(X17, base, field_offset(index * STACK_SLOT_SIZE));
+    self.emit_block_slot_load(slot, X17);
 
     let destination = self.emit_block_address(X17, path, X17);
 

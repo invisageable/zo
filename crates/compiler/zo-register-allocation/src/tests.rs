@@ -1,5 +1,6 @@
 use crate::RegAlloc;
 use crate::allocator::{AllocCtx, allocate_function};
+use crate::copies::{OperandCopy, STORE_OPERAND};
 use crate::layout::{
   CopyStep, RUN_MIN_WORDS, aggregate_layout, aggregate_words, enum_block_words,
 };
@@ -27,6 +28,7 @@ fn empty_result(n: usize) -> RegAlloc {
     struct_return_fns: HashMap::default(),
     enum_payload_struct_fields: HashMap::default(),
     stack_operands: HashMap::default(),
+    operand_copies: HashMap::default(),
   }
 }
 
@@ -988,4 +990,86 @@ fn layout_copies_a_long_fixed_array_as_one_run() {
       },
     ],
   );
+}
+
+/// A struct a construct has just built, and that nothing else
+/// reads, is bound without a copy. The same struct read back from
+/// a variable has an owner already, so binding it copies it.
+#[test]
+fn binding_copies_a_struct_that_has_another_owner() {
+  const POINT_TY: TyId = TyId(11);
+
+  let mut interner = Interner::new();
+  let mut ty_table = TyTable::new();
+
+  let point_name = interner.intern("Point");
+  let point = ty_table.intern_struct(
+    point_name,
+    &[
+      (interner.intern("x"), INT_TY, false),
+      (interner.intern("y"), INT_TY, false),
+    ],
+  );
+
+  let mut tys = vec![Ty::Bool; POINT_TY.0 as usize];
+
+  tys.push(Ty::Struct(point));
+
+  let first = interner.intern("first");
+  let second = interner.intern("second");
+
+  let insns = vec![
+    fundef(&mut interner, "bind", &[], 1),
+    Insn::ConstInt {
+      dst: ValueId(0),
+      value: 1,
+      ty_id: INT_TY,
+    },
+    Insn::StructConstruct {
+      dst: ValueId(1),
+      struct_name: point_name,
+      fields: vec![ValueId(0), ValueId(0)],
+      ty_id: POINT_TY,
+    },
+    Insn::Store {
+      name: first,
+      value: ValueId(1),
+      ty_id: POINT_TY,
+    },
+    Insn::Load {
+      dst: ValueId(2),
+      src: zo_sir::LoadSource::Local(first),
+      ty_id: POINT_TY,
+    },
+    Insn::Store {
+      name: second,
+      value: ValueId(2),
+      ty_id: POINT_TY,
+    },
+    Insn::Return {
+      value: None,
+      ty_id: VOID_TY,
+    },
+  ];
+
+  let result = allocate_program(&Program {
+    insns: &insns,
+    num_values: 3,
+    interner: &interner,
+    type_view: Some((&tys, &ty_table)),
+  });
+
+  assert_eq!(result.operand_copies.get(&(3, STORE_OPERAND)), None);
+  assert_eq!(
+    result.operand_copies.get(&(5, STORE_OPERAND)),
+    Some(&OperandCopy {
+      ty_id: POINT_TY,
+      staged: false,
+      in_frame: true,
+    }),
+  );
+
+  // Two words for the construct, then one parking word and two
+  // words for the copy, rounded to 16 bytes.
+  assert_eq!(result.function_info[&0].struct_size, 48);
 }

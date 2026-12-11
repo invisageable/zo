@@ -498,3 +498,39 @@ pub fn fixed_array_len(
 
   ty_table.array(array_id)?.size
 }
+
+/// Whether a value of type `ty_id` is the address of a block that
+/// a copy has to bring along: a struct, a tuple or a fixed array.
+pub fn is_block_ty(ty_id: TyId, tys: &[Ty], ty_table: &TyTable) -> bool {
+  Types { tys, ty_table }.shape(ty_id).is_some()
+}
+
+/// Type of the elements of the array type `ty_id`, and its length
+/// when the array is fixed. `None` for any other type.
+pub fn array_elem_ty(
+  ty_id: TyId,
+  tys: &[Ty],
+  ty_table: &TyTable,
+) -> Option<(TyId, Option<u32>)> {
+  let Ty::Array(array_id) = resolve_ty(tys, ty_id) else {
+    return None;
+  };
+
+  let array = ty_table.array(array_id)?;
+
+  Some((array.elem_ty, array.size))
+}
+
+/// Whether a value of type `ty_id` is a block with other blocks
+/// under it: a struct that holds a struct, a tuple or a fixed
+/// array, for one. Its words are not contiguous until a copy lays
+/// them out.
+pub fn has_nested_blocks(ty_id: TyId, tys: &[Ty], ty_table: &TyTable) -> bool {
+  let types = Types { tys, ty_table };
+
+  types.shape(ty_id).is_some_and(|shape| {
+    types
+      .deep_words(&shape)
+      .is_some_and(|deep| deep > shape.words())
+  })
+}

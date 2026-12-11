@@ -1,3 +1,4 @@
+use crate::copies::{CopyScope, plan_operand_copies};
 use crate::layout::{enum_construct_words, fixed_array_len};
 use crate::{
   ALLOCATABLE_FP, ALLOCATABLE_GP, EmitTiming, FnKey, FunctionInfo, RegAlloc,
@@ -964,6 +965,18 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
     struct_slots += crate::IO_SHARED_BUF_SLOTS;
   }
 
+  if let Some(type_view) = type_view {
+    let scope = CopyScope {
+      insns,
+      start,
+      end,
+      type_view,
+      struct_return_fns,
+    };
+
+    struct_slots += plan_operand_copies(&scope, &mut result.operand_copies);
+  }
+
   let struct_size = (struct_slots * 8 + 15) & !15;
 
   // Count Store-target slots. Scalar variables take one
@@ -1005,7 +1018,13 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
         .and_then(|(tys, ty_table)| fixed_array_len(*ty_id, tys, ty_table))
         .or_else(|| array_sizes.get(&ty_id.0).copied());
 
-      let slots = len.map_or(1, |len| 2 + len);
+      // A `[N]T` variable owns the array's `2 + len` words and
+      // the blocks of its elements.
+      let slots = len.map_or(1, |len| {
+        type_view
+          .and_then(|(tys, ty_table)| aggregate_words(*ty_id, tys, ty_table))
+          .unwrap_or(2 + len)
+      });
 
       mutable_slots += slots;
     }

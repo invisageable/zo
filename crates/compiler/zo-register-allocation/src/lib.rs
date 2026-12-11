@@ -1,4 +1,5 @@
 pub mod allocator;
+pub mod copies;
 pub mod layout;
 
 #[cfg(test)]
@@ -6,6 +7,7 @@ mod tests;
 
 pub use layout::aggregate_words;
 
+use copies::OperandCopies;
 use layout::EnumReturnLayout;
 
 use zo_interner::{Interner, Symbol};
@@ -242,6 +244,10 @@ pub struct RegAlloc {
   /// registers, so the allocator leaves the excess in their
   /// spill slots and codegen loads each one from there.
   pub stack_operands: HashMap<(usize, u32), u32>,
+  /// Operands a binding or a construct copies before it takes
+  /// them. Codegen emits each copy and the frame budget counts
+  /// its block.
+  pub operand_copies: OperandCopies,
 }
 
 /// `(field_index, substituted_struct_ty_id)` for one
@@ -306,6 +312,7 @@ impl RegAlloc {
       struct_return_fns: HashMap::default(),
       enum_payload_struct_fields: HashMap::default(),
       stack_operands: HashMap::default(),
+      operand_copies: HashMap::default(),
     };
 
     let functions = find_functions(insns);
@@ -688,6 +695,7 @@ fn record_value_ty(insn: &Insn, value_ty: &mut HashMap<u32, TyId>) {
     | TupleLiteral { dst, ty_id, .. }
     | TupleIndex { dst, ty_id, .. }
     | ArrayLiteral { dst, ty_id, .. }
+    | ArrayPop { dst, ty_id, .. }
     | ArrayIndex { dst, ty_id, .. } => {
       value_ty.insert(dst.0, *ty_id);
     }

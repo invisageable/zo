@@ -1,0 +1,68 @@
+-- tests-run-pass: a struct passed to a spawned task belongs to the
+-- task. The loop that spawns writes its own copy again on the next
+-- turn, and each task still reads the value of its turn, nested
+-- struct included.
+-- @cmd — zo run spawn_struct_argument_owned.zo
+
+struct Span { start: int, end: int }
+struct Job { id: int, span: Span }
+
+fun work(region: Span, k: int) {
+  showln(region.start * 10 + k);
+}
+
+fun run(job: Job) {
+  showln(job.id * 100 + job.span.end);
+}
+
+fun tuple_of(pair: (int, Span)) {
+  showln(pair.0 * 10 + pair.1.end);
+}
+
+fun main() {
+  imu spans: [3]Span = [
+    Span { start = 1, end = 2 },
+    Span { start = 2, end = 3 },
+    Span { start = 3, end = 4 },
+  ];
+
+  nursery {
+    for k := 0..3 {
+      imu q: Span = spans[k];
+
+      spawn work(q, k);
+    }
+  }
+
+  nursery {
+    for s := spans {
+      spawn work(s, 7);
+    }
+  }
+
+  nursery {
+    for k := 0..3 {
+      spawn run(Job { id = k, span = spans[k] });
+    }
+  }
+
+  nursery {
+    for k := 0..3 {
+      spawn tuple_of((k, Span { start = k, end = k + 1 }));
+    }
+  }
+}
+
+-- EXPECTED OUTPUT:
+-- 10
+-- 21
+-- 32
+-- 17
+-- 27
+-- 37
+-- 2
+-- 103
+-- 204
+-- 1
+-- 12
+-- 23
