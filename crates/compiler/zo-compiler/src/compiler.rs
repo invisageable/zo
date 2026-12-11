@@ -2896,7 +2896,8 @@ impl RuntimeNeeds {
 /// basename; vendored `#link` dylibs are staged by basename
 /// from the SIR. Sourced from the sibling directory of the
 /// running `zo` compiler (e.g. `target/release/`). No-op
-/// when nothing is needed or the source dylib is missing.
+/// when nothing is needed. A library that is needed and found
+/// nowhere stops the build.
 fn stage_runtime_artifacts(
   runtime: zo_linker::RuntimeKind,
   sir: &Sir,
@@ -3148,6 +3149,20 @@ fn stage_dylib_as(
       return;
     }
   }
+
+  // The program was linked against this library and loads it
+  // from `deps/` when it starts. Built without it, it would die
+  // in the loader before `main`, with no word of zo's.
+  eprintln!(
+    "zo: cannot find `{source}`, which the program loads when it starts. \
+     Looked in:",
+  );
+
+  for candidate in &candidates {
+    eprintln!("  {}", candidate.display());
+  }
+
+  std::process::exit(1);
 }
 
 /// Scan a runtime dylib's bytes for the ABI tag and compare it to
