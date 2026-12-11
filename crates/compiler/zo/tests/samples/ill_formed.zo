@@ -1,0 +1,5 @@
+-- A program the compiler refuses: `missing` is not declared.
+
+fun main() {
+  showln(missing);
+}

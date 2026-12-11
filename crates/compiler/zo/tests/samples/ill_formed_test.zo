@@ -1,0 +1,5 @@
+-- A test the compiler refuses: `missing` is not declared.
+
+test fun reads_an_undeclared_name() {
+  check(missing == 1);
+}

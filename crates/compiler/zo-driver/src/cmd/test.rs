@@ -1,9 +1,9 @@
 use crate::args;
 use crate::cmd;
-use crate::cmd::Handle;
+use crate::cmd::{Failure, Handle};
+use crate::constants::EXIT_CODE_ERROR;
 
 use zo_compiler::{Compiler, DiagnosticsConfig};
-use zo_error::Error;
 
 use std::process::Command;
 
@@ -14,13 +14,13 @@ pub(crate) struct Test {
 }
 
 impl Test {
-  fn test(&self) -> Result<(), Error> {
-    let source_files: Vec<_> = self
+  fn test(&self) -> Result<(), Failure> {
+    let source_files = self
       .args
       .files
       .iter()
-      .map(|path| (path, cmd::read_source(path)))
-      .collect();
+      .map(|path| Ok((path, cmd::read_source(path)?)))
+      .collect::<Result<Vec<_>, Failure>>()?;
 
     let first_path = &source_files[0].0;
     let search_paths = cmd::search_paths(first_path, self.args.quiet);
@@ -36,7 +36,7 @@ impl Test {
 
     compiler.set_test_mode(true);
 
-    let temp_dir = cmd::private_temp_dir("zo_test_");
+    let temp_dir = cmd::private_temp_dir("zo_test_")?;
     let binary_path = temp_dir.path().join("test_binary");
 
     compiler.compile_test(
@@ -57,21 +57,12 @@ impl Test {
       .stderr(std::process::Stdio::inherit())
       .status();
 
-    drop(temp_dir);
-
     match status {
       Ok(exit) if exit.success() => Ok(()),
-      Ok(_) => Err(Error::new(
-        zo_error::ErrorKind::InternalCompilerError,
-        zo_span::Span::ZERO,
-      )),
-      Err(reason) => {
-        eprintln!("failed to run test binary: {reason}");
-        Err(Error::new(
-          zo_error::ErrorKind::InternalCompilerError,
-          zo_span::Span::ZERO,
-        ))
-      }
+      Ok(_) => Err(Failure::Program(EXIT_CODE_ERROR)),
+      Err(reason) => Err(Failure::Launch(format!(
+        "failed to run test binary: {reason}"
+      ))),
     }
   }
 }

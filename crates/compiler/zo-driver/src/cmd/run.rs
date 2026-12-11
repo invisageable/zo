@@ -1,12 +1,11 @@
 use crate::args;
 use crate::cmd;
-use crate::cmd::Handle;
 use crate::cmd::build::bundle_webview_app;
-use crate::constants::{EXIT_CODE_ERROR, EXIT_CODE_IO, EXIT_CODE_USAGE};
+use crate::cmd::{Failure, Handle};
+use crate::constants::EXIT_CODE_ERROR;
 
 use zo_bundler::ios::simulator::Simulator;
 use zo_compiler::{Analyzed, Compiler};
-use zo_error::Error;
 use zo_runtime::Server;
 
 #[derive(clap::Args, Debug)]
@@ -22,14 +21,12 @@ pub(crate) struct Run {
 }
 
 impl Run {
-  fn run(&self) -> Result<(), Error> {
-    if self.args.files.is_empty() {
-      eprintln!("Error: No input files specified");
-      std::process::exit(EXIT_CODE_USAGE);
-    }
+  fn run(&self) -> Result<(), Failure> {
+    let Some(input_path) = self.args.files.first() else {
+      return Err(Failure::Usage("Error: No input files specified".to_owned()));
+    };
 
-    let input_path = &self.args.files[0];
-    let source = crate::cmd::read_source(input_path);
+    let source = cmd::read_source(input_path)?;
     let search_paths = cmd::search_paths(input_path, self.args.quiet);
 
     let mut compiler = Compiler::with_search_paths(search_paths);
@@ -80,7 +77,7 @@ impl Run {
     // dyld-stuck zombie) still holds it open — wedging the new run in
     // `dyld3::MachOFile::compatibleSlice` indefinitely. A fresh
     // subdirectory per run sidesteps the whole class.
-    let run_dir = cmd::private_temp_dir("zo_run_");
+    let run_dir = cmd::private_temp_dir("zo_run_")?;
     let temp_path = run_dir.path().join("a.out");
 
     compiler.compile_analyzed(
@@ -105,24 +102,15 @@ impl Run {
       cmd.current_dir(parent);
     }
 
-    let status = cmd.status();
-
-    // `process::exit` below skips destructors, so remove the
-    // directory before the status is inspected.
-    drop(run_dir);
-
-    match status {
-      Ok(s) if !s.success() => {
-        std::process::exit(s.code().unwrap_or(EXIT_CODE_ERROR));
+    match cmd.status() {
+      Ok(status) if status.success() => Ok(()),
+      Ok(status) => {
+        Err(Failure::Program(status.code().unwrap_or(EXIT_CODE_ERROR)))
       }
-      Err(e) => {
-        eprintln!("Error executing program: {e}");
-        std::process::exit(EXIT_CODE_ERROR);
+      Err(error) => {
+        Err(Failure::Launch(format!("Error executing program: {error}")))
       }
-      _ => {}
     }
-
-    Ok(())
   }
 
   /// Build the iOS/watchOS `.app` from the already-analyzed program
@@ -132,27 +120,20 @@ impl Run {
     compiler: &mut Compiler,
     analyzed: &Analyzed,
     input_path: &std::path::Path,
-  ) -> Result<(), Error> {
+  ) -> Result<(), Failure> {
     let Some(name) = input_path.file_stem().and_then(|s| s.to_str()) else {
-      eprintln!(
+      return Err(Failure::Launch(format!(
         "Error: cannot derive an app name from {}",
         input_path.display(),
-      );
-
-      std::process::exit(EXIT_CODE_ERROR);
+      )));
     };
 
     // Resolve the device against the machine's actual simulators
     // before the build — a bad `--device` should fail fast, not after
     // codegen.
-    let devices = match zo_bundler::ios::device::detect() {
-      Ok(devices) => devices,
-      Err(error) => {
-        eprintln!("Error listing Simulator devices: {error}");
-
-        std::process::exit(EXIT_CODE_ERROR);
-      }
-    };
+    let devices = zo_bundler::ios::device::detect().map_err(|error| {
+      Failure::Launch(format!("Error listing Simulator devices: {error}"))
+    })?;
 
     // An empty `--device ""` means auto-select.
     let requested = self.device.as_deref().filter(|name| !name.is_empty());
@@ -164,18 +145,12 @@ impl Run {
     };
 
     let device =
-      match zo_bundler::ios::device::resolve(&devices, requested, artifact) {
-        Ok(device) => device,
-        Err(error) => {
-          eprintln!("Error: {error}");
-
-          std::process::exit(EXIT_CODE_ERROR);
-        }
-      };
+      zo_bundler::ios::device::resolve(&devices, requested, artifact)
+        .map_err(|error| Failure::Launch(format!("Error: {error}")))?;
 
     // Build the `.app` into a per-run directory so its path is stable
     // and isolated from concurrent runs.
-    let out_dir = cmd::private_temp_dir("zo_run_ios_");
+    let out_dir = cmd::private_temp_dir("zo_run_ios_")?;
     let output_path = out_dir.path().join(name);
 
     compiler.compile_analyzed(
@@ -195,19 +170,11 @@ impl Run {
       );
     }
 
-    let launched = simulator.launch(&app, &bundle_id);
-
-    // The Simulator copied the `.app` into the device at install, so
-    // the build directory is done. Remove it before any exit below.
-    drop(out_dir);
-
-    if let Err(error) = launched {
-      eprintln!("Error launching Simulator: {error}");
-
-      std::process::exit(EXIT_CODE_ERROR);
-    }
-
-    Ok(())
+    // The Simulator copies the `.app` into the device at install, so
+    // the build directory is done once `launch` returns.
+    simulator.launch(&app, &bundle_id).map_err(|error| {
+      Failure::Launch(format!("Error launching Simulator: {error}"))
+    })
   }
 
   /// Build the `public/` bundle from this analysis, then serve it on
@@ -217,34 +184,25 @@ impl Run {
     &self,
     compiler: &mut Compiler,
     analyzed: &Analyzed,
-  ) -> Result<(), Error> {
+  ) -> Result<(), Failure> {
     // Build into a per-run `public/` dir so its path is stable and
     // isolated from concurrent runs.
-    let run_dir = cmd::private_temp_dir("zo_run_web_");
+    let run_dir = cmd::private_temp_dir("zo_run_web_")?;
     let public = run_dir.path().join("public");
 
-    if let Err(error) = std::fs::create_dir(&public) {
-      eprintln!("Error creating {}: {error}", public.display());
-
-      std::process::exit(EXIT_CODE_IO);
-    }
+    std::fs::create_dir(&public).map_err(|error| {
+      Failure::Io(format!("Error creating {}: {error}", public.display()))
+    })?;
 
     compiler.compile_analyzed(analyzed, self.args.target.into(), &public)?;
 
     let server = Server::new(&public).with_quiet(self.args.quiet.into());
-    let served = server.serve();
 
-    // Reached only when the server fails: Ctrl-C ends the process
-    // inside `serve`, and the directory then stays behind.
-    drop(run_dir);
-
-    if let Err(error) = served {
-      eprintln!("Error serving web bundle: {error}");
-
-      std::process::exit(EXIT_CODE_ERROR);
-    }
-
-    Ok(())
+    // `serve` returns only when the server fails: Ctrl-C ends the
+    // process inside it, and the directory then stays behind.
+    server.serve().map_err(|error| {
+      Failure::Launch(format!("Error serving web bundle: {error}"))
+    })
   }
 
   /// Build the webview `.app` from this program, then launch it. Shares
@@ -255,18 +213,19 @@ impl Run {
     compiler: &mut Compiler,
     input_path: &std::path::Path,
     source: &str,
-  ) -> Result<(), Error> {
+  ) -> Result<(), Failure> {
     let app = bundle_webview_app(compiler, &self.args, input_path, source)?;
 
     if !self.args.quiet {
       eprintln!("Launching {}...", app.display());
     }
 
-    if let Err(error) = std::process::Command::new("open").arg(&app).status() {
-      eprintln!("Error launching webview app: {error}");
-
-      std::process::exit(EXIT_CODE_ERROR);
-    }
+    std::process::Command::new("open")
+      .arg(&app)
+      .status()
+      .map_err(|error| {
+        Failure::Launch(format!("Error launching webview app: {error}"))
+      })?;
 
     Ok(())
   }
@@ -274,6 +233,6 @@ impl Run {
 
 impl Handle for Run {
   fn handle(&self) {
-    crate::cmd::handle_with_watch(&self.args, || self.run());
+    cmd::handle_with_watch(&self.args, || self.run());
   }
 }

@@ -4,7 +4,10 @@ mod run;
 mod test;
 
 use crate::args;
-use crate::constants::{EXIT_CODE_ERROR, EXIT_CODE_IO, EXIT_CODE_SUCCESS};
+use crate::constants::{
+  EXIT_CODE_BUNDLE, EXIT_CODE_ERROR, EXIT_CODE_IO, EXIT_CODE_SUCCESS,
+  EXIT_CODE_USAGE,
+};
 use crate::watch;
 
 use zo_error::Error;
@@ -19,32 +22,109 @@ pub(crate) trait Handle {
   fn handle(&self);
 }
 
-/// Drive a `Result<(), Error>`-returning one-shot handler
-/// either as a single run or as a `--watch` loop, then
-/// exit. `args.files[0]` is safe to index — clap enforces
+/// Why a command stopped. A command returns its failure and
+/// [`finish`] turns it into the process's exit, so a value a
+/// command owns, a temporary directory above all, is dropped on
+/// every path the driver returns from: `process::exit` runs no
+/// destructor.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+  /// The program is ill-formed. The reporter already printed
+  /// the diagnostics.
+  Diagnosed,
+  /// Bad or missing command-line arguments.
+  Usage(String),
+  /// A file or directory could not be read or created.
+  Io(String),
+  /// The output artifact could not be assembled after a clean
+  /// compile.
+  Bundle(String),
+  /// The program was built and could not be started: no device,
+  /// a failed launch, a server that would not serve.
+  Launch(String),
+  /// The program ran and ended with this exit code, which
+  /// becomes the compiler's own.
+  Program(i32),
+}
+
+impl Failure {
+  /// The exit code a script reads from `$?`.
+  pub(crate) fn exit_code(&self) -> i32 {
+    match self {
+      Self::Diagnosed | Self::Launch(_) => EXIT_CODE_ERROR,
+      Self::Usage(_) => EXIT_CODE_USAGE,
+      Self::Io(_) => EXIT_CODE_IO,
+      Self::Bundle(_) => EXIT_CODE_BUNDLE,
+      Self::Program(code) => *code,
+    }
+  }
+
+  /// What the handler prints on stderr. `None` when the
+  /// reporter or the program itself already spoke.
+  pub(crate) fn message(&self) -> Option<&str> {
+    match self {
+      Self::Diagnosed | Self::Program(_) => None,
+      Self::Usage(message)
+      | Self::Io(message)
+      | Self::Bundle(message)
+      | Self::Launch(message) => Some(message),
+    }
+  }
+
+  /// Prints the failure's message, if it has one.
+  fn report(&self) {
+    if let Some(message) = self.message() {
+      eprintln!("{message}");
+    }
+  }
+}
+
+impl From<Error> for Failure {
+  /// A compiler error reached the reporter before it was
+  /// returned, so `?` on a compiler call needs no message.
+  fn from(_: Error) -> Self {
+    Self::Diagnosed
+  }
+}
+
+/// Ends the process with the outcome of a command: the one place
+/// this crate exits from.
+pub(crate) fn finish(outcome: Result<(), Failure>) -> ! {
+  let code = match outcome {
+    Ok(()) => EXIT_CODE_SUCCESS,
+    Err(failure) => {
+      failure.report();
+      failure.exit_code()
+    }
+  };
+
+  process::exit(code)
+}
+
+/// Drive a one-shot handler either as a single run or as a
+/// `--watch` loop, then exit. In a watch session a failure is
+/// printed and the loop goes on: the next save may fix it.
+/// `args.files[0]` is safe to index — clap enforces
 /// `required = true` on the field at parse time.
 pub(crate) fn handle_with_watch(
   args: &args::Args,
-  mut once: impl FnMut() -> Result<(), Error>,
+  mut once: impl FnMut() -> Result<(), Failure>,
 ) -> ! {
-  if args.watch {
-    if let Err(error) = watch::watch_loop(&args.files[0], || {
-      // Errors are surfaced through the diagnostics path;
-      // the loop deliberately never bails on them.
-      let _ = once();
-    }) {
-      eprintln!("watch: {error}");
+  if !args.watch {
+    finish(once());
+  }
 
-      process::exit(EXIT_CODE_ERROR);
+  let watched = watch::watch_loop(&args.files[0], || match once() {
+    Ok(()) => {}
+    // A single run hands the code to the shell. A session that
+    // goes on has no other way to show it.
+    Err(Failure::Program(code)) => {
+      eprintln!("zo: the program exited with code {code}");
     }
+    Err(failure) => failure.report(),
+  });
 
-    process::exit(EXIT_CODE_SUCCESS);
-  }
-
-  match once() {
-    Ok(_) => process::exit(EXIT_CODE_SUCCESS),
-    Err(_) => process::exit(EXIT_CODE_ERROR),
-  }
+  finish(watched.map_err(|error| Failure::Launch(format!("watch: {error}"))))
 }
 
 /// Build search paths for module resolution: ZO_CORE_PATH
@@ -77,38 +157,36 @@ pub(crate) fn search_paths(input: &Path, quiet: bool) -> Vec<PathBuf> {
   paths
 }
 
-/// Reads source from a file, exiting on error.
-pub(crate) fn read_source(path: &Path) -> String {
+/// Reads source from a file.
+pub(crate) fn read_source(path: &Path) -> Result<String, Failure> {
   if !path.exists() {
-    eprintln!("Error: File not found: {}", path.display());
-
-    process::exit(EXIT_CODE_IO);
+    return Err(Failure::Io(format!(
+      "Error: File not found: {}",
+      path.display()
+    )));
   }
 
-  match std::fs::read_to_string(path) {
-    Ok(c) => c,
-    Err(error) => {
-      eprintln!("Error reading file {}: {error}", path.display());
-
-      process::exit(EXIT_CODE_IO);
-    }
-  }
+  std::fs::read_to_string(path).map_err(|error| {
+    Failure::Io(format!("Error reading file {}: {error}", path.display()))
+  })
 }
 
-/// Creates a fresh directory under the system temp directory,
-/// exiting on error. The name carries a random suffix and only the
-/// current user can enter it, so no other local user can guess the
-/// path or plant files in it before the compiler writes and runs a
-/// binary there. The directory is removed when the handle drops.
-pub(crate) fn private_temp_dir(prefix: &str) -> tempfile::TempDir {
-  match tempfile::Builder::new().prefix(prefix).tempdir() {
-    Ok(dir) => dir,
-    Err(error) => {
-      eprintln!("Error: cannot create a temporary directory: {error}");
-
-      process::exit(EXIT_CODE_IO);
-    }
-  }
+/// Creates a fresh directory under the system temp directory.
+/// The name carries a random suffix and only the current user can
+/// enter it, so no other local user can guess the path or plant
+/// files in it before the compiler writes and runs a binary
+/// there. The directory is removed when the handle drops.
+pub(crate) fn private_temp_dir(
+  prefix: &str,
+) -> Result<tempfile::TempDir, Failure> {
+  tempfile::Builder::new()
+    .prefix(prefix)
+    .tempdir()
+    .map_err(|error| {
+      Failure::Io(format!(
+        "Error: cannot create a temporary directory: {error}"
+      ))
+    })
 }
 
 // TODO: add `check` — scan, parse, analyze and report.

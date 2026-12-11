@@ -1,11 +1,10 @@
 use crate::args;
 use crate::cmd;
-use crate::cmd::Handle;
+use crate::cmd::{Failure, Handle};
 
 use zo_bundler::macos;
 use zo_codegen_backend::Webviewing;
 use zo_compiler::{Analyzed, Compiler, DiagnosticsConfig, Stage};
-use zo_error::Error;
 use zo_interner::Interner;
 use zo_sir::Sir;
 use zo_ui_protocol::ui::{has_image_extension, is_remote_url};
@@ -20,13 +19,13 @@ pub(crate) struct Build {
 }
 
 impl Build {
-  fn build(&self) -> Result<(), Error> {
-    let source_files: Vec<_> = self
+  fn build(&self) -> Result<(), Failure> {
+    let source_files = self
       .args
       .files
       .iter()
-      .map(|p| (p, cmd::read_source(p)))
-      .collect();
+      .map(|path| Ok((path, cmd::read_source(path)?)))
+      .collect::<Result<Vec<_>, Failure>>()?;
 
     let source = source_files[0].0;
     let mut compiler = self.configured_compiler(source);
@@ -54,7 +53,9 @@ impl Build {
       &stages,
       &self.args.output,
       self.args.out_dir.as_deref(),
-    )
+    )?;
+
+    Ok(())
   }
 
   /// A compiler carrying this command's search paths and diagnostics settings.
@@ -85,7 +86,7 @@ impl Build {
     compiler: &mut Compiler,
     source_files: &[(&PathBuf, String)],
     source: &Path,
-  ) -> Result<(), Error> {
+  ) -> Result<(), Failure> {
     let app =
       bundle_webview_app(compiler, &self.args, source, &source_files[0].1)?;
 
@@ -107,13 +108,14 @@ pub(crate) fn bundle_webview_app(
   args: &args::Args,
   source: &Path,
   source_code: &str,
-) -> Result<PathBuf, Error> {
+) -> Result<PathBuf, Failure> {
   let app = webview_app_path(args, source);
 
   let Some(name) = app.file_stem().and_then(|s| s.to_str()) else {
-    eprintln!("Error: cannot derive an app name from {}", app.display());
-
-    std::process::exit(crate::constants::EXIT_CODE_USAGE);
+    return Err(Failure::Usage(format!(
+      "Error: cannot derive an app name from {}",
+      app.display()
+    )));
   };
 
   compiler.set_webviewing(Webviewing::Yes);
@@ -134,7 +136,7 @@ pub(crate) fn bundle_webview_app(
     file_table,
   };
 
-  let staging = cmd::private_temp_dir("zo_build_webview_");
+  let staging = cmd::private_temp_dir("zo_build_webview_")?;
   let binary = staging.path().join(name);
 
   compiler.compile_analyzed(&analyzed, args.target.into(), &binary)?;
@@ -151,17 +153,9 @@ pub(crate) fn bundle_webview_app(
     assets: &assets,
   };
 
-  let bundled = macos::bundle(&spec);
-
-  // `process::exit` below skips destructors, so remove the staging
-  // directory before the result is inspected.
-  drop(staging);
-
-  if let Err(error) = bundled {
-    eprintln!("Error bundling webview app: {error}");
-
-    std::process::exit(crate::constants::EXIT_CODE_BUNDLE);
-  }
+  macos::bundle(&spec).map_err(|error| {
+    Failure::Bundle(format!("Error bundling webview app: {error}"))
+  })?;
 
   Ok(app)
 }
