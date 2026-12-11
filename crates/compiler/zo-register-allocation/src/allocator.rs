@@ -14,6 +14,7 @@ use zo_value::FunctionKind;
 use zo_value::ValueId;
 
 use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::FxHashSet as HashSet;
 
 /// A single register pool (GP or FP).
 struct RegPool {
@@ -1001,15 +1002,13 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
     }
   }
 
-  let mut store_names: Vec<Symbol> = Vec::new();
+  let mut store_names: HashSet<Symbol> = HashSet::default();
   let mut mutable_slots: u32 = 0;
 
   for i in 0..n {
     if let Insn::Store { name, ty_id, .. } = &insns[start + i]
-      && !store_names.contains(name)
+      && store_names.insert(*name)
     {
-      store_names.push(*name);
-
       // The type tables know the size of every array type. The
       // `ArrayTyDef` scan sees only the types first named in this
       // function, so it is the fallback for a caller with no

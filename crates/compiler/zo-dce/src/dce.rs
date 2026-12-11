@@ -1,6 +1,6 @@
 use zo_error::{Error, ErrorKind};
 use zo_interner::Symbol;
-use zo_liveness::{compute_value_ids, insn_def, visit_uses};
+use zo_liveness::{insn_def, visit_uses};
 use zo_reporter::rationale::report_rationale;
 use zo_reporter::report_error;
 use zo_sir::{Insn, Sir};
@@ -243,16 +243,12 @@ impl<'a> Dce<'a> {
       return;
     }
 
-    let num_values = self.sir.next_value_id;
-
     loop {
       let functions = find_functions(&self.sir.instructions);
 
       if functions.is_empty() {
         return;
       }
-
-      let value_ids = compute_value_ids(&self.sir.instructions);
 
       // Mark dead stores across every function, then compact
       // in a single `retain` pass — same O(dead × len) memmove
@@ -272,13 +268,8 @@ impl<'a> Dce<'a> {
           _ => Span::ZERO,
         };
 
-        let liveness = zo_liveness::analyze(
-          &self.sir.instructions,
-          start,
-          end,
-          &value_ids,
-          num_values,
-        );
+        let liveness =
+          zo_liveness::analyze_variables(&self.sir.instructions, start, end);
 
         for i in 0..(end - start) {
           let gi = start + i;

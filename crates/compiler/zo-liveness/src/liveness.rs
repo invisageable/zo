@@ -9,67 +9,200 @@ use zo_value::ValueId;
 
 use rustc_hash::FxHashMap as HashMap;
 
-/// Liveness analysis result for a function body.
-pub struct LivenessInfo {
-  /// Per-instruction (local index) live-in sets, keyed by
-  /// the per-function compact bit index. Translate
-  /// `ValueId` → bit through [`LivenessInfo::vid_map`] (or
-  /// the [`LivenessInfo::is_live_out`] / `is_live_in`
-  /// helpers).
-  pub live_in: Vec<BitVec>,
-  /// Per-instruction (local index) live-out sets, same
-  /// indexing as `live_in`.
-  pub live_out: Vec<BitVec>,
-  /// Per-instruction (local index) live-out sets for named
-  /// variables (Symbols). Bit index = var_map[symbol].
-  pub var_live_out: Vec<BitVec>,
-  /// Maps Symbol → bit index in var bitvectors.
-  pub var_map: HashMap<Symbol, usize>,
-  /// `ValueId.0` → bit index inside the per-function
-  /// `live_in` / `live_out` bitvectors. The per-function
-  /// keying replaces a prior whole-program-sized layout
-  /// where each BitVec was 689-795 bits but only 5-30
-  /// were used per function — this single change moved
-  /// liveness from ~55-60% of codegen to ~10%. Values
-  /// not referenced in this function are absent from the
-  /// map; querying them returns "not live".
-  pub vid_map: HashMap<u32, u32>,
+/// Marks a missing entry: a value with no bit, a successor that
+/// does not exist.
+const ABSENT: u32 = u32::MAX;
+
+/// Bits in one word of a liveness row.
+const WORD_BITS: usize = 64;
+
+/// How many table slots per instruction a function may spend on
+/// the dense value index before the index falls back to a hash
+/// map. A function's values are numbered in a run, so the dense
+/// table fits; the limit only stops a function that names two
+/// values numbered far apart from allocating the gap.
+const DENSE_SLOTS_PER_INSN: usize = 8;
+
+/// Slots the dense value index may always use, whatever the
+/// function's length.
+const DENSE_SLOTS_MIN: usize = 64;
+
+/// The bit a function gives each `ValueId` it names.
+enum ValueIndex {
+  /// `bits[value - base]`, [`ABSENT`] for a value the function
+  /// does not name.
+  Dense { base: u32, bits: Vec<u32> },
+  /// Values numbered too far apart for a table.
+  Sparse(HashMap<u32, u32>),
 }
 
-impl LivenessInfo {
-  /// Returns true if the named variable is live-out at
-  /// local instruction index `i`.
-  pub fn is_var_live_out(&self, i: usize, name: Symbol) -> bool {
-    if let Some(&bit) = self.var_map.get(&name) {
-      self.var_live_out[i].test(bit)
+impl ValueIndex {
+  /// An empty index for values in `low..=high`, named by a
+  /// function of `len` instructions.
+  fn new(low: u32, high: u32, len: usize) -> Self {
+    let span = (high as usize).saturating_sub(low as usize) + 1;
+
+    if low > high {
+      Self::Dense {
+        base: 0,
+        bits: Vec::new(),
+      }
+    } else if span <= DENSE_SLOTS_MIN + len * DENSE_SLOTS_PER_INSN {
+      Self::Dense {
+        base: low,
+        bits: vec![ABSENT; span],
+      }
     } else {
-      false
+      Self::Sparse(HashMap::default())
     }
   }
 
-  /// Returns true if `ValueId(vid_raw)` is live-out at
-  /// local instruction index `i`. Translates the
-  /// whole-program `ValueId` to the per-function bit
-  /// index; values not referenced in this function are
-  /// reported as not live.
+  /// The bit of `value`, taking `next` and advancing it when
+  /// the value has none yet.
   #[inline]
-  pub fn is_live_out_raw(&self, i: usize, vid_raw: u32) -> bool {
-    self
-      .vid_map
-      .get(&vid_raw)
-      .is_some_and(|&bit| self.live_out[i].test(bit as usize))
+  fn bit_or_insert(&mut self, value: u32, next: &mut u32) -> u32 {
+    let slot = match self {
+      Self::Dense { base, bits } => &mut bits[(value - *base) as usize],
+      Self::Sparse(bits) => bits.entry(value).or_insert(ABSENT),
+    };
+
+    if *slot == ABSENT {
+      *slot = *next;
+      *next += 1;
+    }
+
+    *slot
+  }
+
+  /// The bit of `value`, if the function names it.
+  #[inline]
+  fn bit(&self, value: u32) -> Option<u32> {
+    let bit = match self {
+      Self::Dense { base, bits } => {
+        *bits.get(value.checked_sub(*base)? as usize)?
+      }
+      Self::Sparse(bits) => *bits.get(&value)?,
+    };
+
+    (bit != ABSENT).then_some(bit)
   }
 }
 
-/// Backward bitvector liveness analysis over a function body.
+/// Which values are live after each instruction of a function
+/// body.
 ///
-/// Computes two layers of liveness:
-///   - **ValueId liveness** — used by dead instruction
-///     elimination and register allocation.
-///   - **Variable (Symbol) liveness** — used by dead variable
-///     (Store) elimination.
-///
-/// Both share the same CFG and fixed-point iteration.
+/// A liveness row per instruction costs instructions × values
+/// bits, which one long function turns into gigabytes. Rows are
+/// kept per basic block instead. Inside a block control only
+/// falls through, so what happens to a value after an
+/// instruction is read off the value's own events: its next use
+/// or definition in the block decides, and with neither left the
+/// block's live-out row does.
+pub struct LivenessInfo {
+  /// `ValueId` → bit inside a row.
+  index: ValueIndex,
+  /// Every use and definition of every value, grouped by the
+  /// value's bit and ascending inside a group. An event is
+  /// `instruction * 2`, plus [`EVENT_DEFINITION`] for a
+  /// definition, so the uses of an instruction sort before its
+  /// definition: an instruction reads its operands before it
+  /// writes its result.
+  events: Vec<u32>,
+  /// Where the group of each bit starts in `events`; one entry
+  /// past the last bit closes the last group.
+  event_starts: Vec<u32>,
+  /// The basic block of each instruction, by local index.
+  block_of: Vec<u32>,
+  /// The local index one past the last instruction of each
+  /// block.
+  block_ends: Vec<u32>,
+  /// One live-out row of `words` words per block.
+  live_out: Vec<u64>,
+  /// Words in one row.
+  words: usize,
+}
+
+/// The low bit of an event that is a definition.
+const EVENT_DEFINITION: u32 = 1;
+
+impl LivenessInfo {
+  /// Returns true if `ValueId(vid_raw)` is live-out at
+  /// local instruction index `i`. A value the function does
+  /// not name is not live.
+  #[inline]
+  pub fn is_live_out_raw(&self, i: usize, vid_raw: u32) -> bool {
+    let Some(bit) = self.index.bit(vid_raw) else {
+      return false;
+    };
+
+    let bit = bit as usize;
+    let block = self.block_of[i] as usize;
+    let events = &self.events
+      [self.event_starts[bit] as usize..self.event_starts[bit + 1] as usize];
+    let after = i as u32 * 2 + EVENT_DEFINITION;
+    let next = events.partition_point(|&event| event <= after);
+
+    match events.get(next) {
+      Some(&event) if event / 2 < self.block_ends[block] => {
+        event & EVENT_DEFINITION == 0
+      }
+      _ => {
+        let word = self.live_out[block * self.words + bit / WORD_BITS];
+
+        word >> (bit % WORD_BITS) & 1 == 1
+      }
+    }
+  }
+}
+
+/// True for an instruction control never falls out of into the
+/// next one without a choice: the last of its basic block.
+fn ends_block(insn: &Insn) -> bool {
+  matches!(
+    insn,
+    Insn::Jump { .. } | Insn::BranchIfNot { .. } | Insn::Return { .. }
+  )
+}
+
+/// The instructions control can reach next from the instruction
+/// at local index `i` of `insns[start..end]`, as local indices.
+/// An instruction has at most two; [`ABSENT`] fills the rest.
+fn successors(
+  insns: &[Insn],
+  i: usize,
+  labels: &HashMap<u32, u32>,
+) -> [u32; 2] {
+  let next = if i + 1 < insns.len() {
+    i as u32 + 1
+  } else {
+    ABSENT
+  };
+  let label = |target: &u32| labels.get(target).copied().unwrap_or(ABSENT);
+
+  match &insns[i] {
+    Insn::Jump { target } => [label(target), ABSENT],
+    Insn::BranchIfNot { target, .. } => [next, label(target)],
+    Insn::Return { .. } => [ABSENT, ABSENT],
+    _ => [next, ABSENT],
+  }
+}
+
+/// The local index of every label in `insns`.
+fn label_positions(insns: &[Insn]) -> HashMap<u32, u32> {
+  let mut labels = HashMap::default();
+
+  for (i, insn) in insns.iter().enumerate() {
+    if let Insn::Label { id } = insn {
+      labels.insert(*id, i as u32);
+    }
+  }
+
+  labels
+}
+
+/// Backward bitvector liveness of the `ValueId`s in the function
+/// body `insns[start..end]`, to a fixed point over its control
+/// flow.
 pub fn analyze(
   insns: &[Insn],
   start: usize,
@@ -77,206 +210,241 @@ pub fn analyze(
   value_ids: &[Option<ValueId>],
   _num_values: u32,
 ) -> LivenessInfo {
-  let n = end - start;
+  let body = &insns[start..end];
+  let n = body.len();
+  let mut low = u32::MAX;
+  let mut high = 0;
 
-  // --- assign bit indices to named variables ---
-
-  let mut var_map = HashMap::default();
-  let mut next_var_bit = 0usize;
-
-  for i in 0..n {
-    let gi = start + i;
-
-    if let Some(sym) = insn_var_def(&insns[gi]) {
-      var_map.entry(sym).or_insert_with(|| {
-        let bit = next_var_bit;
-        next_var_bit += 1;
-        bit
-      });
+  for (i, insn) in body.iter().enumerate() {
+    if let Some(vid) = value_ids[start + i] {
+      low = low.min(vid.0);
+      high = high.max(vid.0);
     }
 
-    if let Some(sym) = insn_var_use(&insns[gi]) {
-      var_map.entry(sym).or_insert_with(|| {
-        let bit = next_var_bit;
-        next_var_bit += 1;
-        bit
-      });
-    }
-  }
-
-  let nvars = next_var_bit;
-
-  // --- assign bit indices to per-function ValueIds ---
-  //
-  // Sizing the BitVecs to whole-program `num_values` was
-  // the dominant cost in codegen — every fixed-point
-  // round (~600 rounds × 270 calls) walked a 700-bit
-  // bitvec where only 5-30 bits were live. We instead
-  // collect every `ValueId` actually referenced in this
-  // function and pack them into a compact bit space.
-  let mut vid_map: HashMap<u32, u32> = HashMap::default();
-  let mut next_vid_bit = 0u32;
-
-  for i in 0..n {
-    let gi = start + i;
-
-    if let Some(vid) = value_ids[gi] {
-      vid_map.entry(vid.0).or_insert_with(|| {
-        let bit = next_vid_bit;
-        next_vid_bit += 1;
-        bit
-      });
-    }
-
-    visit_uses(&insns[gi], |u| {
-      if u.0 != u32::MAX {
-        vid_map.entry(u.0).or_insert_with(|| {
-          let bit = next_vid_bit;
-          next_vid_bit += 1;
-          bit
-        });
+    visit_uses(insn, |u| {
+      if u.0 != ABSENT {
+        low = low.min(u.0);
+        high = high.max(u.0);
       }
     });
   }
 
-  let nbits = next_vid_bit as usize;
+  // One walk hands out the bits, cuts the blocks and gathers
+  // each instruction's events as `(bit, event)`; the events are
+  // grouped by bit once the number of bits is known.
+  let mut index = ValueIndex::new(low, high, n);
+  let mut next_bit = 0;
+  let mut pending = Vec::with_capacity(n * 2);
+  let mut block_of = Vec::with_capacity(n);
+  let mut block_ends = Vec::new();
+  let mut labels = HashMap::default();
 
-  // --- defs and uses per local instruction ---
+  for (i, insn) in body.iter().enumerate() {
+    let is_label = matches!(insn, Insn::Label { .. });
 
-  let mut defs = vec![BitVec::new(nbits); n];
-  let mut uses = vec![BitVec::new(nbits); n];
+    if i > 0 && (is_label || ends_block(&body[i - 1])) {
+      block_ends.push(i as u32);
+    }
+
+    if let Insn::Label { id } = insn {
+      labels.insert(*id, i as u32);
+    }
+
+    block_of.push(block_ends.len() as u32);
+
+    visit_uses(insn, |u| {
+      if u.0 != ABSENT {
+        pending.push((index.bit_or_insert(u.0, &mut next_bit), i as u32 * 2));
+      }
+    });
+
+    if let Some(vid) = value_ids[start + i] {
+      pending.push((
+        index.bit_or_insert(vid.0, &mut next_bit),
+        i as u32 * 2 + EVENT_DEFINITION,
+      ));
+    }
+  }
+
+  if n > 0 {
+    block_ends.push(n as u32);
+  }
+
+  let bits = next_bit as usize;
+  let blocks = block_ends.len();
+  let words = bits.div_ceil(WORD_BITS);
+
+  // Counting sort by bit. `pending` is in instruction order, so
+  // each group comes out ascending. Counts sit one slot late:
+  // after the prefix sum `event_starts[bit + 1]` is where group
+  // `bit` starts, the fill below walks it to where the group
+  // ends, and that is where group `bit + 1` starts.
+  let mut event_starts = vec![0u32; bits + 2];
+
+  for &(bit, _) in &pending {
+    event_starts[bit as usize + 2] += 1;
+  }
+
+  for bit in 0..bits {
+    event_starts[bit + 2] += event_starts[bit + 1];
+  }
+
+  let mut events = vec![0u32; pending.len()];
+
+  // A block reads `exposed` values before it writes them and
+  // writes `defined` ones: the two sets its live-in is made of.
+  let mut exposed = vec![0u64; blocks * words];
+  let mut defined = vec![0u64; blocks * words];
+
+  for &(bit, event) in &pending {
+    let cursor = &mut event_starts[bit as usize + 1];
+
+    events[*cursor as usize] = event;
+    *cursor += 1;
+
+    let at = block_of[(event / 2) as usize] as usize * words
+      + bit as usize / WORD_BITS;
+    let mask = 1u64 << (bit as usize % WORD_BITS);
+
+    if event & EVENT_DEFINITION != 0 {
+      defined[at] |= mask;
+    } else if defined[at] & mask == 0 {
+      exposed[at] |= mask;
+    }
+  }
+
+  let block_succs = block_ends
+    .iter()
+    .map(|&block_end| {
+      successors(body, block_end as usize - 1, &labels).map(|succ| {
+        if succ == ABSENT {
+          ABSENT
+        } else {
+          block_of[succ as usize]
+        }
+      })
+    })
+    .collect::<Vec<_>>();
+
+  let mut live_in = vec![0u64; blocks * words];
+  let mut live_out = vec![0u64; blocks * words];
+  let mut changed = true;
+
+  while changed {
+    changed = false;
+
+    for block in (0..blocks).rev() {
+      for word in 0..words {
+        let mut out = 0;
+
+        for &succ in &block_succs[block] {
+          if succ != ABSENT {
+            out |= live_in[succ as usize * words + word];
+          }
+        }
+
+        let at = block * words + word;
+        let live = exposed[at] | (out & !defined[at]);
+
+        if out != live_out[at] || live != live_in[at] {
+          live_out[at] = out;
+          live_in[at] = live;
+          changed = true;
+        }
+      }
+    }
+  }
+
+  LivenessInfo {
+    index,
+    events,
+    event_starts,
+    block_of,
+    block_ends,
+    live_out,
+    words,
+  }
+}
+
+/// Which named variables are live after each instruction of a
+/// function body.
+pub struct VariableLiveness {
+  /// Per-instruction (local index) live-out sets. Bit index =
+  /// `var_map[symbol]`.
+  var_live_out: Vec<BitVec>,
+  /// Maps Symbol → bit index in the sets.
+  var_map: HashMap<Symbol, usize>,
+}
+
+impl VariableLiveness {
+  /// Returns true if the named variable is live-out at
+  /// local instruction index `i`.
+  pub fn is_var_live_out(&self, i: usize, name: Symbol) -> bool {
+    self
+      .var_map
+      .get(&name)
+      .is_some_and(|&bit| self.var_live_out[i].test(bit))
+  }
+}
+
+/// Backward bitvector liveness of the named variables in the
+/// function body `insns[start..end]`: a `Store` defines its
+/// variable, a local `Load` or a `Drop` uses it.
+pub fn analyze_variables(
+  insns: &[Insn],
+  start: usize,
+  end: usize,
+) -> VariableLiveness {
+  let n = end - start;
+  let mut var_map = HashMap::default();
+
+  for insn in &insns[start..end] {
+    for sym in [insn_var_def(insn), insn_var_use(insn)]
+      .into_iter()
+      .flatten()
+    {
+      let next = var_map.len();
+
+      var_map.entry(sym).or_insert(next);
+    }
+  }
+
+  let nvars = var_map.len();
   let mut var_defs = vec![BitVec::new(nvars); n];
   let mut var_uses = vec![BitVec::new(nvars); n];
 
-  for i in 0..n {
-    let gi = start + i;
-
-    // ValueId defs/uses.
-    if let Some(vid) = value_ids[gi]
-      && let Some(&bit) = vid_map.get(&vid.0)
-    {
-      defs[i].set(bit as usize);
+  for (i, insn) in insns[start..end].iter().enumerate() {
+    if let Some(sym) = insn_var_def(insn) {
+      var_defs[i].set(var_map[&sym]);
     }
 
-    visit_uses(&insns[gi], |u| {
-      if u.0 != u32::MAX
-        && let Some(&bit) = vid_map.get(&u.0)
-      {
-        uses[i].set(bit as usize);
-      }
-    });
-
-    // Variable (Symbol) defs/uses.
-    if let Some(sym) = insn_var_def(&insns[gi])
-      && let Some(&bit) = var_map.get(&sym)
-    {
-      var_defs[i].set(bit);
-    }
-
-    if let Some(sym) = insn_var_use(&insns[gi])
-      && let Some(&bit) = var_map.get(&sym)
-    {
-      var_uses[i].set(bit);
+    if let Some(sym) = insn_var_use(insn) {
+      var_uses[i].set(var_map[&sym]);
     }
   }
 
-  // --- label → local index map ---
-
-  let mut label_map = HashMap::default();
-
-  for i in 0..n {
-    if let Insn::Label { id } = &insns[start + i] {
-      label_map.insert(*id, i);
-    }
-  }
-
-  // --- successors ---
-
-  let mut succs = Vec::with_capacity(n);
-
-  for i in 0..n {
-    let gi = start + i;
-    let mut s = Vec::new();
-
-    match &insns[gi] {
-      Insn::Jump { target } => {
-        if let Some(&idx) = label_map.get(target) {
-          s.push(idx);
-        }
-      }
-      Insn::BranchIfNot { target, .. } => {
-        if i + 1 < n {
-          s.push(i + 1);
-        }
-
-        if let Some(&idx) = label_map.get(target) {
-          s.push(idx);
-        }
-      }
-      Insn::Return { .. } => {}
-      _ => {
-        if i + 1 < n {
-          s.push(i + 1);
-        }
-      }
-    }
-
-    succs.push(s);
-  }
-
-  // --- fixed-point iteration (both layers) ---
-
-  let mut live_in = vec![BitVec::new(nbits); n];
-  let mut live_out = vec![BitVec::new(nbits); n];
+  let body = &insns[start..end];
+  let labels = label_positions(body);
+  let succs = (0..n)
+    .map(|i| successors(body, i, &labels))
+    .collect::<Vec<_>>();
   let mut var_live_in = vec![BitVec::new(nvars); n];
   let mut var_live_out = vec![BitVec::new(nvars); n];
-
-  // Hoisted scratch buffers — recycled per insn per
-  // round via `copy_from` / `clear`. Replaces the prior
-  // `BitVec::new(...) + clone()` pattern that allocated
-  // 6 fresh BitVecs per insn per fixed-point round.
-  let mut new_out = BitVec::new(nbits);
-  let mut new_in = BitVec::new(nbits);
-  let mut tmp = BitVec::new(nbits);
   let mut var_new_out = BitVec::new(nvars);
   let mut var_new_in = BitVec::new(nvars);
   let mut var_tmp = BitVec::new(nvars);
-
   let mut changed = true;
 
   while changed {
     changed = false;
 
     for i in (0..n).rev() {
-      // --- ValueId layer ---
-
-      new_out.clear();
-
-      for &succ in &succs[i] {
-        new_out.union_with(&live_in[succ]);
-      }
-
-      if new_out != live_out[i] {
-        live_out[i].copy_from(&new_out);
-        changed = true;
-      }
-
-      new_in.copy_from(&uses[i]);
-      tmp.copy_from(&live_out[i]);
-      tmp.difference_with(&defs[i]);
-      new_in.union_with(&tmp);
-
-      if new_in != live_in[i] {
-        live_in[i].copy_from(&new_in);
-        changed = true;
-      }
-
-      // --- Variable (Symbol) layer ---
-
       var_new_out.clear();
 
       for &succ in &succs[i] {
-        var_new_out.union_with(&var_live_in[succ]);
+        if succ != ABSENT {
+          var_new_out.union_with(&var_live_in[succ as usize]);
+        }
       }
 
       if var_new_out != var_live_out[i] {
@@ -296,11 +464,8 @@ pub fn analyze(
     }
   }
 
-  LivenessInfo {
-    live_in,
-    live_out,
+  VariableLiveness {
     var_live_out,
     var_map,
-    vid_map,
   }
 }

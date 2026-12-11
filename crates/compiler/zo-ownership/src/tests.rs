@@ -26,6 +26,9 @@ fn make_sir(instructions: Vec<Insn>) -> Sir {
     node_cursor: 0,
     vec_elem_tys: std::collections::HashMap::new(),
     int_bases: std::collections::HashMap::new(),
+    definitions: Vec::new(),
+    definition_base: 0,
+    stores: Default::default(),
   }
 }
 
@@ -150,6 +153,9 @@ fn diagnostic_points_at_use_site_and_move_site() {
     node_cursor: 0,
     vec_elem_tys: std::collections::HashMap::new(),
     int_bases: std::collections::HashMap::new(),
+    definitions: Vec::new(),
+    definition_base: 0,
+    stores: Default::default(),
   };
 
   let _ = collect_errors();

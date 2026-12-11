@@ -13,4 +13,6 @@ pub use defuse::DefSites;
 pub use insn::{
   compute_value_ids, insn_def, insn_var_def, insn_var_use, visit_uses,
 };
-pub use liveness::{LivenessInfo, analyze};
+pub use liveness::{
+  LivenessInfo, VariableLiveness, analyze, analyze_variables,
+};

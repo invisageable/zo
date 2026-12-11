@@ -742,6 +742,10 @@ pub struct Executor<'a> {
   /// Global compile-time constants (`val` at module level).
   /// Visible from all functions.
   global_constants: Vec<Local>,
+  /// Position in `global_constants` of the first constant of
+  /// each name: an identifier that is no local resolves here
+  /// without a walk of the list.
+  global_constant_index: HashMap<Symbol, usize>,
   /// Pack-qualified constant lookup keyed by
   /// `(owning_pack, name)`. Populated alongside
   /// `global_constants` when `top_pack` is `Some(_)`.
@@ -1200,6 +1204,7 @@ impl<'a> Executor<'a> {
       checker: Checker::new(),
       pending_attributes: Vec::new(),
       global_constants: Vec::new(),
+      global_constant_index: HashMap::default(),
       pack_constants: HashMap::default(),
       type_params: Vec::new(),
       type_syntax_depth: 0,
@@ -2469,6 +2474,7 @@ impl<'a> Executor<'a> {
         if let Some(pack) = v.owning_pack {
           let gc_idx = self.global_constants.len();
           self.global_constants.push(v);
+          self.global_constant_index.entry(v.name).or_insert(gc_idx);
           self.pack_constants.insert((pack, v.name), gc_idx);
         }
 
@@ -2988,8 +2994,11 @@ impl<'a> Executor<'a> {
       let closure_node_idxs =
         std::mem::take(&mut self.deferred_closure_node_idxs);
 
+      let appended_from = self.sir.instructions.len();
+
       self.sir.instructions.extend(closures);
       self.sir.node_idxs.extend(closure_node_idxs);
+      self.sir.index_definitions_from(appended_from);
     }
 
     // Re-execute the Tree subtree of each queued
@@ -3166,9 +3175,12 @@ impl<'a> Executor<'a> {
   fn emit_array_ty_defs(&mut self) {
     let mut seen: HashSet<u32> = HashSet::default();
     let mut to_emit: Vec<(TyId, TyId, Option<u32>)> = Vec::new();
+    // One buffer for the whole walk: a fresh one per instruction
+    // is an allocation per instruction.
+    let mut ty_ids: Vec<TyId> = Vec::new();
 
     for insn in &self.sir.instructions {
-      let mut ty_ids: Vec<TyId> = Vec::new();
+      ty_ids.clear();
 
       match insn {
         Insn::ConstInt { ty_id, .. }
@@ -3209,7 +3221,7 @@ impl<'a> Executor<'a> {
         _ => {}
       }
 
-      for ty_id in ty_ids {
+      for &ty_id in &ty_ids {
         if seen.contains(&ty_id.0) {
           continue;
         }
@@ -4433,6 +4445,7 @@ impl<'a> Executor<'a> {
               .sir
               .node_idxs
               .splice(insert_pos..insert_pos, closure_node_idxs);
+            self.sir.index_definitions_from(insert_pos);
 
             // Adjust the enclosing function's fundef_idx
             // and body_start since we shifted instructions.
@@ -5233,9 +5246,9 @@ impl<'a> Executor<'a> {
           } else {
             // Check global constants (module-level val).
             let global = self
-              .global_constants
-              .iter()
-              .find(|c| c.name == sym)
+              .global_constant_index
+              .get(&sym)
+              .map(|&index| &self.global_constants[index])
               .map(|c| (c.value_id, c.ty_id));
 
             if let Some((gval, gty)) = global {
@@ -7458,28 +7471,25 @@ impl<'a> Executor<'a> {
       // SIR, get the local name, then resolve. Skip
       // mutable locals: their compile-time value is
       // stale after any reassignment (loop bodies).
-      for insn in sir.instructions.iter() {
-        if let Insn::Load {
-          dst,
+      if let Some(index) = sir.definition(sir_vid)
+        && let Insn::Load {
           src: LoadSource::Local(sym),
           ..
-        } = insn
-          && *dst == sir_vid
-          && let Some(local) = locals.iter().rev().find(|l| l.name == *sym)
+        } = &sir.instructions[index]
+        && let Some(local) = locals.iter().rev().find(|l| l.name == *sym)
+      {
+        if local.mutability == Mutability::Yes {
+          return None;
+        }
+
+        let lvi = local.value_id.0 as usize;
+
+        if lvi < values.kinds.len()
+          && matches!(values.kinds[lvi], Value::String)
         {
-          if local.mutability == Mutability::Yes {
-            return None;
-          }
+          let si = values.indices[lvi] as usize;
 
-          let lvi = local.value_id.0 as usize;
-
-          if lvi < values.kinds.len()
-            && matches!(values.kinds[lvi], Value::String)
-          {
-            let si = values.indices[lvi] as usize;
-
-            return Some(values.strings[si]);
-          }
+          return Some(values.strings[si]);
         }
       }
 
@@ -11403,15 +11413,10 @@ impl<'a> Executor<'a> {
       return false;
     }
 
-    if let Some(insn) = self
-      .sir
-      .instructions
-      .iter_mut()
-      .rev()
-      .find(|i| matches!(i, Insn::ConstInt { dst, .. } if *dst == sir_val))
+    if let Some(index) = self.sir.definition(sir_val)
       && let Insn::ConstInt {
         ty_id: cty, value, ..
-      } = insn
+      } = &mut self.sir.instructions[index]
     {
       let value = *value;
 
@@ -11454,15 +11459,10 @@ impl<'a> Executor<'a> {
       _ => return false,
     };
 
-    if let Some(insn) = self
-      .sir
-      .instructions
-      .iter_mut()
-      .rev()
-      .find(|i| matches!(i, Insn::ConstFloat { dst, .. } if *dst == sir_val))
+    if let Some(index) = self.sir.definition(sir_val)
       && let Insn::ConstFloat {
         ty_id: cty, value, ..
-      } = insn
+      } = &mut self.sir.instructions[index]
     {
       *cty = target_ty;
 
@@ -11953,6 +11953,10 @@ impl<'a> Executor<'a> {
 
           let gc_idx = self.global_constants.len();
           self.global_constants.push(constant_local);
+          self
+            .global_constant_index
+            .entry(constant_local.name)
+            .or_insert(gc_idx);
 
           if let Some(pack) = self.top_pack {
             self
@@ -18746,11 +18750,7 @@ impl<'a> Executor<'a> {
       };
 
     let scrutinee_sym = if let Some(sym) = tail_load_sym
-      && self
-        .sir
-        .instructions
-        .iter()
-        .any(|i| matches!(i, Insn::Store { name, .. } if *name == sym))
+      && self.sir.has_store(sym)
     {
       Some(sym)
     } else if let Some(sir_val) = self.sir_values.last().copied() {
@@ -18778,15 +18778,13 @@ impl<'a> Executor<'a> {
       // generic vars instead of the call's concrete `[Str,
       // Int]`. The bound path (`imu r := call()`) already
       // does this via `pending_decl`; the direct path didn't.
-      let call_name = self.sir.instructions.iter().rev().find_map(|insn| {
-        if let Insn::Call { dst, name, .. } = insn
-          && *dst == sir_val
-        {
-          Some(*name)
-        } else {
-          None
-        }
-      });
+      let call_name =
+        self.sir.definition(sir_val).and_then(|index| {
+          match &self.sir.instructions[index] {
+            Insn::Call { name, .. } => Some(*name),
+            _ => None,
+          }
+        });
 
       if let Some(cname) = call_name
         && let Some(fd) = self.find_fun(cname)
@@ -21310,29 +21308,30 @@ impl<'a> Executor<'a> {
   /// Replace folded operand instructions with `Nop` in-place
   /// and remove their annotations. Indices stay stable.
   fn nop_folded_operands(&mut self, lhs_sir: ValueId, rhs_sir: ValueId) {
-    for insn in self.sir.instructions.iter_mut() {
-      let dst = match insn {
-        Insn::ConstInt { dst, .. }
-        | Insn::ConstFloat { dst, .. }
-        | Insn::ConstBool { dst, .. }
-        | Insn::ConstString { dst, .. }
-        | Insn::BinOp { dst, .. }
-        | Insn::UnOp { dst, .. }
-        | Insn::Call { dst, .. }
-        | Insn::Load { dst, .. }
-        | Insn::ArrayLiteral { dst, .. }
-        | Insn::ArrayIndex { dst, .. }
-        | Insn::ArrayLen { dst, .. }
-        | Insn::TupleLiteral { dst, .. }
-        | Insn::TupleIndex { dst, .. }
-        | Insn::EnumConstruct { dst, .. }
-        | Insn::StructConstruct { dst, .. } => Some(*dst),
-        Insn::Template { id, .. } => Some(*id),
-        _ => None,
+    for operand in [lhs_sir, rhs_sir] {
+      let Some(index) = self.sir.definition(operand) else {
+        continue;
       };
 
-      if dst == Some(lhs_sir) || dst == Some(rhs_sir) {
-        *insn = Insn::Nop;
+      if matches!(
+        self.sir.instructions[index],
+        Insn::ConstInt { .. }
+          | Insn::ConstFloat { .. }
+          | Insn::ConstBool { .. }
+          | Insn::ConstString { .. }
+          | Insn::BinOp { .. }
+          | Insn::UnOp { .. }
+          | Insn::Call { .. }
+          | Insn::Load { .. }
+          | Insn::ArrayLiteral { .. }
+          | Insn::ArrayIndex { .. }
+          | Insn::ArrayLen { .. }
+          | Insn::TupleLiteral { .. }
+          | Insn::TupleIndex { .. }
+          | Insn::EnumConstruct { .. }
+          | Insn::StructConstruct { .. }
+      ) {
+        self.sir.instructions[index] = Insn::Nop;
       }
     }
 
@@ -23634,9 +23633,9 @@ impl<'a> Executor<'a> {
     let doubtful = std::mem::take(&mut self.doubtful_int_consts);
 
     for vid in doubtful {
-      let found = self.sir.instructions.iter().position(
-        |insn| matches!(insn, Insn::ConstInt { dst, .. } if *dst == vid),
-      );
+      let found = self.sir.definition(vid).filter(|&index| {
+        matches!(self.sir.instructions[index], Insn::ConstInt { .. })
+      });
 
       let Some(position) = found else {
         continue;
@@ -26221,19 +26220,14 @@ impl<'a> Executor<'a> {
     let sir_vid = sir_vid?;
 
     // Find the Load instruction for this SIR value.
-    let sym = self.sir.instructions.iter().find_map(|insn| {
-      if let Insn::Load {
-        dst,
-        src: LoadSource::Local(sym),
-        ..
-      } = insn
-        && dst == sir_vid
-      {
-        Some(*sym)
-      } else {
-        None
-      }
-    })?;
+    let Insn::Load {
+      src: LoadSource::Local(sym),
+      ..
+    } = &self.sir.instructions[self.sir.definition(*sir_vid)?]
+    else {
+      return None;
+    };
+    let sym = *sym;
 
     // Check if the local's value is a template.
     let local = self.lookup_local(sym)?;

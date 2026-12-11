@@ -7,6 +7,7 @@ pub(crate) mod directives;
 pub(crate) mod errors;
 pub(crate) mod expression_templates;
 pub(crate) mod generics;
+pub(crate) mod matches;
 pub(crate) mod modules;
 pub(crate) mod precedence;
 pub(crate) mod styles;

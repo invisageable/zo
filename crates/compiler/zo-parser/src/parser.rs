@@ -1051,6 +1051,11 @@ impl<'a> Parser<'a> {
   fn handle_rbrace_closer(&mut self) {
     self.flush_expr();
 
+    // Last match arm with no trailing comma: `_ => return 2 }`.
+    // The `}` is the boundary of the `return`, as the comma is
+    // for the arms before it.
+    self.close_return_at_boundary();
+
     // Inline closure boundary: `@click={fn() => expr}`.
     // The `}` belongs to the enclosing LBrace, not the Fn.
     // Close the Fn introducer first so the LBrace handler
@@ -1367,6 +1372,11 @@ impl<'a> Parser<'a> {
 
     // Comma separates parameters, array elements, or expressions
     self.flush_expr();
+
+    // Match-arm return: `0 => return 1,`. A `return` ends at
+    // `;` everywhere else; here the comma is its boundary.
+    self.close_return_at_boundary();
+
     self.emit_node(Token::Comma);
 
     // Stay in current list-like state
@@ -1384,6 +1394,35 @@ impl<'a> Parser<'a> {
     {
       // In array literal, continue with next element
       self.state = ParserState::Expression;
+    }
+  }
+
+  /// Closes a `return` that a `,` or a `}` ends in place of a
+  /// `;`, with the ternary or the expression closure that is its
+  /// value: `0 => return when c ? a : b,`. Left open, the
+  /// `return` adopts every later node, and each enclosing block
+  /// then runs to the end of the file.
+  ///
+  /// A value that opened a `(`, `[` or `{` has that introducer
+  /// on top, so a comma inside it closes nothing.
+  fn close_return_at_boundary(&mut self) {
+    let value_introducers = self
+      .introducer_stack
+      .iter()
+      .rev()
+      .take_while(|i| matches!(i.token, Token::When | Token::Fn))
+      .count();
+    let return_position = self
+      .introducer_stack
+      .len()
+      .checked_sub(value_introducers + 1);
+
+    if return_position
+      .is_some_and(|at| self.introducer_stack[at].token == Token::Return)
+    {
+      for _ in 0..=value_introducers {
+        self.close_introducer();
+      }
     }
   }
 

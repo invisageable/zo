@@ -7,6 +7,8 @@ use zo_ty::TyId;
 use zo_ui_protocol::{Attr, StyleScope, UiCommand};
 use zo_value::{FunctionKind, Pubness, ValueId};
 
+use rustc_hash::FxHashMap;
+
 /// Reactive bindings carried by `Insn::Template`. Split by
 /// target kind so the runtime can dispatch patches without
 /// introspecting variant shapes at every step.
@@ -327,7 +329,36 @@ pub struct Sir {
   /// `ConstInt` and each use of a base-tagged binding so codegen
   /// can format the value in that base at a `showln` site.
   pub int_bases: std::collections::HashMap<u32, Base>,
+  /// Instruction index of the latest definition of each value,
+  /// by `ValueId - definition_base`; [`NO_DEFINITION`] for a
+  /// value with none. It
+  /// answers "which instruction made this value" without a walk
+  /// of the stream. Templates are left out: their ids come from
+  /// another numbering and can equal a value's.
+  ///
+  /// An entry can go stale when an instruction is replaced or
+  /// removed, so [`Sir::definition`] checks the instruction it
+  /// points at. Only execution keeps it; later passes neither
+  /// read nor maintain it.
+  #[serde(skip)]
+  pub definitions: Vec<u32>,
+  /// The lowest `ValueId` `definitions` has an entry for. A
+  /// stream made for one closure starts its values where the
+  /// program's stream stood, and a table from zero would cost
+  /// each closure the size of the program.
+  #[serde(skip)]
+  pub definition_base: u32,
+  /// Instruction index of a `Store` to each variable name: the
+  /// answer to "was this name ever stored to" without a walk of
+  /// the stream. Checked on read like `definitions`, and kept by
+  /// execution only.
+  #[serde(skip)]
+  pub stores: FxHashMap<Symbol, u32>,
 }
+
+/// The [`Sir::definitions`] entry of a value no instruction
+/// defines.
+const NO_DEFINITION: u32 = u32::MAX;
 
 impl Sir {
   /// Every stylesheet's CSS in the program — a top-level `$: {}`
@@ -450,6 +481,9 @@ impl Sir {
       node_cursor: 0,
       vec_elem_tys: std::collections::HashMap::new(),
       int_bases: std::collections::HashMap::new(),
+      definitions: Vec::new(),
+      definition_base: 0,
+      stores: FxHashMap::default(),
     }
   }
 
@@ -510,8 +544,83 @@ impl Sir {
 
     self.instructions.push(insn);
     self.node_idxs.push(self.node_cursor);
+    self.record_definition(self.instructions.len() - 1);
 
     value_id
+  }
+
+  /// Records the instruction at `index` as the definition of
+  /// the value it makes, if it makes one.
+  #[inline]
+  fn record_definition(&mut self, index: usize) {
+    if let Insn::Store { name, .. } = self.instructions[index] {
+      if !self.has_store(name) {
+        self.stores.insert(name, index as u32);
+      }
+
+      return;
+    }
+
+    let insn = &self.instructions[index];
+    let value = insn.value_id().0;
+
+    if value == NO_DEFINITION || matches!(insn, Insn::Template { .. }) {
+      return;
+    }
+
+    if self.definitions.is_empty() {
+      self.definition_base = value;
+    } else if value < self.definition_base {
+      let missing = (self.definition_base - value) as usize;
+
+      self
+        .definitions
+        .splice(0..0, std::iter::repeat_n(NO_DEFINITION, missing));
+      self.definition_base = value;
+    }
+
+    let slot = (value - self.definition_base) as usize;
+
+    if slot >= self.definitions.len() {
+      self.definitions.resize(slot + 1, NO_DEFINITION);
+    }
+
+    self.definitions[slot] = index as u32;
+  }
+
+  /// Records again every definition from instruction `start` to
+  /// the end. Call it after instructions were inserted or
+  /// appended without [`Sir::emit`], which moves the ones behind
+  /// them.
+  pub fn index_definitions_from(&mut self, start: usize) {
+    for index in start..self.instructions.len() {
+      self.record_definition(index);
+    }
+  }
+
+  /// True when the stream holds a `Store` to the variable
+  /// `name`.
+  #[inline]
+  pub fn has_store(&self, name: Symbol) -> bool {
+    self.stores.get(&name).is_some_and(|&index| {
+      matches!(
+        self.instructions.get(index as usize),
+        Some(Insn::Store { name: stored, .. }) if *stored == name
+      )
+    })
+  }
+
+  /// The index of the instruction that defines `value`, or
+  /// `None` when no instruction does: the value is a template,
+  /// or its instruction was replaced or removed.
+  #[inline]
+  pub fn definition(&self, value: ValueId) -> Option<usize> {
+    let slot = value.0.checked_sub(self.definition_base)?;
+    let index = *self.definitions.get(slot as usize)? as usize;
+    let insn = self.instructions.get(index)?;
+
+    (insn.value_id() == value && !matches!(insn, Insn::Template { .. }))
+      .then_some(index)
   }
 
   /// Rolls back every instruction emitted past `len` — component
@@ -1998,5 +2107,132 @@ mod tests {
       sir.ui_commands(&interner),
       vec![UiCommand::Text("hello".into())],
     );
+  }
+
+  /// A constant that defines `dst`.
+  fn constant(dst: u32) -> Insn {
+    Insn::ConstInt {
+      dst: ValueId(dst),
+      value: 0,
+      ty_id: TyId(0),
+    }
+  }
+
+  #[test]
+  fn definition_finds_the_emitting_instruction() {
+    let mut sir = Sir::new();
+
+    sir.emit(Insn::Label { id: 0 });
+    sir.emit(constant(4));
+    sir.emit(constant(2));
+
+    assert_eq!(sir.definition(ValueId(4)), Some(1));
+    assert_eq!(sir.definition(ValueId(2)), Some(2));
+    assert_eq!(sir.definition(ValueId(3)), None);
+    assert_eq!(sir.definition(ValueId(900)), None);
+    assert_eq!(sir.definition(ValueId(u32::MAX)), None);
+  }
+
+  #[test]
+  fn definition_forgets_a_replaced_or_removed_instruction() {
+    let mut sir = Sir::new();
+
+    sir.emit(constant(0));
+    sir.emit(constant(1));
+    sir.instructions[0] = Insn::Nop;
+
+    assert_eq!(sir.definition(ValueId(0)), None);
+
+    sir.truncate(1);
+
+    assert_eq!(sir.definition(ValueId(1)), None);
+
+    sir.emit(constant(7));
+
+    assert_eq!(sir.definition(ValueId(1)), None);
+    assert_eq!(sir.definition(ValueId(7)), Some(1));
+  }
+
+  #[test]
+  fn definition_follows_instructions_moved_by_an_insert() {
+    let mut sir = Sir::new();
+
+    sir.emit(constant(0));
+    sir.emit(constant(1));
+    sir.instructions.splice(1..1, [constant(5), constant(6)]);
+    sir.index_definitions_from(1);
+
+    assert_eq!(sir.definition(ValueId(0)), Some(0));
+    assert_eq!(sir.definition(ValueId(5)), Some(1));
+    assert_eq!(sir.definition(ValueId(6)), Some(2));
+    assert_eq!(sir.definition(ValueId(1)), Some(3));
+  }
+
+  #[test]
+  fn definition_table_starts_at_the_first_value() {
+    let mut sir = Sir::new();
+
+    sir.emit(constant(1_000_000));
+    sir.emit(constant(1_000_002));
+
+    assert_eq!(sir.definitions.len(), 3);
+    assert_eq!(sir.definition(ValueId(1_000_000)), Some(0));
+    assert_eq!(sir.definition(ValueId(1_000_002)), Some(1));
+    assert_eq!(sir.definition(ValueId(1_000_001)), None);
+    assert_eq!(sir.definition(ValueId(5)), None);
+
+    sir.emit(constant(999_998));
+
+    assert_eq!(sir.definition(ValueId(999_998)), Some(2));
+    assert_eq!(sir.definition(ValueId(1_000_000)), Some(0));
+    assert_eq!(sir.definition(ValueId(1_000_002)), Some(1));
+  }
+
+  #[test]
+  fn has_store_tracks_the_stream() {
+    let name = Symbol::new(1);
+    let other = Symbol::new(2);
+    let store = |name| Insn::Store {
+      name,
+      value: ValueId(0),
+      ty_id: TyId(0),
+    };
+    let mut sir = Sir::new();
+
+    sir.emit(constant(0));
+
+    assert!(!sir.has_store(name));
+
+    sir.emit(store(name));
+    sir.emit(store(name));
+
+    assert!(sir.has_store(name));
+    assert!(!sir.has_store(other));
+
+    sir.truncate(1);
+
+    assert!(!sir.has_store(name));
+
+    sir.emit(store(other));
+    sir.emit(store(name));
+
+    assert!(sir.has_store(name));
+    assert!(sir.has_store(other));
+  }
+
+  #[test]
+  fn definition_leaves_templates_out() {
+    let mut sir = Sir::new();
+
+    sir.emit(constant(3));
+    sir.emit(Insn::Template {
+      id: ValueId(3),
+      name: None,
+      ty_id: TyId(0),
+      commands: Vec::new(),
+      bindings: Default::default(),
+    });
+
+    assert_eq!(sir.definition(ValueId(3)), Some(0));
   }
 }
