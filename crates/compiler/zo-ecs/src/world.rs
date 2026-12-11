@@ -59,7 +59,7 @@ impl World {
 
     // Pre-create the empty archetype as index 0.
     let empty_key = ArchetypeKey::empty();
-    w.archetypes.push(Archetype::new(empty_key.clone(), &[]));
+    w.archetypes.push(Archetype::new(&[]));
     w.archetype_index.insert(empty_key, 0);
 
     w
@@ -279,7 +279,7 @@ impl World {
           .iter()
           .map(|id| (*id, self.registry.info(*id)))
           .collect();
-        let archetype = Archetype::new(key.clone(), &infos);
+        let archetype = Archetype::new(&infos);
 
         let idx = self.archetypes.len() as u32;
         self.archetypes.push(archetype);

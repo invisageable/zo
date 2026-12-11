@@ -504,9 +504,7 @@ pub struct Executor<'a> {
   /// lives in a sub-struct, not the root type. Carries the
   /// read recovered from the last `TupleIndex` so finalize
   /// emits `BinOp + FieldStore` directly, at any depth.
-  /// `(base, field_idx, field_ty, old_val, op, root, span)`.
-  pending_compound_field:
-    Option<(ValueId, u32, TyId, ValueId, BinOp, Symbol, Span)>,
+  pending_compound_field: Option<PendingCompoundField>,
   /// Array context stack — one entry per open `[ ... ]`.
   array_ctx: Vec<ArrayCtx>,
   /// Root variable of the most recently closed index expression
@@ -533,22 +531,17 @@ pub struct Executor<'a> {
   /// `BinOp` + `ArrayStore` — without it the element store was
   /// dropped (silent no-op) and the stale read leaked a stray
   /// value onto the stack.
-  ///
-  /// (array, index, old_val, op, root, elem_ty, span)
-  pending_compound_array:
-    Option<(ValueId, ValueId, ValueId, BinOp, Symbol, TyId, Span)>,
+  pending_compound_array: Option<PendingCompoundArray>,
   /// Pending struct field assignment `p.field = expr`,
   /// deferred to Semicolon. Without this, the assignment was
   /// a silent no-op outside `apply` methods — the LHS was
   /// pushed onto the stacks (as a `TupleIndex` read), the
   /// RHS was evaluated, and Semicolon dropped both.
-  /// `(recv_sir, field_idx, field_ty, recv_name, span)`.
-  pending_field_assign: Option<(ValueId, u32, TyId, Symbol, Span)>,
+  pending_field_assign: Option<PendingFieldAssign>,
   /// Tuple context stack: stack_depth_at_open.
   tuple_ctx: Vec<usize>,
   /// Deferred binary operators waiting for RHS group to close.
-  /// (op, lhs_value, lhs_ty, lhs_sir, node_idx)
-  deferred_binops: Vec<(BinOp, ValueId, TyId, ValueId, usize)>,
+  deferred_binops: Vec<DeferredBinop>,
   /// Deferred short-circuit logical ops waiting for RHS to
   /// be pushed onto the stacks. Each entry records the
   /// synthetic sink local and the end label emitted at the
@@ -633,14 +626,13 @@ pub struct Executor<'a> {
   /// monomorphization — the receiver's args become the
   /// substitutions for the method's `$T`.
   local_struct_type_args: HashMap<u32, Vec<TyId>>,
-  /// Stack of pending enum constructions: (enum_name,
-  /// variant_disc, variant_field_count, ty_id). One entry
+  /// Stack of pending enum constructions. One entry
   /// per opened `Type::Variant(` not yet closed by its
   /// matching `)`. Stack (not Option) so nested
   /// constructions like `Outer::Wrap(Inner::A(42))` don't
   /// overwrite each other — the inner finalizes first,
   /// the outer pops at its own RParen.
-  pending_enum_construct: Vec<(Symbol, u32, u32, TyId, usize)>,
+  pending_enum_construct: Vec<PendingEnumConstruct>,
   /// Current `apply Type` context — the type name being
   /// applied. Methods get mangled as `Type::method`.
   apply_context: Option<Symbol>,
@@ -1070,6 +1062,89 @@ struct ArrayCtx {
   depth: usize,
   array_name: Option<Symbol>,
   ellipsis_at: Option<usize>,
+}
+
+/// A nested field compound assign (`a.b.c op= expr`) waiting
+/// for its right-hand side.
+struct PendingCompoundField {
+  /// The sub-struct that holds the field.
+  base: ValueId,
+  /// The field's position in that struct.
+  field_idx: u32,
+  /// The field's type.
+  field_ty: TyId,
+  /// The field's value, read before the right-hand side.
+  old_val: ValueId,
+  /// The operator of the assign.
+  op: BinOp,
+  /// The variable the path starts at, for the mutability check.
+  root: Symbol,
+  /// Where the target is written.
+  span: Span,
+}
+
+/// An array element compound assign (`a[i] op= expr`) waiting
+/// for its right-hand side.
+struct PendingCompoundArray {
+  /// The array.
+  array: ValueId,
+  /// The element's index.
+  index: ValueId,
+  /// The element's value, read before the right-hand side.
+  old_val: ValueId,
+  /// The operator of the assign.
+  op: BinOp,
+  /// The array's variable, for the mutability check.
+  root: Symbol,
+  /// The element type.
+  elem_ty: TyId,
+  /// Where the target is written.
+  span: Span,
+}
+
+/// A struct field assign (`p.field = expr`) waiting for its
+/// right-hand side.
+struct PendingFieldAssign {
+  /// The struct that holds the field.
+  recv_sir: ValueId,
+  /// The field's position in that struct.
+  field_idx: u32,
+  /// The field's type.
+  field_ty: TyId,
+  /// The receiver's variable.
+  recv_name: Symbol,
+  /// Where the target is written.
+  span: Span,
+}
+
+/// A binary operator whose right-hand side is a group that has
+/// not closed yet.
+struct DeferredBinop {
+  /// The operator.
+  op: BinOp,
+  /// The left operand's compile-time value.
+  lhs: ValueId,
+  /// The left operand's type.
+  lhs_ty: TyId,
+  /// The left operand's SIR value.
+  lhs_sir: ValueId,
+  /// The operator's node in the tree.
+  node_idx: usize,
+}
+
+/// A tuple variant construction (`Type::Variant(`) whose `)` has
+/// not come yet.
+struct PendingEnumConstruct {
+  /// The enum's name.
+  enum_name: Symbol,
+  /// The variant's discriminant.
+  discriminant: u32,
+  /// How many payload fields the variant has.
+  field_count: u32,
+  /// The enum's type.
+  ty_id: TyId,
+  /// The node of the `(` that opened the payload.
+  lparen: usize,
 }
 
 struct PendingDecl {
@@ -1842,8 +1917,7 @@ impl<'a> Executor<'a> {
   /// value, so the emitted `FnAddr` is dead there and DCE
   /// reclaims it.
   fn emit_fn_addr(&mut self, callee: Symbol) -> ValueId {
-    let dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let dst = self.sir.next_value();
 
     let callee_pack = self.callee_pack_of(callee);
 
@@ -1864,8 +1938,7 @@ impl<'a> Executor<'a> {
     callee: Symbol,
     captures: Vec<ValueId>,
   ) -> ValueId {
-    let dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let dst = self.sir.next_value();
 
     let callee_pack = self.callee_pack_of(callee);
 
@@ -3709,15 +3782,20 @@ impl<'a> Executor<'a> {
         // Only pop when the RParen matches the LParen that
         // opened the variant — inner calls like `Type::m(x)`
         // inside the payload must not steal the entry.
-        let closes_enum = self.pending_enum_construct.last().is_some_and(
-          |&(_, _, _, _, lparen)| {
+        let closes_enum =
+          self.pending_enum_construct.last().is_some_and(|pending| {
             let matching = self.find_matching_lparen(idx);
 
-            matching == Some(lparen)
-          },
-        );
+            matching == Some(pending.lparen)
+          });
 
-        if let Some((enum_name, disc, field_count, ty_id, _)) = closes_enum
+        if let Some(PendingEnumConstruct {
+          enum_name,
+          discriminant: disc,
+          field_count,
+          ty_id,
+          ..
+        }) = closes_enum
           .then(|| self.pending_enum_construct.pop())
           .flatten()
         {
@@ -3848,9 +3926,7 @@ impl<'a> Executor<'a> {
             }
           }
 
-          let dst = ValueId(self.sir.next_value_id);
-
-          self.sir.next_value_id += 1;
+          let dst = self.sir.next_value();
 
           let sv = self.sir.emit(Insn::EnumConstruct {
             dst,
@@ -3930,9 +4006,7 @@ impl<'a> Executor<'a> {
             let tuple_ty_id = self.ty_checker.ty_table.intern_tuple(elem_tys);
             let ty_id = self.ty_checker.intern_ty(Ty::Tuple(tuple_ty_id));
             let ty_id = self.bounded_ty(ty_id, idx);
-            let dst = ValueId(self.sir.next_value_id);
-
-            self.sir.next_value_id += 1;
+            let dst = self.sir.next_value();
 
             let sv = self.sir.emit(Insn::TupleLiteral {
               dst,
@@ -4699,8 +4773,7 @@ impl<'a> Executor<'a> {
             .peek_expected_int_ty()
             .unwrap_or_else(|| self.ty_checker.int_type());
 
-          let dst = ValueId(self.sir.next_value_id);
-          self.sir.next_value_id += 1;
+          let dst = self.sir.next_value();
 
           let sir_value = self.sir.emit(Insn::ConstInt { dst, value, ty_id });
 
@@ -4746,8 +4819,7 @@ impl<'a> Executor<'a> {
             ty_id,
           );
 
-          let dst = ValueId(self.sir.next_value_id);
-          self.sir.next_value_id += 1;
+          let dst = self.sir.next_value();
 
           let sir_value = self.sir.emit(Insn::ConstFloat { dst, value, ty_id });
           let value_id = self.values.store_float(value);
@@ -4765,8 +4837,7 @@ impl<'a> Executor<'a> {
 
       Token::True => {
         let ty_id = self.ty_checker.bool_type();
-        let dst = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let dst = self.sir.next_value();
 
         let sir_value = self.sir.emit(Insn::ConstBool {
           dst,
@@ -4789,8 +4860,7 @@ impl<'a> Executor<'a> {
         let ty_id = self.ty_checker.bool_type();
 
         // Emit SIR instruction for boolean constant
-        let dst = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let dst = self.sir.next_value();
 
         let sir_value = self.sir.emit(Insn::ConstBool {
           dst,
@@ -4816,8 +4886,7 @@ impl<'a> Executor<'a> {
           let value = self.literals.char_literals[lit_idx as usize] as u64;
           let ty_id = self.ty_checker.char_type();
 
-          let dst = ValueId(self.sir.next_value_id);
-          self.sir.next_value_id += 1;
+          let dst = self.sir.next_value();
 
           let sir_value = self.sir.emit(Insn::ConstInt { dst, value, ty_id });
           let value_id = self.values.store_int(value);
@@ -4838,8 +4907,7 @@ impl<'a> Executor<'a> {
           let symbol = self.literals.string_literals[lit_idx as usize];
           let ty_id = self.ty_checker.bytes_type();
 
-          let dst = ValueId(self.sir.next_value_id);
-          self.sir.next_value_id += 1;
+          let dst = self.sir.next_value();
 
           let sir_value =
             self.sir.emit(Insn::ConstString { dst, symbol, ty_id });
@@ -4867,8 +4935,7 @@ impl<'a> Executor<'a> {
           for seg in &segments {
             match seg {
               InterpSegment::Literal(sym) => {
-                let dst = ValueId(self.sir.next_value_id);
-                self.sir.next_value_id += 1;
+                let dst = self.sir.next_value();
 
                 self.sir.emit(Insn::ConstString {
                   dst,
@@ -4882,8 +4949,7 @@ impl<'a> Executor<'a> {
                 let local_info = self.lookup_local(*sym).map(|l| l.ty_id);
 
                 if let Some(var_ty) = local_info {
-                  let load_dst = ValueId(self.sir.next_value_id);
-                  self.sir.next_value_id += 1;
+                  let load_dst = self.sir.next_value();
 
                   self.sir.emit(Insn::Load {
                     dst: load_dst,
@@ -4894,8 +4960,7 @@ impl<'a> Executor<'a> {
                   if var_ty == str_ty {
                     seg_vids.push(load_dst);
                   } else {
-                    let conv_dst = ValueId(self.sir.next_value_id);
-                    self.sir.next_value_id += 1;
+                    let conv_dst = self.sir.next_value();
 
                     self.sir.emit(Insn::ToStr {
                       dst: conv_dst,
@@ -4917,8 +4982,7 @@ impl<'a> Executor<'a> {
 
             (vid, vid)
           } else {
-            let dst = ValueId(self.sir.next_value_id);
-            self.sir.next_value_id += 1;
+            let dst = self.sir.next_value();
 
             let sir_val = self.sir.emit(Insn::StringFormat {
               dst,
@@ -4954,8 +5018,7 @@ impl<'a> Executor<'a> {
         if let Some(NodeValue::Symbol(symbol)) = self.node_value(idx) {
           let ty_id = self.ty_checker.str_type();
 
-          let dst = ValueId(self.sir.next_value_id);
-          self.sir.next_value_id += 1;
+          let dst = self.sir.next_value();
 
           let sir_value =
             self.sir.emit(Insn::ConstString { dst, symbol, ty_id });
@@ -4994,9 +5057,7 @@ impl<'a> Executor<'a> {
           .map(|l| (l.value_id, l.ty_id, l.local_kind));
 
         if let Some((_, ty_id, LocalKind::Parameter)) = local_info {
-          let dst = ValueId(self.sir.next_value_id);
-
-          self.sir.next_value_id += 1;
+          let dst = self.sir.next_value();
 
           // self is always param 0.
           let src = LoadSource::Param(0);
@@ -5080,8 +5141,7 @@ impl<'a> Executor<'a> {
                     let ii = self.values.indices[vi] as usize;
                     let v = self.values.ints[ii];
 
-                    let dst = ValueId(self.sir.next_value_id);
-                    self.sir.next_value_id += 1;
+                    let dst = self.sir.next_value();
 
                     self.sir.emit(Insn::ConstInt {
                       dst,
@@ -5093,8 +5153,7 @@ impl<'a> Executor<'a> {
                     let fi = self.values.indices[vi] as usize;
                     let v = self.values.floats[fi];
 
-                    let dst = ValueId(self.sir.next_value_id);
-                    self.sir.next_value_id += 1;
+                    let dst = self.sir.next_value();
 
                     self.sir.emit(Insn::ConstFloat {
                       dst,
@@ -5106,8 +5165,7 @@ impl<'a> Executor<'a> {
                     let bi = self.values.indices[vi] as usize;
                     let v = self.values.bools[bi];
 
-                    let dst = ValueId(self.sir.next_value_id);
-                    self.sir.next_value_id += 1;
+                    let dst = self.sir.next_value();
 
                     self.sir.emit(Insn::ConstBool {
                       dst,
@@ -5119,8 +5177,7 @@ impl<'a> Executor<'a> {
                     let si = self.values.indices[vi] as usize;
                     let s = self.values.strings[si];
 
-                    let dst = ValueId(self.sir.next_value_id);
-                    self.sir.next_value_id += 1;
+                    let dst = self.sir.next_value();
 
                     self.sir.emit(Insn::ConstString {
                       dst,
@@ -5157,9 +5214,7 @@ impl<'a> Executor<'a> {
                 // Params use src=param_index (0-7).
                 // Mutables use src=100+slot so codegen
                 // can distinguish and read from stack.
-                let dst = ValueId(self.sir.next_value_id);
-
-                self.sir.next_value_id += 1;
+                let dst = self.sir.next_value();
 
                 let src = if let Some(&cap_idx) =
                   self.active_closure_captures.get(&sym)
@@ -5210,8 +5265,7 @@ impl<'a> Executor<'a> {
               } else if sir_value.is_some() {
                 // Immutable local: emit Load so
                 // liveness analysis tracks it.
-                let dst = ValueId(self.sir.next_value_id);
-                self.sir.next_value_id += 1;
+                let dst = self.sir.next_value();
 
                 let src = match self.active_closure_captures.get(&sym) {
                   Some(&cap_idx) => LoadSource::Capture(cap_idx),
@@ -5262,8 +5316,7 @@ impl<'a> Executor<'a> {
                   Value::Int => {
                     let ii = self.values.indices[vi] as usize;
 
-                    let dst = ValueId(self.sir.next_value_id);
-                    self.sir.next_value_id += 1;
+                    let dst = self.sir.next_value();
 
                     self.sir.emit(Insn::ConstInt {
                       dst,
@@ -5274,8 +5327,7 @@ impl<'a> Executor<'a> {
                   Value::Float => {
                     let fi = self.values.indices[vi] as usize;
 
-                    let dst = ValueId(self.sir.next_value_id);
-                    self.sir.next_value_id += 1;
+                    let dst = self.sir.next_value();
 
                     self.sir.emit(Insn::ConstFloat {
                       dst,
@@ -5286,8 +5338,7 @@ impl<'a> Executor<'a> {
                   Value::Bool => {
                     let bi = self.values.indices[vi] as usize;
 
-                    let dst = ValueId(self.sir.next_value_id);
-                    self.sir.next_value_id += 1;
+                    let dst = self.sir.next_value();
 
                     self.sir.emit(Insn::ConstBool {
                       dst,
@@ -5298,8 +5349,7 @@ impl<'a> Executor<'a> {
                   Value::String => {
                     let si = self.values.indices[vi] as usize;
 
-                    let dst = ValueId(self.sir.next_value_id);
-                    self.sir.next_value_id += 1;
+                    let dst = self.sir.next_value();
 
                     self.sir.emit(Insn::ConstString {
                       dst,
@@ -5434,8 +5484,7 @@ impl<'a> Executor<'a> {
                 _ => items_ty,
               };
 
-              let arr_dst = ValueId(self.sir.next_value_id);
-              self.sir.next_value_id += 1;
+              let arr_dst = self.sir.next_value();
 
               let arr_sv = self.sir.emit(Insn::Load {
                 dst: arr_dst,
@@ -5443,8 +5492,7 @@ impl<'a> Executor<'a> {
                 ty_id: items_ty,
               });
 
-              let row_dst = ValueId(self.sir.next_value_id);
-              self.sir.next_value_id += 1;
+              let row_dst = self.sir.next_value();
 
               let int_ty = self.ty_checker.int_type();
               let event_row = self.interner.intern("zo_event_row");
@@ -5456,8 +5504,7 @@ impl<'a> Executor<'a> {
                 ty_id: int_ty,
               });
 
-              let elem_dst = ValueId(self.sir.next_value_id);
-              self.sir.next_value_id += 1;
+              let elem_dst = self.sir.next_value();
 
               let elem_sv = self.sir.emit(Insn::ArrayIndex {
                 dst: elem_dst,
@@ -5480,9 +5527,7 @@ impl<'a> Executor<'a> {
               // The captured map index `i`: the map closure never
               // runs per-row, so read the firing row via
               // `zo_event_row()`.
-              let dst = ValueId(self.sir.next_value_id);
-
-              self.sir.next_value_id += 1;
+              let dst = self.sir.next_value();
 
               let int_ty = self.ty_checker.int_type();
               let event_row = self.interner.intern("zo_event_row");
@@ -5654,9 +5699,7 @@ impl<'a> Executor<'a> {
                   self.report(ErrorKind::InvalidIndex, span);
                 }
 
-                let dst = ValueId(self.sir.next_value_id);
-
-                self.sir.next_value_id += 1;
+                let dst = self.sir.next_value();
 
                 // Resolve element type from the base type.
                 let base_ty = self.ty_checker.resolve_ty(arr_ty);
@@ -5823,8 +5866,7 @@ impl<'a> Executor<'a> {
             let arr_ty = self.ty_checker.intern_ty(Ty::Array(arr_ty_id));
             let arr_ty = self.bounded_ty(arr_ty, idx);
 
-            let dst = ValueId(self.sir.next_value_id);
-            self.sir.next_value_id += 1;
+            let dst = self.sir.next_value();
 
             let sv = self.sir.emit(Insn::ArrayLiteral {
               dst,
@@ -6068,9 +6110,7 @@ impl<'a> Executor<'a> {
 
           if is_len {
             let int_ty = self.ty_checker.int_type();
-            let dst = ValueId(self.sir.next_value_id);
-
-            self.sir.next_value_id += 1;
+            let dst = self.sir.next_value();
 
             // A bare-ident receiver names the list, so codegen can
             // read a reactive list's length from its cell.
@@ -6117,9 +6157,7 @@ impl<'a> Executor<'a> {
           if is_len {
             // String layout: [len:8][data...]. Same as ArrayLen.
             let int_ty = self.ty_checker.int_type();
-            let dst = ValueId(self.sir.next_value_id);
-
-            self.sir.next_value_id += 1;
+            let dst = self.sir.next_value();
 
             let sv = self.sir.emit(Insn::ArrayLen {
               dst,
@@ -6144,16 +6182,14 @@ impl<'a> Executor<'a> {
             // str pointer + 8 = address of UTF-8 payload.
             let s64_ty = self.ty_checker.s64_type();
 
-            let const_8 = ValueId(self.sir.next_value_id);
-            self.sir.next_value_id += 1;
+            let const_8 = self.sir.next_value();
             self.sir.emit(Insn::ConstInt {
               dst: const_8,
               value: 8,
               ty_id: s64_ty,
             });
 
-            let dst = ValueId(self.sir.next_value_id);
-            self.sir.next_value_id += 1;
+            let dst = self.sir.next_value();
 
             let sv = self.sir.emit(Insn::BinOp {
               dst,
@@ -6181,9 +6217,7 @@ impl<'a> Executor<'a> {
           self.ty_checker.unit_type()
         };
 
-        let dst = ValueId(self.sir.next_value_id);
-
-        self.sir.next_value_id += 1;
+        let dst = self.sir.next_value();
 
         let sv = self.sir.emit(Insn::TupleIndex {
           dst,
@@ -6252,8 +6286,7 @@ impl<'a> Executor<'a> {
           {
             let src_sir = self.sir_values.pop().unwrap_or(ValueId(u32::MAX));
 
-            let dst = ValueId(self.sir.next_value_id);
-            self.sir.next_value_id += 1;
+            let dst = self.sir.next_value();
 
             let sv = self.sir.emit(Insn::Cast {
               dst,
@@ -6614,8 +6647,13 @@ impl<'a> Executor<'a> {
 
               let span = self.tree.spans[target_idx];
 
-              self.pending_field_assign =
-                Some((recv_sir, field_idx, field_ty, name, span));
+              self.pending_field_assign = Some(PendingFieldAssign {
+                recv_sir,
+                field_idx,
+                field_ty,
+                recv_name: name,
+                span,
+              });
             }
           }
         }
@@ -6649,8 +6687,7 @@ impl<'a> Executor<'a> {
             && self.current_function.is_some()
             && sir_value.is_some()
           {
-            let dst = ValueId(self.sir.next_value_id);
-            self.sir.next_value_id += 1;
+            let dst = self.sir.next_value();
 
             let sv = self.sir.emit(Insn::Load {
               dst,
@@ -6683,8 +6720,13 @@ impl<'a> Executor<'a> {
       && !self.ty_stack.is_empty()
       && !self.sir_values.is_empty()
     {
-      let (op, lhs, lhs_ty, lhs_sir, op_idx) =
-        self.deferred_binops.pop().unwrap();
+      let DeferredBinop {
+        op,
+        lhs,
+        lhs_ty,
+        lhs_sir,
+        node_idx: op_idx,
+      } = self.deferred_binops.pop().unwrap();
 
       // Matching pop for the `expected_ty_stack` push at
       // defer time. Runs before the RHS is consumed so
@@ -6808,8 +6850,7 @@ impl<'a> Executor<'a> {
       });
 
       // Load the merged result as the expression's value.
-      let dst = ValueId(self.sir.next_value_id);
-      self.sir.next_value_id += 1;
+      let dst = self.sir.next_value();
 
       let sv = self.sir.emit(Insn::Load {
         dst,
@@ -6908,8 +6949,7 @@ impl<'a> Executor<'a> {
     let cond_sir = match op {
       BinOp::And => lhs_sir,
       BinOp::Or => {
-        let dst = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let dst = self.sir.next_value();
 
         self.sir.emit(Insn::UnOp {
           dst,
@@ -6956,9 +6996,13 @@ impl<'a> Executor<'a> {
         self.ty_stack.pop(),
         self.value_stack.pop(),
       ) {
-        self
-          .deferred_binops
-          .push((op, lhs, lhs_ty, lhs_sir, node_idx));
+        self.deferred_binops.push(DeferredBinop {
+          op,
+          lhs,
+          lhs_ty,
+          lhs_sir,
+          node_idx,
+        });
 
         // Steer the RHS subexpression toward the LHS's
         // type so a bare literal RHS lands with matching
@@ -7042,8 +7086,7 @@ impl<'a> Executor<'a> {
             FoldResult::Int(value) => {
               self.nop_folded_operands(lhs_sir, rhs_sir);
 
-              let dst = ValueId(self.sir.next_value_id);
-              self.sir.next_value_id += 1;
+              let dst = self.sir.next_value();
 
               let sir_value =
                 self.sir.emit(Insn::ConstInt { dst, value, ty_id });
@@ -7060,8 +7103,7 @@ impl<'a> Executor<'a> {
               self.nop_folded_operands(lhs_sir, rhs_sir);
 
               let value = self.float_literal_value(value, ty_id);
-              let dst = ValueId(self.sir.next_value_id);
-              self.sir.next_value_id += 1;
+              let dst = self.sir.next_value();
 
               let sir_value =
                 self.sir.emit(Insn::ConstFloat { dst, value, ty_id });
@@ -7079,8 +7121,7 @@ impl<'a> Executor<'a> {
 
               let ty_id = self.ty_checker.bool_type();
 
-              let dst = ValueId(self.sir.next_value_id);
-              self.sir.next_value_id += 1;
+              let dst = self.sir.next_value();
 
               let sir_value =
                 self.sir.emit(Insn::ConstBool { dst, value, ty_id });
@@ -7098,8 +7139,7 @@ impl<'a> Executor<'a> {
 
               let str_ty = self.ty_checker.str_type();
 
-              let dst = ValueId(self.sir.next_value_id);
-              self.sir.next_value_id += 1;
+              let dst = self.sir.next_value();
 
               let sir_value = self.sir.emit(Insn::ConstString {
                 dst,
@@ -7133,8 +7173,7 @@ impl<'a> Executor<'a> {
             }
             FoldResult::Strength(new_op, const_rhs) => {
               // emit the constant rhs (shift amount or mask).
-              let rhs_dst = ValueId(self.sir.next_value_id);
-              self.sir.next_value_id += 1;
+              let rhs_dst = self.sir.next_value();
 
               let rhs_sir_val = self.sir.emit(Insn::ConstInt {
                 dst: rhs_dst,
@@ -7143,9 +7182,7 @@ impl<'a> Executor<'a> {
               });
 
               // emit the cheaper op with lhs forwarded.
-              let dst = ValueId(self.sir.next_value_id);
-
-              self.sir.next_value_id += 1;
+              let dst = self.sir.next_value();
 
               let sir_value = self.sir.emit(Insn::BinOp {
                 dst,
@@ -7205,8 +7242,7 @@ impl<'a> Executor<'a> {
               let eq_fn = self.interner.intern(&mangled);
 
               if self.has_fun(eq_fn) {
-                let call_dst = ValueId(self.sir.next_value_id);
-                self.sir.next_value_id += 1;
+                let call_dst = self.sir.next_value();
 
                 let bool_ty = self.ty_checker.bool_type();
                 let mut call_sir = self.sir.emit(Insn::Call {
@@ -7219,8 +7255,7 @@ impl<'a> Executor<'a> {
 
                 // Neq: negate the result.
                 if op == BinOp::Neq {
-                  let neg_dst = ValueId(self.sir.next_value_id);
-                  self.sir.next_value_id += 1;
+                  let neg_dst = self.sir.next_value();
 
                   call_sir = self.sir.emit(Insn::UnOp {
                     dst: neg_dst,
@@ -7276,8 +7311,7 @@ impl<'a> Executor<'a> {
                 let int_ty = self.ty_checker.int_type();
                 let bool_ty = self.ty_checker.bool_type();
 
-                let call_dst = ValueId(self.sir.next_value_id);
-                self.sir.next_value_id += 1;
+                let call_dst = self.sir.next_value();
 
                 let cmp_sir = self.sir.emit(Insn::Call {
                   dst: call_dst,
@@ -7287,8 +7321,7 @@ impl<'a> Executor<'a> {
                   ty_id: int_ty,
                 });
 
-                let zero_dst = ValueId(self.sir.next_value_id);
-                self.sir.next_value_id += 1;
+                let zero_dst = self.sir.next_value();
 
                 let zero_sir = self.sir.emit(Insn::ConstInt {
                   dst: zero_dst,
@@ -7296,8 +7329,7 @@ impl<'a> Executor<'a> {
                   ty_id: int_ty,
                 });
 
-                let bool_dst = ValueId(self.sir.next_value_id);
-                self.sir.next_value_id += 1;
+                let bool_dst = self.sir.next_value();
 
                 let bool_sir = self.sir.emit(Insn::BinOp {
                   dst: bool_dst,
@@ -7336,9 +7368,7 @@ impl<'a> Executor<'a> {
           _ => ty_id,
         };
 
-        let dst = ValueId(self.sir.next_value_id);
-
-        self.sir.next_value_id += 1;
+        let dst = self.sir.next_value();
 
         let sir_value = self.sir.emit(Insn::BinOp {
           dst,
@@ -7507,8 +7537,7 @@ impl<'a> Executor<'a> {
       let result = format!("{lstr}{rstr}");
       let sym = self.interner.intern(&result);
 
-      let dst = ValueId(self.sir.next_value_id);
-      self.sir.next_value_id += 1;
+      let dst = self.sir.next_value();
 
       let sir_value = self.sir.emit(Insn::ConstString {
         dst,
@@ -7530,9 +7559,7 @@ impl<'a> Executor<'a> {
     }
 
     // Runtime concat — emit BinOp::Concat.
-    let dst = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
+    let dst = self.sir.next_value();
 
     let sir_value = self.sir.emit(Insn::BinOp {
       dst,
@@ -7597,8 +7624,7 @@ impl<'a> Executor<'a> {
 
       match folded {
         FoldResult::Int(value) => {
-          let dst = ValueId(self.sir.next_value_id);
-          self.sir.next_value_id += 1;
+          let dst = self.sir.next_value();
 
           let sir_value = self.sir.emit(Insn::ConstInt { dst, value, ty_id });
           let value_id = self.values.store_int(value);
@@ -7612,8 +7638,7 @@ impl<'a> Executor<'a> {
         }
         FoldResult::Float(value) => {
           let value = self.float_literal_value(value, ty_id);
-          let dst = ValueId(self.sir.next_value_id);
-          self.sir.next_value_id += 1;
+          let dst = self.sir.next_value();
 
           let sir_value = self.sir.emit(Insn::ConstFloat { dst, value, ty_id });
           let value_id = self.values.store_float(value);
@@ -7626,8 +7651,7 @@ impl<'a> Executor<'a> {
           return;
         }
         FoldResult::Bool(value) => {
-          let dst = ValueId(self.sir.next_value_id);
-          self.sir.next_value_id += 1;
+          let dst = self.sir.next_value();
 
           let sir_value = self.sir.emit(Insn::ConstBool { dst, value, ty_id });
           let value_id = self.values.store_bool(value);
@@ -7667,8 +7691,7 @@ impl<'a> Executor<'a> {
     }
 
     // Runtime operation
-    let dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let dst = self.sir.next_value();
 
     let sir_value = self.sir.emit(Insn::UnOp {
       dst,
@@ -9426,9 +9449,7 @@ impl<'a> Executor<'a> {
     let saved_captures = std::mem::take(&mut self.active_closure_captures);
 
     for (i, (cname, cty, is_mut)) in captures.iter().enumerate() {
-      let dst = ValueId(self.sir.next_value_id);
-
-      self.sir.next_value_id += 1;
+      let dst = self.sir.next_value();
 
       let cap_sir = self.sir.emit(Insn::Load {
         dst,
@@ -9692,9 +9713,7 @@ impl<'a> Executor<'a> {
         return cached.unwrap_or(ValueId(u32::MAX));
       };
 
-    let dst = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
+    let dst = self.sir.next_value();
 
     self.sir.emit(Insn::Load { dst, src, ty_id })
   }
@@ -11069,11 +11088,16 @@ impl<'a> Executor<'a> {
   /// (`p.field = value;`). Mirrors `finalize_pending_array_
   /// assign` but emits `Insn::FieldStore` instead.
   fn finalize_pending_field_assign(&mut self) {
-    let (recv_sir, field_idx, field_ty, recv_name, span) =
-      match self.pending_field_assign.take() {
-        Some(f) => f,
-        None => return,
-      };
+    let Some(PendingFieldAssign {
+      recv_sir,
+      field_idx,
+      field_ty,
+      recv_name,
+      span,
+    }) = self.pending_field_assign.take()
+    else {
+      return;
+    };
 
     if let (Some(_value), Some(value_ty)) =
       (self.value_stack.pop(), self.ty_stack.pop())
@@ -11270,9 +11294,7 @@ impl<'a> Executor<'a> {
       };
 
       let slice_sym = self.interner.intern(&slice_str);
-      let dst = ValueId(self.sir.next_value_id);
-
-      self.sir.next_value_id += 1;
+      let dst = self.sir.next_value();
 
       let sir_value = self.sir.emit(Insn::ConstString {
         dst,
@@ -11301,9 +11323,7 @@ impl<'a> Executor<'a> {
       return;
     }
 
-    let dst = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
+    let dst = self.sir.next_value();
 
     let sir_value = self.sir.emit(Insn::StrSlice {
       dst,
@@ -11521,8 +11541,7 @@ impl<'a> Executor<'a> {
       return (sir_val, src_ty);
     }
 
-    let dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let dst = self.sir.next_value();
 
     let new_sir = self.sir.emit(Insn::Cast {
       dst,
@@ -11736,9 +11755,7 @@ impl<'a> Executor<'a> {
       let (field_idx, elem_ty) = bindings[n];
       let elem_value = self.values.store_runtime(u32::MAX);
       let elem_sir = sir_init.map(|recv_sir| {
-        let dst = ValueId(self.sir.next_value_id);
-
-        self.sir.next_value_id += 1;
+        let dst = self.sir.next_value();
 
         if is_array_pattern {
           // Array patterns need a runtime ValueId index, not
@@ -11747,9 +11764,7 @@ impl<'a> Executor<'a> {
           // `ArrayIndex`. Header offset (`+16`) is added by
           // codegen.
           let int_ty = self.ty_checker.int_type();
-          let idx_dst = ValueId(self.sir.next_value_id);
-
-          self.sir.next_value_id += 1;
+          let idx_dst = self.sir.next_value();
 
           self.sir.emit(Insn::ConstInt {
             dst: idx_dst,
@@ -12717,7 +12732,7 @@ impl<'a> Executor<'a> {
       return None;
     }
 
-    let dst = self.next_sir_value();
+    let dst = self.sir.next_value();
 
     Some(self.sir.emit(Insn::Call {
       dst,
@@ -12876,7 +12891,7 @@ impl<'a> Executor<'a> {
       negated,
     } = default;
 
-    let dst = self.next_sir_value();
+    let dst = self.sir.next_value();
 
     match token {
       Token::Int => {
@@ -13176,8 +13191,7 @@ impl<'a> Executor<'a> {
                 let sir_val = match sir_value {
                   Some(sv) => sv,
                   None => {
-                    let dst = ValueId(self.sir.next_value_id);
-                    self.sir.next_value_id += 1;
+                    let dst = self.sir.next_value();
 
                     self.sir.emit(Insn::Load {
                       dst,
@@ -13244,8 +13258,7 @@ impl<'a> Executor<'a> {
       })
       .collect::<Vec<_>>();
 
-    let dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let dst = self.sir.next_value();
 
     let sv = self.sir.emit(Insn::StructConstruct {
       dst,
@@ -13777,8 +13790,7 @@ impl<'a> Executor<'a> {
       }
 
       // Emit StructConstruct + Return.
-      let construct_dst = ValueId(self.sir.next_value_id);
-      self.sir.next_value_id += 1;
+      let construct_dst = self.sir.next_value();
 
       let construct_sv = self.sir.emit(Insn::StructConstruct {
         dst: construct_dst,
@@ -13841,24 +13853,21 @@ impl<'a> Executor<'a> {
     let regex_ty_id = self.ty_checker.intern_ty(Ty::Struct(regex_struct_id));
     let str_ty = self.ty_checker.str_type();
 
-    let pat_v = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let pat_v = self.sir.next_value();
     self.sir.emit(Insn::ConstString {
       dst: pat_v,
       symbol: pat_sym,
       ty_id: str_ty,
     });
 
-    let flag_v = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let flag_v = self.sir.next_value();
     self.sir.emit(Insn::ConstString {
       dst: flag_v,
       symbol: flag_sym,
       ty_id: str_ty,
     });
 
-    let dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let dst = self.sir.next_value();
     let callee_name = self.interner.intern("Regex::new");
     let callee_pack = self.callee_pack_of(callee_name);
     let sir_value = self.sir.emit(Insn::Call {
@@ -14063,16 +14072,14 @@ impl<'a> Executor<'a> {
 
     // Reload self + grab the field value (used by both
     // the scalar and array paths).
-    let self_v = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let self_v = self.sir.next_value();
     self.sir.emit(Insn::Load {
       dst: self_v,
       src: LoadSource::Param(0),
       ty_id: struct_ty_id,
     });
 
-    let field_v = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let field_v = self.sir.next_value();
     self.sir.emit(Insn::TupleIndex {
       dst: field_v,
       tuple: self_v,
@@ -14100,8 +14107,7 @@ impl<'a> Executor<'a> {
         let builder =
           self.derive_field_call(field_ty, json_sym, "from", "to_json")?;
 
-        let json_v = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let json_v = self.sir.next_value();
         self.sir.emit(Insn::Call {
           dst: json_v,
           name: builder,
@@ -14146,8 +14152,7 @@ impl<'a> Executor<'a> {
     self.emit_synth_local(arr_sym, arr_ty, arr_v);
 
     // ja = Json::array()
-    let ja_init_v = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let ja_init_v = self.sir.next_value();
     let callee_name = self.interner.intern("Json::array");
     let callee_pack = self.callee_pack_of(callee_name);
     self.sir.emit(Insn::Call {
@@ -14161,16 +14166,14 @@ impl<'a> Executor<'a> {
     self.emit_synth_local(ja_sym, json_ty_id, ja_init_v);
 
     // n = arr.len
-    let arr_load_a = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let arr_load_a = self.sir.next_value();
     self.sir.emit(Insn::Load {
       dst: arr_load_a,
       src: LoadSource::Local(arr_sym),
       ty_id: arr_ty,
     });
 
-    let n_v = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let n_v = self.sir.next_value();
     self.sir.emit(Insn::ArrayLen {
       dst: n_v,
       array: arr_load_a,
@@ -14181,8 +14184,7 @@ impl<'a> Executor<'a> {
     self.emit_synth_local(n_sym, int_ty, n_v);
 
     // i = 0
-    let zero_v = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let zero_v = self.sir.next_value();
     self.sir.emit(Insn::ConstInt {
       dst: zero_v,
       value: 0,
@@ -14197,24 +14199,21 @@ impl<'a> Executor<'a> {
     self.sir.emit(Insn::Label { id: start_label });
 
     // cond: i < n
-    let i_load = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let i_load = self.sir.next_value();
     self.sir.emit(Insn::Load {
       dst: i_load,
       src: LoadSource::Local(i_sym),
       ty_id: int_ty,
     });
 
-    let n_load = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let n_load = self.sir.next_value();
     self.sir.emit(Insn::Load {
       dst: n_load,
       src: LoadSource::Local(n_sym),
       ty_id: int_ty,
     });
 
-    let cond_v = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let cond_v = self.sir.next_value();
     self.sir.emit(Insn::BinOp {
       dst: cond_v,
       op: BinOp::Lt,
@@ -14229,24 +14228,21 @@ impl<'a> Executor<'a> {
     });
 
     // elem = arr[i]
-    let arr_load_b = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let arr_load_b = self.sir.next_value();
     self.sir.emit(Insn::Load {
       dst: arr_load_b,
       src: LoadSource::Local(arr_sym),
       ty_id: arr_ty,
     });
 
-    let i_load_b = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let i_load_b = self.sir.next_value();
     self.sir.emit(Insn::Load {
       dst: i_load_b,
       src: LoadSource::Local(i_sym),
       ty_id: int_ty,
     });
 
-    let elem_v = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let elem_v = self.sir.next_value();
     self.sir.emit(Insn::ArrayIndex {
       dst: elem_v,
       array: arr_load_b,
@@ -14256,8 +14252,7 @@ impl<'a> Executor<'a> {
     });
 
     // elem_json = elem_builder(elem)
-    let elem_json_v = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let elem_json_v = self.sir.next_value();
     self.sir.emit(Insn::Call {
       dst: elem_json_v,
       name: elem_builder,
@@ -14267,16 +14262,14 @@ impl<'a> Executor<'a> {
     });
 
     // Json::push(ja, elem_json)
-    let ja_load = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let ja_load = self.sir.next_value();
     self.sir.emit(Insn::Load {
       dst: ja_load,
       src: LoadSource::Local(ja_sym),
       ty_id: json_ty_id,
     });
 
-    let push_dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let push_dst = self.sir.next_value();
     let callee_name = self.interner.intern("Json::push");
     let callee_pack = self.callee_pack_of(callee_name);
     self.sir.emit(Insn::Call {
@@ -14288,24 +14281,21 @@ impl<'a> Executor<'a> {
     });
 
     // i = i + 1
-    let i_load_c = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let i_load_c = self.sir.next_value();
     self.sir.emit(Insn::Load {
       dst: i_load_c,
       src: LoadSource::Local(i_sym),
       ty_id: int_ty,
     });
 
-    let one_v = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let one_v = self.sir.next_value();
     self.sir.emit(Insn::ConstInt {
       dst: one_v,
       value: 1,
       ty_id: int_ty,
     });
 
-    let next_i = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let next_i = self.sir.next_value();
     self.sir.emit(Insn::BinOp {
       dst: next_i,
       op: BinOp::Add,
@@ -14328,8 +14318,7 @@ impl<'a> Executor<'a> {
 
     // Final reload of `ja` — the caller uses this as the
     // Json value to attach to the parent object.
-    let ja_final = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let ja_final = self.sir.next_value();
     self.sir.emit(Insn::Load {
       dst: ja_final,
       src: LoadSource::Local(ja_sym),
@@ -14379,8 +14368,7 @@ impl<'a> Executor<'a> {
       fun_span,
       |this| {
         // out = Json::object()
-        let out_init = ValueId(this.sir.next_value_id);
-        this.sir.next_value_id += 1;
+        let out_init = this.sir.next_value();
         let callee_name = this.interner.intern("Json::object");
         let callee_pack = this.callee_pack_of(callee_name);
         this.sir.emit(Insn::Call {
@@ -14393,16 +14381,14 @@ impl<'a> Executor<'a> {
         this.emit_synth_local(out_sym, json_ty_id, out_init);
 
         // disc = TupleIndex(self, 0)
-        let self_load = ValueId(this.sir.next_value_id);
-        this.sir.next_value_id += 1;
+        let self_load = this.sir.next_value();
         this.sir.emit(Insn::Load {
           dst: self_load,
           src: LoadSource::Param(0),
           ty_id: enum_ty_id,
         });
 
-        let disc_v = ValueId(this.sir.next_value_id);
-        this.sir.next_value_id += 1;
+        let disc_v = this.sir.next_value();
         this.sir.emit(Insn::TupleIndex {
           dst: disc_v,
           tuple: self_load,
@@ -14417,24 +14403,21 @@ impl<'a> Executor<'a> {
           let next_label = this.sir.next_label();
 
           // if disc != N -> next
-          let disc_load = ValueId(this.sir.next_value_id);
-          this.sir.next_value_id += 1;
+          let disc_load = this.sir.next_value();
           this.sir.emit(Insn::Load {
             dst: disc_load,
             src: LoadSource::Local(disc_sym),
             ty_id: int_ty,
           });
 
-          let const_v = ValueId(this.sir.next_value_id);
-          this.sir.next_value_id += 1;
+          let const_v = this.sir.next_value();
           this.sir.emit(Insn::ConstInt {
             dst: const_v,
             value: discriminant as u64,
             ty_id: int_ty,
           });
 
-          let cmp_v = ValueId(this.sir.next_value_id);
-          this.sir.next_value_id += 1;
+          let cmp_v = this.sir.next_value();
           // BinOp.ty_id is the OPERAND type — codegen
           // reads it to pick the int/float/str compare
           // path. Pass `int_ty` for the discriminant
@@ -14461,8 +14444,7 @@ impl<'a> Executor<'a> {
           );
 
           // key = variant name
-          let key_v = ValueId(this.sir.next_value_id);
-          this.sir.next_value_id += 1;
+          let key_v = this.sir.next_value();
           this.sir.emit(Insn::ConstString {
             dst: key_v,
             symbol: variant_name,
@@ -14470,16 +14452,14 @@ impl<'a> Executor<'a> {
           });
 
           // out.set(key, payload)
-          let out_load = ValueId(this.sir.next_value_id);
-          this.sir.next_value_id += 1;
+          let out_load = this.sir.next_value();
           this.sir.emit(Insn::Load {
             dst: out_load,
             src: LoadSource::Local(out_sym),
             ty_id: json_ty_id,
           });
 
-          let set_dst = ValueId(this.sir.next_value_id);
-          this.sir.next_value_id += 1;
+          let set_dst = this.sir.next_value();
           let callee_name = this.interner.intern("Json::set");
           let callee_pack = this.callee_pack_of(callee_name);
           this.sir.emit(Insn::Call {
@@ -14496,8 +14476,7 @@ impl<'a> Executor<'a> {
 
         this.sir.emit(Insn::Label { id: end_label });
 
-        let ret_v = ValueId(this.sir.next_value_id);
-        this.sir.next_value_id += 1;
+        let ret_v = this.sir.next_value();
         this.sir.emit(Insn::Load {
           dst: ret_v,
           src: LoadSource::Local(out_sym),
@@ -14526,16 +14505,14 @@ impl<'a> Executor<'a> {
         self.derive_field_call(elem_ty, json_sym, "from", "to_json")
       {
         // self_load + TupleIndex(1) for the payload.
-        let self_load = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let self_load = self.sir.next_value();
         self.sir.emit(Insn::Load {
           dst: self_load,
           src: LoadSource::Param(0),
           ty_id: enum_ty_id,
         });
 
-        let payload_v = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let payload_v = self.sir.next_value();
         self.sir.emit(Insn::TupleIndex {
           dst: payload_v,
           tuple: self_load,
@@ -14543,8 +14520,7 @@ impl<'a> Executor<'a> {
           ty_id: elem_ty,
         });
 
-        let json_v = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let json_v = self.sir.next_value();
         self.sir.emit(Insn::Call {
           dst: json_v,
           name: builder,
@@ -14559,8 +14535,7 @@ impl<'a> Executor<'a> {
     // Unit variant — and the multi-payload / unsupported
     // fallback. Multi-payload expansion (arrays / inner
     // objects) is a follow-up.
-    let null_v = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let null_v = self.sir.next_value();
     let callee_name = self.interner.intern("Json::null");
     let callee_pack = self.callee_pack_of(callee_name);
     self.sir.emit(Insn::Call {
@@ -14615,8 +14590,7 @@ impl<'a> Executor<'a> {
       fun_span,
       |this| {
         // j bound to local.
-        let j_init = ValueId(this.sir.next_value_id);
-        this.sir.next_value_id += 1;
+        let j_init = this.sir.next_value();
         this.sir.emit(Insn::Load {
           dst: j_init,
           src: LoadSource::Param(0),
@@ -14651,24 +14625,21 @@ impl<'a> Executor<'a> {
         let end_label = this.sir.next_label();
 
         // key = j.key_at(0)
-        let j_load = ValueId(this.sir.next_value_id);
-        this.sir.next_value_id += 1;
+        let j_load = this.sir.next_value();
         this.sir.emit(Insn::Load {
           dst: j_load,
           src: LoadSource::Local(j_local_sym),
           ty_id: json_ty_id,
         });
 
-        let zero_v = ValueId(this.sir.next_value_id);
-        this.sir.next_value_id += 1;
+        let zero_v = this.sir.next_value();
         this.sir.emit(Insn::ConstInt {
           dst: zero_v,
           value: 0,
           ty_id: int_ty,
         });
 
-        let key_v = ValueId(this.sir.next_value_id);
-        this.sir.next_value_id += 1;
+        let key_v = this.sir.next_value();
         let callee_name = this.interner.intern("Json::key_at");
         let callee_pack = this.callee_pack_of(callee_name);
         this.sir.emit(Insn::Call {
@@ -14686,24 +14657,21 @@ impl<'a> Executor<'a> {
           let next_label = this.sir.next_label();
 
           // if key != variant_name -> next
-          let key_load = ValueId(this.sir.next_value_id);
-          this.sir.next_value_id += 1;
+          let key_load = this.sir.next_value();
           this.sir.emit(Insn::Load {
             dst: key_load,
             src: LoadSource::Local(key_sym),
             ty_id: str_ty,
           });
 
-          let variant_str_v = ValueId(this.sir.next_value_id);
-          this.sir.next_value_id += 1;
+          let variant_str_v = this.sir.next_value();
           this.sir.emit(Insn::ConstString {
             dst: variant_str_v,
             symbol: variant_name,
             ty_id: str_ty,
           });
 
-          let cmp_v = ValueId(this.sir.next_value_id);
-          this.sir.next_value_id += 1;
+          let cmp_v = this.sir.next_value();
           // BinOp.ty_id is the OPERAND type, not the
           // result — codegen reads it to dispatch on
           // str/float/int. Pass `str_ty` so the str-
@@ -14750,8 +14718,7 @@ impl<'a> Executor<'a> {
 
         this.sir.emit(Insn::Label { id: end_label });
 
-        let ret_v = ValueId(this.sir.next_value_id);
-        this.sir.next_value_id += 1;
+        let ret_v = this.sir.next_value();
         this.sir.emit(Insn::Load {
           dst: ret_v,
           src: LoadSource::Local(result_sym),
@@ -14782,8 +14749,7 @@ impl<'a> Executor<'a> {
       fields.push(v);
     }
 
-    let dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let dst = self.sir.next_value();
     self.sir.emit(Insn::EnumConstruct {
       dst,
       enum_name,
@@ -14801,8 +14767,7 @@ impl<'a> Executor<'a> {
   /// well-formed programs (gets overwritten by the real
   /// branch).
   fn emit_default_value_for(&mut self, ty_id: TyId) -> ValueId {
-    let dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let dst = self.sir.next_value();
     let resolved = self.ty_checker.resolve_ty(ty_id);
 
     match resolved {
@@ -14883,24 +14848,21 @@ impl<'a> Executor<'a> {
         // (`imu sub = j.get(k); imu v = sub.as_int(); enum
         // ::Circle(v)`) lowers — each call binds a local and
         // the EnumConstruct reads the payload via Load.
-        let j_load = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let j_load = self.sir.next_value();
         self.sir.emit(Insn::Load {
           dst: j_load,
           src: LoadSource::Local(j_local_sym),
           ty_id: json_ty_id,
         });
 
-        let key_v = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let key_v = self.sir.next_value();
         self.sir.emit(Insn::ConstString {
           dst: key_v,
           symbol: variant_name,
           ty_id: str_ty,
         });
 
-        let payload_json_v = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let payload_json_v = self.sir.next_value();
         let callee_name = self.interner.intern("Json::get");
         let callee_pack = self.callee_pack_of(callee_name);
         self.sir.emit(Insn::Call {
@@ -14914,16 +14876,14 @@ impl<'a> Executor<'a> {
         let sub_sym = self.interner.intern("__derive_sub");
         self.emit_synth_local(sub_sym, json_ty_id, payload_json_v);
 
-        let sub_reload = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let sub_reload = self.sir.next_value();
         self.sir.emit(Insn::Load {
           dst: sub_reload,
           src: LoadSource::Local(sub_sym),
           ty_id: json_ty_id,
         });
 
-        let payload_v = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let payload_v = self.sir.next_value();
         self.sir.emit(Insn::Call {
           dst: payload_v,
           name: accessor,
@@ -14935,16 +14895,14 @@ impl<'a> Executor<'a> {
         let value_sym = self.interner.intern("__derive_value");
         self.emit_synth_local(value_sym, elem_ty, payload_v);
 
-        let value_reload = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let value_reload = self.sir.next_value();
         self.sir.emit(Insn::Load {
           dst: value_reload,
           src: LoadSource::Local(value_sym),
           ty_id: elem_ty,
         });
 
-        let dst = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let dst = self.sir.next_value();
         self.sir.emit(Insn::EnumConstruct {
           dst,
           enum_name,
@@ -15008,8 +14966,7 @@ impl<'a> Executor<'a> {
         // out = Json::object();  (bind to a local — the
         // value lives in a stable slot across the per-
         // field Json calls.)
-        let out_init_v = ValueId(this.sir.next_value_id);
-        this.sir.next_value_id += 1;
+        let out_init_v = this.sir.next_value();
         let callee_name = this.interner.intern("Json::object");
         let callee_pack = this.callee_pack_of(callee_name);
         this.sir.emit(Insn::Call {
@@ -15052,8 +15009,7 @@ impl<'a> Executor<'a> {
           };
 
           // Key literal — the field name as a `str`.
-          let key_v = ValueId(this.sir.next_value_id);
-          this.sir.next_value_id += 1;
+          let key_v = this.sir.next_value();
           this.sir.emit(Insn::ConstString {
             dst: key_v,
             symbol: *field_name,
@@ -15064,8 +15020,7 @@ impl<'a> Executor<'a> {
           // matches what `out.set(...)` lowers to in hand-
           // written code and keeps the receiver alive across
           // the from_<ty> call's clobber set.
-          let out_v = ValueId(this.sir.next_value_id);
-          this.sir.next_value_id += 1;
+          let out_v = this.sir.next_value();
           this.sir.emit(Insn::Load {
             dst: out_v,
             src: LoadSource::Local(out_sym),
@@ -15073,8 +15028,7 @@ impl<'a> Executor<'a> {
           });
 
           // Json::set(out, key, val) — return ignored.
-          let set_v = ValueId(this.sir.next_value_id);
-          this.sir.next_value_id += 1;
+          let set_v = this.sir.next_value();
           let callee_name = this.interner.intern("Json::set");
           let callee_pack = this.callee_pack_of(callee_name);
           this.sir.emit(Insn::Call {
@@ -15088,8 +15042,7 @@ impl<'a> Executor<'a> {
 
         // Final load — the helper emits Return on the
         // returned ValueId.
-        let ret_v = ValueId(this.sir.next_value_id);
-        this.sir.next_value_id += 1;
+        let ret_v = this.sir.next_value();
         this.sir.emit(Insn::Load {
           dst: ret_v,
           src: LoadSource::Local(out_sym),
@@ -15124,24 +15077,21 @@ impl<'a> Executor<'a> {
     } = *ctx;
     // Load j + read the field's Json sub-value (used by
     // every arm).
-    let j_v = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let j_v = self.sir.next_value();
     self.sir.emit(Insn::Load {
       dst: j_v,
       src: LoadSource::Local(j_local_sym),
       ty_id: json_ty_id,
     });
 
-    let key_v = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let key_v = self.sir.next_value();
     self.sir.emit(Insn::ConstString {
       dst: key_v,
       symbol: field_name,
       ty_id: str_ty,
     });
 
-    let field_json_v = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let field_json_v = self.sir.next_value();
     let callee_name = self.interner.intern("Json::get");
     let callee_pack = self.callee_pack_of(callee_name);
     self.sir.emit(Insn::Call {
@@ -15174,8 +15124,7 @@ impl<'a> Executor<'a> {
         let accessor =
           self.derive_field_call(field_ty, json_sym, "as", "from_json")?;
 
-        let field_val_v = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let field_val_v = self.sir.next_value();
         self.sir.emit(Insn::Call {
           dst: field_val_v,
           name: accessor,
@@ -15219,16 +15168,14 @@ impl<'a> Executor<'a> {
     self.emit_synth_local(arrj_sym, json_ty_id, arr_json_v);
 
     // n = arr_json.len()
-    let arrj_load = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let arrj_load = self.sir.next_value();
     self.sir.emit(Insn::Load {
       dst: arrj_load,
       src: LoadSource::Local(arrj_sym),
       ty_id: json_ty_id,
     });
 
-    let n_v = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let n_v = self.sir.next_value();
     let callee_name = self.interner.intern("Json::len");
     let callee_pack = self.callee_pack_of(callee_name);
     self.sir.emit(Insn::Call {
@@ -15243,8 +15190,7 @@ impl<'a> Executor<'a> {
 
     // dest: []T = [] — fresh empty array bound to a local
     // so the in-loop ArrayPush mutates a stable slot.
-    let dest_init = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let dest_init = self.sir.next_value();
     self.sir.emit(Insn::ArrayLiteral {
       dst: dest_init,
       elements: vec![],
@@ -15254,8 +15200,7 @@ impl<'a> Executor<'a> {
     self.emit_synth_local(dest_sym, arr_ty, dest_init);
 
     // i = 0
-    let zero_v = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let zero_v = self.sir.next_value();
     self.sir.emit(Insn::ConstInt {
       dst: zero_v,
       value: 0,
@@ -15270,24 +15215,21 @@ impl<'a> Executor<'a> {
     self.sir.emit(Insn::Label { id: start_label });
 
     // cond: i < n
-    let i_load_a = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let i_load_a = self.sir.next_value();
     self.sir.emit(Insn::Load {
       dst: i_load_a,
       src: LoadSource::Local(i_sym),
       ty_id: int_ty,
     });
 
-    let n_load = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let n_load = self.sir.next_value();
     self.sir.emit(Insn::Load {
       dst: n_load,
       src: LoadSource::Local(n_sym),
       ty_id: int_ty,
     });
 
-    let cond_v = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let cond_v = self.sir.next_value();
     self.sir.emit(Insn::BinOp {
       dst: cond_v,
       op: BinOp::Lt,
@@ -15302,24 +15244,21 @@ impl<'a> Executor<'a> {
     });
 
     // elem_json = Json::get_at(arr_json, i)
-    let arrj_load_b = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let arrj_load_b = self.sir.next_value();
     self.sir.emit(Insn::Load {
       dst: arrj_load_b,
       src: LoadSource::Local(arrj_sym),
       ty_id: json_ty_id,
     });
 
-    let i_load_b = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let i_load_b = self.sir.next_value();
     self.sir.emit(Insn::Load {
       dst: i_load_b,
       src: LoadSource::Local(i_sym),
       ty_id: int_ty,
     });
 
-    let elem_json_v = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let elem_json_v = self.sir.next_value();
     let callee_name = self.interner.intern("Json::get_at");
     let callee_pack = self.callee_pack_of(callee_name);
     self.sir.emit(Insn::Call {
@@ -15331,8 +15270,7 @@ impl<'a> Executor<'a> {
     });
 
     // elem = elem_accessor(elem_json)
-    let elem_v = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let elem_v = self.sir.next_value();
     self.sir.emit(Insn::Call {
       dst: elem_v,
       name: elem_accessor,
@@ -15342,8 +15280,7 @@ impl<'a> Executor<'a> {
     });
 
     // dest.push(elem)
-    let dest_load = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let dest_load = self.sir.next_value();
     self.sir.emit(Insn::Load {
       dst: dest_load,
       src: LoadSource::Local(dest_sym),
@@ -15358,24 +15295,21 @@ impl<'a> Executor<'a> {
     });
 
     // i = i + 1
-    let i_load_c = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let i_load_c = self.sir.next_value();
     self.sir.emit(Insn::Load {
       dst: i_load_c,
       src: LoadSource::Local(i_sym),
       ty_id: int_ty,
     });
 
-    let one_v = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let one_v = self.sir.next_value();
     self.sir.emit(Insn::ConstInt {
       dst: one_v,
       value: 1,
       ty_id: int_ty,
     });
 
-    let next_i = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let next_i = self.sir.next_value();
     self.sir.emit(Insn::BinOp {
       dst: next_i,
       op: BinOp::Add,
@@ -15397,8 +15331,7 @@ impl<'a> Executor<'a> {
     self.sir.emit(Insn::Label { id: end_label });
 
     // Final reload of `dest` — return to the caller.
-    let dest_final = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let dest_final = self.sir.next_value();
     self.sir.emit(Insn::Load {
       dst: dest_final,
       src: LoadSource::Local(dest_sym),
@@ -15444,8 +15377,7 @@ impl<'a> Executor<'a> {
         // j (param 0) bound to a local slot so each
         // `Json::get(j, ...)` re-reads from a stable
         // place across the surrounding accessor calls.
-        let j_init_v = ValueId(this.sir.next_value_id);
-        this.sir.next_value_id += 1;
+        let j_init_v = this.sir.next_value();
         this.sir.emit(Insn::Load {
           dst: j_init_v,
           src: LoadSource::Param(0),
@@ -15505,8 +15437,7 @@ impl<'a> Executor<'a> {
           Vec::with_capacity(field_locals.len());
 
         for (local_sym, field_ty) in &field_locals {
-          let v = ValueId(this.sir.next_value_id);
-          this.sir.next_value_id += 1;
+          let v = this.sir.next_value();
           this.sir.emit(Insn::Load {
             dst: v,
             src: LoadSource::Local(*local_sym),
@@ -15516,8 +15447,7 @@ impl<'a> Executor<'a> {
         }
 
         // StructConstruct from the accessor results.
-        let construct_dst = ValueId(this.sir.next_value_id);
-        this.sir.next_value_id += 1;
+        let construct_dst = this.sir.next_value();
         this.sir.emit(Insn::StructConstruct {
           dst: construct_dst,
           struct_name: type_name,
@@ -16297,8 +16227,7 @@ impl<'a> Executor<'a> {
           let sv = match self.values.kinds[vi] {
             Value::Int => {
               let ii = self.values.indices[vi] as usize;
-              let dst = ValueId(self.sir.next_value_id);
-              self.sir.next_value_id += 1;
+              let dst = self.sir.next_value();
               self.sir.emit(Insn::ConstInt {
                 dst,
                 value: self.values.ints[ii],
@@ -16308,8 +16237,7 @@ impl<'a> Executor<'a> {
             }
             Value::Float => {
               let ii = self.values.indices[vi] as usize;
-              let dst = ValueId(self.sir.next_value_id);
-              self.sir.next_value_id += 1;
+              let dst = self.sir.next_value();
               self.sir.emit(Insn::ConstFloat {
                 dst,
                 value: self.values.floats[ii],
@@ -16319,8 +16247,7 @@ impl<'a> Executor<'a> {
             }
             Value::Bool => {
               let ii = self.values.indices[vi] as usize;
-              let dst = ValueId(self.sir.next_value_id);
-              self.sir.next_value_id += 1;
+              let dst = self.sir.next_value();
               self.sir.emit(Insn::ConstBool {
                 dst,
                 value: self.values.bools[ii],
@@ -16330,8 +16257,7 @@ impl<'a> Executor<'a> {
             }
             Value::String => {
               let ii = self.values.indices[vi] as usize;
-              let dst = ValueId(self.sir.next_value_id);
-              self.sir.next_value_id += 1;
+              let dst = self.sir.next_value();
               self.sir.emit(Insn::ConstString {
                 dst,
                 symbol: self.values.strings[ii],
@@ -16400,8 +16326,7 @@ impl<'a> Executor<'a> {
 
     if variant.field_count == 0 {
       // Unit variant — emit immediately.
-      let dst = ValueId(self.sir.next_value_id);
-      self.sir.next_value_id += 1;
+      let dst = self.sir.next_value();
 
       let sv = self.sir.emit(Insn::EnumConstruct {
         dst,
@@ -16418,13 +16343,14 @@ impl<'a> Executor<'a> {
       self.sir_values.push(sv);
     } else {
       // Tuple variant — defer to RParen.
-      self.pending_enum_construct.push((
+      self.pending_enum_construct.push(PendingEnumConstruct {
         enum_name,
-        variant.discriminant,
-        variant.field_count,
+        discriminant: variant.discriminant,
+        field_count: variant.field_count,
         ty_id,
-        idx + 2, // LParen position: `::` + variant + `(`
-      ));
+        // `::` + variant + `(`.
+        lparen: idx + 2,
+      });
     }
   }
 
@@ -16695,81 +16621,6 @@ impl<'a> Executor<'a> {
     method_name
   }
 
-  /// Like `resolve_dot_call` but with an explicit receiver
-  /// index. Used when tree order is `[recv, method, .]`
-  /// instead of `[recv, ., method]`.
-  fn resolve_dot_call_with_receiver(
-    &mut self,
-    dot_idx: usize,
-    method_name: Symbol,
-  ) -> Symbol {
-    // Same path as `resolve_dot_call`; only the tree
-    // shape of the call site differs (`[recv, method,
-    // ., (, )]` vs `[recv, ., method, (, )]`). Both
-    // record the receiver type into
-    // `dot_method_recv_ty` keyed by the Dot's tree
-    // index, so dispatch works for every receiver shape.
-    let ty_id = match self.dot_method_recv_ty.get(&dot_idx) {
-      Some(&(t, _)) => t,
-      None => return method_name,
-    };
-
-    let resolved = self.ty_checker.kind_of(ty_id);
-
-    if matches!(resolved, Ty::Infer(_)) {
-      let ms = self.interner.get(method_name).to_owned();
-      let placeholder = format!("__abstract::{ms}");
-
-      return self.interner.intern(&placeholder);
-    }
-
-    let type_name = match resolved {
-      Ty::Struct(sid) => {
-        self.ty_checker.ty_table.struct_ty(sid).map(|s| s.name)
-      }
-      Ty::Enum(eid) => self.ty_checker.ty_table.enum_ty(eid).map(|e| e.name),
-      _ => Self::primitive_ty_name_str(&resolved)
-        .map(|s| self.interner.intern(s))
-        .or_else(|| {
-          // Array receiver: `[]int.method()` dispatches to
-          // the `apply []int { fun method }` body — mangled
-          // as `arr_int::method`.
-          self
-            .array_ty_name_str(&resolved)
-            .map(|s| self.interner.intern(&s))
-        }),
-    };
-
-    let type_name = match type_name {
-      Some(n) => n,
-      None => return method_name,
-    };
-
-    let ts = self.interner.get(type_name).to_owned();
-    let ms = self.interner.get(method_name).to_owned();
-    let mangled = format!("{ts}::{ms}");
-    let mangled_sym = self.interner.intern(&mangled);
-
-    if self.has_fun(mangled_sym) {
-      return mangled_sym;
-    }
-
-    // Mirror of `resolve_dot_call`'s generic-array
-    // fallback — same conditions, same target. Both call
-    // sites must agree so dispatch is symmetric across the
-    // two dot-call tree shapes.
-    if matches!(resolved, Ty::Array(_)) {
-      let generic_mangled = format!("arr_$::{ms}");
-      let generic_sym = self.interner.intern(&generic_mangled);
-
-      if self.has_fun(generic_sym) {
-        return generic_sym;
-      }
-    }
-
-    method_name
-  }
-
   /// Count the explicit arguments of a `(...)` call spanning
   /// `lparen_idx..rparen_idx`. Commas at brace/paren/bracket
   /// depth 0 separate arguments; a trailing comma (`f(a, b,)`)
@@ -16940,8 +16791,7 @@ impl<'a> Executor<'a> {
       self.value_stack.pop();
       self.ty_stack.pop();
 
-      let dst = ValueId(self.sir.next_value_id);
-      self.sir.next_value_id += 1;
+      let dst = self.sir.next_value();
 
       // Return type pulled from the abstract's method def.
       let ret_ty = self
@@ -16995,8 +16845,7 @@ impl<'a> Executor<'a> {
       self.value_stack.pop();
       self.ty_stack.pop();
 
-      let dst = ValueId(self.sir.next_value_id);
-      self.sir.next_value_id += 1;
+      let dst = self.sir.next_value();
 
       // Use a generic return type — resolved at mono time.
       let ret_ty = self.ty_checker.fresh_var();
@@ -17377,8 +17226,7 @@ impl<'a> Executor<'a> {
       }
     }
 
-    let dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let dst = self.sir.next_value();
 
     let result_sir = self.sir.emit(Insn::Call {
       dst,
@@ -17561,9 +17409,7 @@ impl<'a> Executor<'a> {
       self.ty_checker.int_type()
     };
 
-    let dst = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
+    let dst = self.sir.next_value();
 
     let sv = self.sir.emit(Insn::ArrayPop {
       dst,
@@ -17665,9 +17511,7 @@ impl<'a> Executor<'a> {
       return;
     };
 
-    let dst = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
+    let dst = self.sir.next_value();
 
     let bool_ty = self.ty_checker.bool_type();
     let dst_sir = self.sir.emit(Insn::TaskCancelled {
@@ -17724,9 +17568,7 @@ impl<'a> Executor<'a> {
       _ => self.ty_checker.fresh_var(),
     };
 
-    let dst = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
+    let dst = self.sir.next_value();
 
     let sv = self.sir.emit(Insn::ChannelRecv {
       dst,
@@ -17761,8 +17603,7 @@ impl<'a> Executor<'a> {
     let done_label = self.sir.next_label();
 
     // Read discriminant: TupleIndex(scrutinee, 0).
-    let disc_dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let disc_dst = self.sir.next_value();
 
     let disc_sir = self.sir.emit(Insn::TupleIndex {
       dst: disc_dst,
@@ -17772,8 +17613,7 @@ impl<'a> Executor<'a> {
     });
 
     // Compare against Ok/Some discriminant (0).
-    let zero_dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let zero_dst = self.sir.next_value();
 
     let zero_sir = self.sir.emit(Insn::ConstInt {
       dst: zero_dst,
@@ -17781,8 +17621,7 @@ impl<'a> Executor<'a> {
       ty_id: int_ty,
     });
 
-    let cmp_dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let cmp_dst = self.sir.next_value();
 
     let cmp_sir = self.sir.emit(Insn::BinOp {
       dst: cmp_dst,
@@ -17822,8 +17661,7 @@ impl<'a> Executor<'a> {
       int_ty
     };
 
-    let ok_dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let ok_dst = self.sir.next_value();
 
     let ok_sir = self.sir.emit(Insn::TupleIndex {
       dst: ok_dst,
@@ -18015,9 +17853,7 @@ impl<'a> Executor<'a> {
       None => return,
     };
 
-    let dst = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
+    let dst = self.sir.next_value();
 
     let sv = self.sir.emit(Insn::Load {
       dst,
@@ -18129,9 +17965,7 @@ impl<'a> Executor<'a> {
       .find(|v| self.interner.get(v.name) == var_str)?;
 
     // Read the parent's field as the nested scrutinee.
-    let nested_scrut_dst = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
+    let nested_scrut_dst = self.sir.next_value();
 
     let nested_scrut = self.sir.emit(Insn::TupleIndex {
       dst: nested_scrut_dst,
@@ -18141,9 +17975,7 @@ impl<'a> Executor<'a> {
     });
 
     // Read the nested discriminant from slot 0.
-    let disc_dst = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
+    let disc_dst = self.sir.next_value();
 
     let disc_sir = self.sir.emit(Insn::TupleIndex {
       dst: disc_dst,
@@ -18153,9 +17985,7 @@ impl<'a> Executor<'a> {
     });
 
     // Compare against the nested variant's discriminant.
-    let exp_dst = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
+    let exp_dst = self.sir.next_value();
 
     let exp_sir = self.sir.emit(Insn::ConstInt {
       dst: exp_dst,
@@ -18163,9 +17993,7 @@ impl<'a> Executor<'a> {
       ty_id: int_ty,
     });
 
-    let cmp_dst = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
+    let cmp_dst = self.sir.next_value();
 
     let cmp_sir = self.sir.emit(Insn::BinOp {
       dst: cmp_dst,
@@ -18259,9 +18087,7 @@ impl<'a> Executor<'a> {
           .get(field_i as usize)
           .copied()
           .unwrap_or(int_ty);
-        let field_dst = ValueId(self.sir.next_value_id);
-
-        self.sir.next_value_id += 1;
+        let field_dst = self.sir.next_value();
 
         let field_sir = self.sir.emit(Insn::TupleIndex {
           dst: field_dst,
@@ -18375,9 +18201,7 @@ impl<'a> Executor<'a> {
     };
 
     // Reload the scrutinee for this arm.
-    let scrut_dst = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
+    let scrut_dst = self.sir.next_value();
 
     let scrut_reload = if let Some(sym) = scrutinee_sym {
       self.sir.emit(Insn::Load {
@@ -18441,9 +18265,7 @@ impl<'a> Executor<'a> {
 
       // Read the field once for either the binding or
       // the literal compare.
-      let field_dst = ValueId(self.sir.next_value_id);
-
-      self.sir.next_value_id += 1;
+      let field_dst = self.sir.next_value();
 
       let field_sir = self.sir.emit(Insn::TupleIndex {
         dst: field_dst,
@@ -18470,9 +18292,7 @@ impl<'a> Executor<'a> {
       {
         let lit_idx = next + 1;
         let lit_tok = self.tree.nodes[lit_idx].token;
-        let pat_dst = ValueId(self.sir.next_value_id);
-
-        self.sir.next_value_id += 1;
+        let pat_dst = self.sir.next_value();
 
         let pat_sir = match lit_tok {
           Token::Int => {
@@ -18538,9 +18358,7 @@ impl<'a> Executor<'a> {
           _ => pat_dst,
         };
 
-        let cmp_dst = ValueId(self.sir.next_value_id);
-
-        self.sir.next_value_id += 1;
+        let cmp_dst = self.sir.next_value();
 
         let cmp_sir = self.sir.emit(Insn::BinOp {
           dst: cmp_dst,
@@ -19076,8 +18894,7 @@ impl<'a> Executor<'a> {
       {
         // Primitive/string literal pattern: emit reload,
         // const, compare, branch.
-        let scrut_dst = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let scrut_dst = self.sir.next_value();
 
         let scrut_reload = if let Some(sym) = scrutinee_sym {
           self.sir.emit(Insn::Load {
@@ -19089,8 +18906,7 @@ impl<'a> Executor<'a> {
           scrut_dst
         };
 
-        let pat_dst = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let pat_dst = self.sir.next_value();
 
         let pat_sir = match pat_tok {
           Token::Int => {
@@ -19178,8 +18994,7 @@ impl<'a> Executor<'a> {
           _ => pat_dst,
         };
 
-        let cmp_dst = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let cmp_dst = self.sir.next_value();
 
         let cmp_sir = self.sir.emit(Insn::BinOp {
           dst: cmp_dst,
@@ -19259,8 +19074,7 @@ impl<'a> Executor<'a> {
         };
 
         // Fresh Load of the scrutinee pointer.
-        let scrut_dst = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let scrut_dst = self.sir.next_value();
 
         let scrut_reload = if let Some(sym) = scrutinee_sym {
           self.sir.emit(Insn::Load {
@@ -19274,8 +19088,7 @@ impl<'a> Executor<'a> {
 
         // Read discriminant from [scrutinee, 0].
         let int_ty = self.ty_checker.int_type();
-        let disc_dst = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let disc_dst = self.sir.next_value();
 
         let disc_sir = self.sir.emit(Insn::TupleIndex {
           dst: disc_dst,
@@ -19285,8 +19098,7 @@ impl<'a> Executor<'a> {
         });
 
         // Compare against expected discriminant.
-        let exp_dst = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let exp_dst = self.sir.next_value();
 
         let exp_sir = self.sir.emit(Insn::ConstInt {
           dst: exp_dst,
@@ -19294,8 +19106,7 @@ impl<'a> Executor<'a> {
           ty_id: int_ty,
         });
 
-        let cmp_dst = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let cmp_dst = self.sir.next_value();
 
         let cmp_sir = self.sir.emit(Insn::BinOp {
           dst: cmp_dst,
@@ -19461,8 +19272,7 @@ impl<'a> Executor<'a> {
 
               // TupleIndex to read the field (index = field_i + 1
               // because slot 0 is the discriminant).
-              let field_dst = ValueId(self.sir.next_value_id);
-              self.sir.next_value_id += 1;
+              let field_dst = self.sir.next_value();
 
               let field_sir = self.sir.emit(Insn::TupleIndex {
                 dst: field_dst,
@@ -19627,8 +19437,7 @@ impl<'a> Executor<'a> {
 
           // Reload the scrutinee pointer fresh per field so
           // the register allocator sees a clean liveness.
-          let scrut_dst = ValueId(self.sir.next_value_id);
-          self.sir.next_value_id += 1;
+          let scrut_dst = self.sir.next_value();
 
           let scrut_reload = if let Some(sym) = scrutinee_sym {
             self.sir.emit(Insn::Load {
@@ -19642,8 +19451,7 @@ impl<'a> Executor<'a> {
 
           // Read the tuple field at `slot` — plain tuples
           // have no discriminant so slot maps 1:1.
-          let field_dst = ValueId(self.sir.next_value_id);
-          self.sir.next_value_id += 1;
+          let field_dst = self.sir.next_value();
 
           let field_sir = self.sir.emit(Insn::TupleIndex {
             dst: field_dst,
@@ -19653,8 +19461,7 @@ impl<'a> Executor<'a> {
           });
 
           // Build the pattern constant.
-          let pat_dst = ValueId(self.sir.next_value_id);
-          self.sir.next_value_id += 1;
+          let pat_dst = self.sir.next_value();
 
           let pat_sir = match f_tok {
             Token::Int => {
@@ -19743,8 +19550,7 @@ impl<'a> Executor<'a> {
           };
 
           // Compare and branch to next_arm on mismatch.
-          let cmp_dst = ValueId(self.sir.next_value_id);
-          self.sir.next_value_id += 1;
+          let cmp_dst = self.sir.next_value();
 
           let cmp_sir = self.sir.emit(Insn::BinOp {
             dst: cmp_dst,
@@ -19795,9 +19601,7 @@ impl<'a> Executor<'a> {
         // resolve to this value. Popped via `arm_bindings` at
         // arm end, so it doesn't leak to subsequent arms.
         if let Some(NodeValue::Symbol(bind_sym)) = self.node_value(pat_idx) {
-          let scrut_dst = ValueId(self.sir.next_value_id);
-
-          self.sir.next_value_id += 1;
+          let scrut_dst = self.sir.next_value();
 
           let scrut_reload = if let Some(sym) = scrutinee_sym {
             self.sir.emit(Insn::Load {
@@ -20063,9 +19867,7 @@ impl<'a> Executor<'a> {
     if let (Some(ty), Some(sym)) = (match_result_ty, match_result_sym)
       && ty != unit_ty
     {
-      let dst = ValueId(self.sir.next_value_id);
-
-      self.sir.next_value_id += 1;
+      let dst = self.sir.next_value();
 
       let sv = self.sir.emit(Insn::Load {
         dst,
@@ -20326,7 +20128,7 @@ impl<'a> Executor<'a> {
 
     if let Some(end) = counter.inclusive_end {
       let last = self.emit_load_local(end, ty_id);
-      let dst = self.next_sir_value();
+      let dst = self.sir.next_value();
 
       // `BranchIfNot` on "not equal" leaves when they are equal.
       let differs = self.sir.emit(Insn::BinOp {
@@ -20343,7 +20145,7 @@ impl<'a> Executor<'a> {
       });
     }
 
-    let dst = self.next_sir_value();
+    let dst = self.sir.next_value();
 
     let one = self.sir.emit(Insn::ConstInt {
       dst,
@@ -20351,7 +20153,7 @@ impl<'a> Executor<'a> {
       ty_id,
     });
 
-    let dst = self.next_sir_value();
+    let dst = self.sir.next_value();
 
     let next = self.sir.emit(Insn::BinOp {
       dst,
@@ -20368,18 +20170,9 @@ impl<'a> Executor<'a> {
     });
   }
 
-  /// Reserve the id of the next SIR value.
-  fn next_sir_value(&mut self) -> ValueId {
-    let dst = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
-
-    dst
-  }
-
   /// Emit a load of the local `name`.
   fn emit_load_local(&mut self, name: Symbol, ty_id: TyId) -> ValueId {
-    let dst = self.next_sir_value();
+    let dst = self.sir.next_value();
 
     self.sir.emit(Insn::Load {
       dst,
@@ -20538,9 +20331,7 @@ impl<'a> Executor<'a> {
 
     // Pop in postorder: end first (top of stack), then start.
     let zero_const = |ex: &mut Self| -> ValueId {
-      let dst = ValueId(ex.sir.next_value_id);
-
-      ex.sir.next_value_id += 1;
+      let dst = ex.sir.next_value();
 
       ex.sir.emit(Insn::ConstInt {
         dst,
@@ -20674,9 +20465,7 @@ impl<'a> Executor<'a> {
 
     self.sir.emit(Insn::Label { id: loop_label });
 
-    let cond_dst = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
+    let cond_dst = self.sir.next_value();
 
     let load_sir = self.sir.emit(Insn::Load {
       dst: cond_dst,
@@ -20684,9 +20473,7 @@ impl<'a> Executor<'a> {
       ty_id: counter_ty,
     });
 
-    let end_reload_dst = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
+    let end_reload_dst = self.sir.next_value();
 
     let end_reload_sir = self.sir.emit(Insn::Load {
       dst: end_reload_dst,
@@ -20694,9 +20481,7 @@ impl<'a> Executor<'a> {
       ty_id: counter_ty,
     });
 
-    let cmp_dst = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
+    let cmp_dst = self.sir.next_value();
 
     let cmp_op = if range_inclusive {
       zo_sir::BinOp::Lte
@@ -20940,8 +20725,7 @@ impl<'a> Executor<'a> {
       frame.count += 1;
     }
 
-    let zero_dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let zero_dst = self.sir.next_value();
 
     let zero_sir = self.sir.emit(Insn::ConstInt {
       dst: zero_dst,
@@ -21024,8 +20808,7 @@ impl<'a> Executor<'a> {
 
     self.sir.emit(Insn::Label { id: loop_label });
 
-    let arr_load_dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let arr_load_dst = self.sir.next_value();
 
     let arr_load_sir = self.sir.emit(Insn::Load {
       dst: arr_load_dst,
@@ -21033,8 +20816,7 @@ impl<'a> Executor<'a> {
       ty_id: arr_ty,
     });
 
-    let len_dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let len_dst = self.sir.next_value();
 
     let len_sir = self.sir.emit(Insn::ArrayLen {
       dst: len_dst,
@@ -21043,8 +20825,7 @@ impl<'a> Executor<'a> {
       owner: Some(arr_sym),
     });
 
-    let idx_load_dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let idx_load_dst = self.sir.next_value();
 
     let idx_load_sir = self.sir.emit(Insn::Load {
       dst: idx_load_dst,
@@ -21052,8 +20833,7 @@ impl<'a> Executor<'a> {
       ty_id: int_ty,
     });
 
-    let cmp_dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let cmp_dst = self.sir.next_value();
 
     let cmp_sir = self.sir.emit(Insn::BinOp {
       dst: cmp_dst,
@@ -21069,8 +20849,7 @@ impl<'a> Executor<'a> {
     });
 
     // Per-iteration element bind: arr[idx] -> user_var.
-    let arr_load2_dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let arr_load2_dst = self.sir.next_value();
 
     let arr_load2_sir = self.sir.emit(Insn::Load {
       dst: arr_load2_dst,
@@ -21078,8 +20857,7 @@ impl<'a> Executor<'a> {
       ty_id: arr_ty,
     });
 
-    let idx_load2_dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let idx_load2_dst = self.sir.next_value();
 
     let idx_load2_sir = self.sir.emit(Insn::Load {
       dst: idx_load2_dst,
@@ -21087,8 +20865,7 @@ impl<'a> Executor<'a> {
       ty_id: int_ty,
     });
 
-    let elem_dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let elem_dst = self.sir.next_value();
 
     let elem_sir = self.sir.emit(Insn::ArrayIndex {
       dst: elem_dst,
@@ -21224,8 +21001,15 @@ impl<'a> Executor<'a> {
         self.sir_values.pop();
 
         if let Some(root) = self.field_assign_root(target_idx) {
-          self.pending_compound_field =
-            Some((base, field_ordinal, field_ty, old_val, op, root, span));
+          self.pending_compound_field = Some(PendingCompoundField {
+            base,
+            field_idx: field_ordinal,
+            field_ty,
+            old_val,
+            op,
+            root,
+            span,
+          });
         }
 
         return;
@@ -21280,8 +21064,15 @@ impl<'a> Executor<'a> {
 
           let span = self.tree.spans[target_idx];
 
-          self.pending_compound_array =
-            Some((array_sir, index_sir, old_val, op, root, elem_ty, span));
+          self.pending_compound_array = Some(PendingCompoundArray {
+            array: array_sir,
+            index: index_sir,
+            old_val,
+            op,
+            root,
+            elem_ty,
+            span,
+          });
         }
       }
 
@@ -21349,8 +21140,15 @@ impl<'a> Executor<'a> {
     // Indexed compound assign (`a[i] op= rhs`): combine the
     // already-read old value with the RHS and store the result
     // back to the same element.
-    if let Some((array, index, old_val, op, root, elem_ty, span)) =
-      self.pending_compound_array.take()
+    if let Some(PendingCompoundArray {
+      array,
+      index,
+      old_val,
+      op,
+      root,
+      elem_ty,
+      span,
+    }) = self.pending_compound_array.take()
     {
       let (Some(_rhs_value), Some(_rhs_ty)) =
         (self.value_stack.pop(), self.ty_stack.pop())
@@ -21373,8 +21171,7 @@ impl<'a> Executor<'a> {
       }
 
       if let Some(rhs_s) = rhs_sir {
-        let new_val = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let new_val = self.sir.next_value();
 
         self.sir.emit(Insn::BinOp {
           dst: new_val,
@@ -21399,8 +21196,15 @@ impl<'a> Executor<'a> {
     // Nested field compound assign recovered its field read
     // up front; combine with the RHS and store through the
     // base pointer directly.
-    if let Some((base, field_idx, field_ty, old_val, op, root, span)) =
-      self.pending_compound_field.take()
+    if let Some(PendingCompoundField {
+      base,
+      field_idx,
+      field_ty,
+      old_val,
+      op,
+      root,
+      span,
+    }) = self.pending_compound_field.take()
     {
       let (Some(_rhs_value), Some(_rhs_ty)) =
         (self.value_stack.pop(), self.ty_stack.pop())
@@ -21423,8 +21227,7 @@ impl<'a> Executor<'a> {
       }
 
       if let Some(rhs_s) = rhs_sir {
-        let new_val = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let new_val = self.sir.next_value();
 
         self.sir.emit(Insn::BinOp {
           dst: new_val,
@@ -21534,8 +21337,7 @@ impl<'a> Executor<'a> {
           LoadSource::Local(recv_sym)
         };
 
-        let recv_dst = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let recv_dst = self.sir.next_value();
 
         self.sir.emit(Insn::Load {
           dst: recv_dst,
@@ -21544,8 +21346,7 @@ impl<'a> Executor<'a> {
         });
 
         // Read current field value.
-        let old_val = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let old_val = self.sir.next_value();
 
         self.sir.emit(Insn::TupleIndex {
           dst: old_val,
@@ -21555,8 +21356,7 @@ impl<'a> Executor<'a> {
         });
 
         // Compute new value.
-        let new_val = ValueId(self.sir.next_value_id);
-        self.sir.next_value_id += 1;
+        let new_val = self.sir.next_value();
 
         self.sir.emit(Insn::BinOp {
           dst: new_val,
@@ -21589,8 +21389,7 @@ impl<'a> Executor<'a> {
 
     // Emit Load(x) + BinOp(op, loaded, rhs) + Store(x).
     if let Some(rhs_s) = rhs_sir {
-      let load_dst = ValueId(self.sir.next_value_id);
-      self.sir.next_value_id += 1;
+      let load_dst = self.sir.next_value();
 
       self.sir.emit(Insn::Load {
         dst: load_dst,
@@ -21598,8 +21397,7 @@ impl<'a> Executor<'a> {
         ty_id: unified_ty,
       });
 
-      let dst = ValueId(self.sir.next_value_id);
-      self.sir.next_value_id += 1;
+      let dst = self.sir.next_value();
 
       let result_sir = self.sir.emit(Insn::BinOp {
         dst,
@@ -21757,9 +21555,7 @@ impl<'a> Executor<'a> {
     self.value_stack.pop();
     self.ty_stack.pop();
 
-    let dst = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
+    let dst = self.sir.next_value();
 
     let dst_sir = self.sir.emit(Insn::TaskAwait {
       dst,
@@ -21884,13 +21680,9 @@ impl<'a> Executor<'a> {
 
     // Allocate the two ValueIds the runtime writes into
     // before the arms materialize.
-    let out_which = ValueId(self.sir.next_value_id);
+    let out_which = self.sir.next_value();
 
-    self.sir.next_value_id += 1;
-
-    let out_value = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
+    let out_value = self.sir.next_value();
 
     // Evaluate every chan expression, collect ValueIds
     // and the shared element type.
@@ -21965,9 +21757,7 @@ impl<'a> Executor<'a> {
 
       // `ConstInt(i)` — the arm-index sentinel to match
       // against `out_which`.
-      let i_const = ValueId(self.sir.next_value_id);
-
-      self.sir.next_value_id += 1;
+      let i_const = self.sir.next_value();
 
       self.sir.emit(Insn::ConstInt {
         dst: i_const,
@@ -21976,9 +21766,7 @@ impl<'a> Executor<'a> {
       });
 
       // `cmp = out_which == i`.
-      let cmp = ValueId(self.sir.next_value_id);
-
-      self.sir.next_value_id += 1;
+      let cmp = self.sir.next_value();
 
       self.sir.emit(Insn::BinOp {
         dst: cmp,
@@ -23197,8 +22985,7 @@ impl<'a> Executor<'a> {
                 // Dot-call: tree [recv, method, ., (, )].
                 // Dot is at lparen_idx - 1.
                 let dot_idx = lparen_idx - 1;
-                let mangled =
-                  self.resolve_dot_call_with_receiver(dot_idx, fun_name);
+                let mangled = self.resolve_dot_call(dot_idx, fun_name);
 
                 if mangled != fun_name {
                   self.execute_dot_method_call(
@@ -23460,8 +23247,7 @@ impl<'a> Executor<'a> {
 
       match seg {
         InterpSegment::Literal(sym) => {
-          let str_dst = ValueId(self.sir.next_value_id);
-          self.sir.next_value_id += 1;
+          let str_dst = self.sir.next_value();
 
           let sir_val = self.sir.emit(Insn::ConstString {
             dst: str_dst,
@@ -23469,8 +23255,7 @@ impl<'a> Executor<'a> {
             ty_id: str_ty,
           });
 
-          let call_dst = ValueId(self.sir.next_value_id);
-          self.sir.next_value_id += 1;
+          let call_dst = self.sir.next_value();
 
           self.sir.emit(Insn::Call {
             dst: call_dst,
@@ -23489,8 +23274,7 @@ impl<'a> Executor<'a> {
             // changed since init (e.g. after a for loop).
             // Use same src encoding as regular variable
             // references: 100 + symbol id.
-            let dst = ValueId(self.sir.next_value_id);
-            self.sir.next_value_id += 1;
+            let dst = self.sir.next_value();
 
             let sir_val = self.sir.emit(Insn::Load {
               dst,
@@ -23498,8 +23282,7 @@ impl<'a> Executor<'a> {
               ty_id: var_ty,
             });
 
-            let call_dst = ValueId(self.sir.next_value_id);
-            self.sir.next_value_id += 1;
+            let call_dst = self.sir.next_value();
 
             self.sir.emit(Insn::Call {
               dst: call_dst,
@@ -23554,9 +23337,7 @@ impl<'a> Executor<'a> {
     // only. Both tuple slots alias the same `dst`
     // ValueId, so register allocation tracks it once
     // and both halves share the storage.
-    let chan = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
+    let chan = self.sir.next_value();
 
     let chan_sir = self.sir.emit(Insn::ChannelCreate {
       dst: chan,
@@ -23571,9 +23352,7 @@ impl<'a> Executor<'a> {
     let elem_tys = vec![tx_ty, rx_ty];
     let tuple_ty_id = self.ty_checker.ty_table.intern_tuple(elem_tys);
     let ty_id = self.ty_checker.intern_ty(Ty::Tuple(tuple_ty_id));
-    let dst = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
+    let dst = self.sir.next_value();
 
     let sv = self.sir.emit(Insn::TupleLiteral {
       dst,
@@ -23941,9 +23720,7 @@ impl<'a> Executor<'a> {
             .filter(|c| c.sir_value.0 != u32::MAX)
             .map(|c| c.sir_value)
             .unwrap_or_else(|| {
-              let dst = ValueId(self.sir.next_value_id);
-
-              self.sir.next_value_id += 1;
+              let dst = self.sir.next_value();
 
               self.sir.emit(Insn::Load {
                 dst,
@@ -24057,8 +23834,7 @@ impl<'a> Executor<'a> {
 
             if let Some(concrete) = concrete_name {
               if self.abstract_impls.contains_key(&(abs_sym, concrete)) {
-                let dst = ValueId(self.sir.next_value_id);
-                self.sir.next_value_id += 1;
+                let dst = self.sir.next_value();
                 let coerce_sv = self.sir.emit(Insn::CoerceToDyn {
                   dst,
                   src: arg_sirs[sir_slot],
@@ -24278,8 +24054,7 @@ impl<'a> Executor<'a> {
             let show_fn = self.interner.intern(&mangled);
 
             if self.has_fun(show_fn) {
-              let show_dst = ValueId(self.sir.next_value_id);
-              self.sir.next_value_id += 1;
+              let show_dst = self.sir.next_value();
 
               let show_result = self.sir.emit(Insn::Call {
                 dst: show_dst,
@@ -24339,8 +24114,7 @@ impl<'a> Executor<'a> {
           let int_ty = self.ty_checker.int_type();
 
           for value in prepend_args {
-            let dst_id = ValueId(self.sir.next_value_id);
-            self.sir.next_value_id += 1;
+            let dst_id = self.sir.next_value();
 
             let sir_id = self.sir.emit(Insn::ConstInt {
               dst: dst_id,
@@ -24404,8 +24178,7 @@ impl<'a> Executor<'a> {
         }
       }
 
-      let dst = ValueId(self.sir.next_value_id);
-      self.sir.next_value_id += 1;
+      let dst = self.sir.next_value();
 
       // `spawn callee(args)` redirect — if the pending spawn's
       // RParen matches this call's RParen, emit `TaskSpawn`
@@ -24593,8 +24366,7 @@ impl<'a> Executor<'a> {
 
       let return_ty = self.ty_checker.unit_type();
 
-      let dst = ValueId(self.sir.next_value_id);
-      self.sir.next_value_id += 1;
+      let dst = self.sir.next_value();
 
       let result_sir = self.sir.emit(Insn::Call {
         dst,
@@ -24731,8 +24503,7 @@ impl<'a> Executor<'a> {
       }
     };
 
-    let dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let dst = self.sir.next_value();
 
     let result_sir = self.sir.emit(Insn::CallIndirect {
       dst,
@@ -24753,9 +24524,7 @@ impl<'a> Executor<'a> {
   /// Loads the code pointer held by the local `name`, the same
   /// `Load` every other read of a local emits.
   fn emit_callee_load(&mut self, name: Symbol, fallback_ty: TyId) -> ValueId {
-    let dst = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
+    let dst = self.sir.next_value();
 
     let ty_id = self
       .lookup_local(name)
@@ -24926,9 +24695,7 @@ impl<'a> Executor<'a> {
     };
 
     // Emit comparison BinOp.
-    let cmp_dst = ValueId(self.sir.next_value_id);
-
-    self.sir.next_value_id += 1;
+    let cmp_dst = self.sir.next_value();
 
     let cmp_sir = self.sir.emit(Insn::BinOp {
       dst: cmp_dst,
@@ -24945,8 +24712,7 @@ impl<'a> Executor<'a> {
       .map(|f| f.return_ty)
       .unwrap_or_else(|| self.ty_checker.unit_type());
 
-    let dst = ValueId(self.sir.next_value_id);
-    self.sir.next_value_id += 1;
+    let dst = self.sir.next_value();
 
     self.sir.emit(Insn::Call {
       dst,
@@ -27135,8 +26901,7 @@ impl<'a> Executor<'a> {
 
           let str_value = match return_value {
             Some(value) if expr_ty != str_ty => {
-              let dst = ValueId(self.sir.next_value_id);
-              self.sir.next_value_id += 1;
+              let dst = self.sir.next_value();
 
               Some(self.sir.emit(Insn::ToStr {
                 dst,
@@ -28052,9 +27817,7 @@ impl<'a> Executor<'a> {
       let (fresh_value, init_sir) = match kind {
         Value::Int => {
           let value = self.values.ints[payload];
-          let dst = ValueId(self.sir.next_value_id);
-
-          self.sir.next_value_id += 1;
+          let dst = self.sir.next_value();
           self.sir.emit(Insn::ConstInt {
             dst,
             value,
@@ -28065,9 +27828,7 @@ impl<'a> Executor<'a> {
         }
         Value::Bool => {
           let value = self.values.bools[payload];
-          let dst = ValueId(self.sir.next_value_id);
-
-          self.sir.next_value_id += 1;
+          let dst = self.sir.next_value();
           self.sir.emit(Insn::ConstBool {
             dst,
             value,
@@ -28078,9 +27839,7 @@ impl<'a> Executor<'a> {
         }
         Value::String => {
           let symbol = self.values.strings[payload];
-          let dst = ValueId(self.sir.next_value_id);
-
-          self.sir.next_value_id += 1;
+          let dst = self.sir.next_value();
           self.sir.emit(Insn::ConstString {
             dst,
             symbol,

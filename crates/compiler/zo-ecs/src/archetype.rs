@@ -53,11 +53,6 @@ impl ArchetypeKey {
 /// One archetype: a packed set of rows, each row being a
 /// tuple of component values.
 pub(crate) struct Archetype {
-  // Stored for archetype-graph navigation in future query
-  // arities (iter all archetypes that contain a given
-  // subset).
-  #[allow(dead_code)]
-  pub key: ArchetypeKey,
   pub entities: Vec<Entity>,
   pub columns: HashMap<ComponentId, Column>,
 }
@@ -90,15 +85,6 @@ impl Column {
       row_layout,
       drop_fn,
     }
-  }
-
-  // `len()` lives on Archetype.entities; Column.len is
-  // tracked internally for grow/swap_remove and is not
-  // exposed (reserved for future arity-N query iteration).
-  #[allow(dead_code)]
-  #[inline]
-  pub fn len(&self) -> usize {
-    self.len
   }
 
   #[inline]
@@ -222,10 +208,7 @@ impl Archetype {
   /// Empty archetype with one Column per component, each
   /// at zero rows. Caller passes per-component info from
   /// the registry.
-  pub fn new(
-    key: ArchetypeKey,
-    infos: &[(ComponentId, &ComponentInfo)],
-  ) -> Self {
+  pub fn new(infos: &[(ComponentId, &ComponentInfo)]) -> Self {
     let mut columns = HashMap::with_capacity(infos.len());
 
     for (id, info) in infos {
@@ -233,7 +216,6 @@ impl Archetype {
     }
 
     Self {
-      key,
       entities: Vec::new(),
       columns,
     }
@@ -288,8 +270,8 @@ impl Archetype {
     }
   }
 
-  // Used by World's test introspection helpers.
-  #[allow(dead_code)]
+  /// How many rows the archetype holds.
+  #[cfg(test)]
   pub fn len(&self) -> usize {
     self.entities.len()
   }

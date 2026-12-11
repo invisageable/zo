@@ -480,6 +480,7 @@ const AAPCS_ARG_REGS: [Register; 8] = [X0, X1, X2, X3, X4, X5, X6, X7];
 /// the fixed order the prologue lays them out. The prologue
 /// and epilogue both feed this to `aligned_frame_size` so the
 /// two `sub sp` / `add sp` amounts can never drift apart.
+#[derive(Clone, Copy)]
 struct FrameAreas {
   /// Register-spill slots (`FunctionInfo::spill_size`).
   spill_size: u32,
@@ -1892,6 +1893,36 @@ impl<'a> ARM64Gen<'a> {
       Insn::Store { name, .. } => self.reactive_slots.contains_key(name),
       _ => false,
     }
+  }
+
+  /// The frame areas of the function that starts at
+  /// instruction `fn_start` and takes `param_count`
+  /// parameters, and whether it saves a frame record. `None`
+  /// for a function the allocator has no record of. The
+  /// prologue and the epilogue both read the frame from here.
+  fn frame_areas(
+    &self,
+    fn_start: usize,
+    param_count: usize,
+  ) -> Option<(bool, FrameAreas)> {
+    let info = self.reg_alloc.as_ref()?.function_info.get(&fn_start)?;
+    let has_calls = self.promoted_has_calls(fn_start as u32, info.has_calls);
+
+    Some((
+      has_calls,
+      FrameAreas {
+        spill_size: info.spill_size,
+        mut_size: info.mutable_size,
+        param_reserve: param_count as u32 * STACK_SLOT_SIZE,
+        caller_save: self.caller_save_reserve,
+        struct_size: info.struct_size,
+        chan_scratch_size: info.chan_scratch_size,
+        select_scratch_size: info.select_scratch_size,
+        string_format_scratch_size: info.string_format_scratch_size,
+        promo_save_size: self.promo_save_size(),
+        promo_save_fp_size: self.promo_save_fp_size(),
+      },
+    ))
   }
 
   /// Total stack frame size in bytes, 16-byte aligned. The
@@ -3369,11 +3400,8 @@ impl<'a> ARM64Gen<'a> {
         reg_alloc.enum_payload_struct_fields.clone();
     }
 
-    // `collect` rather than `clone`: the SIR map uses the std
-    // hasher, codegen's alias is `FxHashMap`.
-    self.vec_elem_tys =
-      sir.vec_elem_tys.iter().map(|(k, v)| (*k, *v)).collect();
-    self.int_bases = sir.int_bases.iter().map(|(k, v)| (*k, *v)).collect();
+    self.vec_elem_tys = sir.vec_elem_tys.clone();
+    self.int_bases = sir.int_bases.clone();
 
     // Pre-pass: harvest per-pack `#link` paths. Must run
     // BEFORE the fused walk below because that walk
@@ -4790,43 +4818,13 @@ impl<'a> ARM64Gen<'a> {
         self.enter_function(*name, idx, all_insns);
 
         // Function prologue: save FP/LR if non-leaf.
-        let fn_info = self
-          .reg_alloc
-          .as_ref()
-          .and_then(|a| a.function_info.get(&idx))
-          .map(|info| {
-            (
-              info.has_calls,
-              info.spill_size,
-              info.struct_size,
-              info.mutable_size,
-              info.chan_scratch_size,
-              info.select_scratch_size,
-              info.string_format_scratch_size,
-            )
-          });
-
-        if let Some((
-          has_calls,
-          spill_size,
-          struct_size,
-          mut_size,
-          chan_scratch_size,
-          select_scratch_size,
-          string_format_scratch_size,
-        )) = fn_info
-        {
-          let has_calls = self.promoted_has_calls(idx as u32, has_calls);
-
+        if let Some((has_calls, areas)) = self.frame_areas(idx, params.len()) {
           if has_calls {
             self.emitter.emit_stp(X29, X30, SP, FP_LR_SAVE_OFFSET);
           }
 
-          let param_reserve = params.len() as u32 * STACK_SLOT_SIZE;
-          let caller_save = self.caller_save_reserve;
-          let promo_save_size = self.promo_save_size();
-          let promo_save_fp_size = self.promo_save_fp_size();
-          let frame = Self::aligned_frame_size(FrameAreas {
+          let frame = Self::aligned_frame_size(areas);
+          let FrameAreas {
             spill_size,
             mut_size,
             param_reserve,
@@ -4836,8 +4834,8 @@ impl<'a> ARM64Gen<'a> {
             select_scratch_size,
             string_format_scratch_size,
             promo_save_size,
-            promo_save_fp_size,
-          });
+            ..
+          } = areas;
 
           if frame > 0 {
             if frame <= 4095 {
@@ -6310,57 +6308,12 @@ impl<'a> ARM64Gen<'a> {
         }
 
         // Function epilogue — frame size must match prologue.
-        let epi_info = self.current_fn_start.and_then(|start| {
-          self
-            .reg_alloc
-            .as_ref()
-            .and_then(|a| a.function_info.get(&start))
-            .map(|info| {
-              (
-                info.has_calls,
-                info.spill_size,
-                info.struct_size,
-                info.mutable_size,
-                info.chan_scratch_size,
-                info.select_scratch_size,
-                info.string_format_scratch_size,
-              )
-            })
-        });
+        let epi_info = self
+          .current_fn_start
+          .and_then(|start| self.frame_areas(start, self.param_slots.len()));
 
-        if let Some((
-          has_calls,
-          spill_size,
-          struct_size,
-          mut_size,
-          chan_scratch_size,
-          select_scratch_size,
-          string_format_scratch_size,
-        )) = epi_info
-        {
-          // Mirror the prologue's promotion so the
-          // epilogue restores FP/LR + tears down the
-          // matching frame size.
-          let has_calls = self
-            .current_fn_start
-            .map(|s| self.promoted_has_calls(s as u32, has_calls))
-            .unwrap_or(has_calls);
-          let param_reserve = self.param_slots.len() as u32 * STACK_SLOT_SIZE;
-          let caller_save = self.caller_save_reserve;
-          let promo_save_size = self.promo_save_size();
-          let promo_save_fp_size = self.promo_save_fp_size();
-          let frame = Self::aligned_frame_size(FrameAreas {
-            spill_size,
-            mut_size,
-            param_reserve,
-            caller_save,
-            struct_size,
-            chan_scratch_size,
-            select_scratch_size,
-            string_format_scratch_size,
-            promo_save_size,
-            promo_save_fp_size,
-          });
+        if let Some((has_calls, areas)) = epi_info {
+          let frame = Self::aligned_frame_size(areas);
 
           // Restore the caller's callee-saved registers from
           // the top-of-frame save area before tearing the

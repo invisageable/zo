@@ -108,7 +108,7 @@ fn call_snapshot_contains_args() {
   result.value_ids = value_ids.clone();
 
   let struct_return_fns = HashMap::default();
-  let vec_elem_tys = std::collections::HashMap::new();
+  let vec_elem_tys = Default::default();
 
   let ctx = AllocCtx {
     insns: &insns,
@@ -192,7 +192,7 @@ fn post_call_snapshot_contains_reloaded_values() {
   result.value_ids = value_ids.clone();
 
   let struct_return_fns = HashMap::default();
-  let vec_elem_tys = std::collections::HashMap::new();
+  let vec_elem_tys = Default::default();
 
   let ctx = AllocCtx {
     insns: &insns,
@@ -250,7 +250,7 @@ fn result_visible_in_own_snapshot() {
   result.value_ids = value_ids.clone();
 
   let struct_return_fns = HashMap::default();
-  let vec_elem_tys = std::collections::HashMap::new();
+  let vec_elem_tys = Default::default();
 
   let ctx = AllocCtx {
     insns: &insns,
@@ -394,7 +394,7 @@ fn preloop_value_live_through_loop_body() {
   result.value_ids = value_ids.clone();
 
   let struct_return_fns = HashMap::default();
-  let vec_elem_tys = std::collections::HashMap::new();
+  let vec_elem_tys = Default::default();
 
   let ctx = AllocCtx {
     insns: &insns,
@@ -590,7 +590,7 @@ fn inlined_early_return_loop_no_clobber() {
   result.value_ids = value_ids.clone();
 
   let struct_return_fns = HashMap::default();
-  let vec_elem_tys = std::collections::HashMap::new();
+  let vec_elem_tys = Default::default();
 
   let ctx = AllocCtx {
     insns: &insns,
@@ -651,7 +651,7 @@ fn allocate_program(program: &Program<'_>) -> RegAlloc {
   result.value_ids = value_ids.clone();
 
   let struct_return_fns = HashMap::default();
-  let vec_elem_tys = std::collections::HashMap::new();
+  let vec_elem_tys = Default::default();
 
   let ctx = AllocCtx {
     insns: program.insns,

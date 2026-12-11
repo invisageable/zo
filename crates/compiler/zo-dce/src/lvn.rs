@@ -248,9 +248,7 @@ fn rewrite_pairs(sir: &mut Sir, pairs: &[Pair]) {
       (second_dst, first_dst)
     };
 
-    let product = ValueId(sir.next_value_id);
-
-    sir.next_value_id += 1;
+    let product = sir.next_value();
 
     instructions.push(Insn::BinOp {
       dst: div_dst,

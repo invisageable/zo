@@ -123,7 +123,7 @@ pub(crate) struct TCtx<'a> {
   /// borrowed). SPARSE: only `b#`/`o#`/`x#` literals get an
   /// entry; absence means `Base::Decimal`. Drives `emit_int_show`
   /// so `showln(x#76)` prints `4c`.
-  pub(crate) int_bases: &'a std::collections::HashMap<u32, Base>,
+  pub(crate) int_bases: &'a rustc_hash::FxHashMap<u32, Base>,
 }
 
 /// Per-function translation state. A fresh [`FunCtx`] is built

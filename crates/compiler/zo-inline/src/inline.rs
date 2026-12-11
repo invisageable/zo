@@ -34,6 +34,35 @@ enum ReturnMode {
   Slot(TyId),
 }
 
+/// One call the inliner replaces with its callee's body.
+#[derive(Clone, Copy)]
+struct CallSite<'a> {
+  /// The value the call defines.
+  dst: ValueId,
+  /// The call's arguments, by parameter position.
+  args: &'a [ValueId],
+  /// The call's span: every inlined instruction takes it.
+  span: Span,
+}
+
+/// The stream `rewrite_calls` builds in place of the old one.
+struct Rebuilt {
+  /// The instructions so far.
+  insns: Vec<Insn>,
+  /// The span of each instruction, 1:1 with `insns`.
+  spans: Vec<Span>,
+  /// A replaced call's result → the value that stands for it.
+  subst: HashMap<u32, ValueId>,
+}
+
+impl Rebuilt {
+  /// Appends an instruction and its span.
+  fn push(&mut self, insn: Insn, span: Span) {
+    self.insns.push(insn);
+    self.spans.push(span);
+  }
+}
+
 /// A callee cleared for inlining.
 struct Candidate {
   /// Body instructions, without the `FunDef`.
@@ -162,9 +191,11 @@ impl<'a> Inline<'a> {
     let old = std::mem::take(&mut self.sir.instructions);
     let old_spans = std::mem::take(&mut self.sir.spans);
 
-    let mut new_insns: Vec<Insn> = Vec::with_capacity(old.len());
-    let mut new_spans: Vec<Span> = Vec::with_capacity(old.len());
-    let mut subst: HashMap<u32, ValueId> = HashMap::default();
+    let mut rebuilt = Rebuilt {
+      insns: Vec::with_capacity(old.len()),
+      spans: Vec::with_capacity(old.len()),
+      subst: HashMap::default(),
+    };
 
     for (idx, insn) in old.into_iter().enumerate() {
       let span = old_spans.get(idx).copied().unwrap_or(Span::ZERO);
@@ -179,22 +210,25 @@ impl<'a> Inline<'a> {
         && let Some(candidate) = candidates.get(&(*name, *callee_pack))
         && args.len() == candidate.param_syms.len()
       {
-        self.splice(
-          candidate,
-          *dst,
+        let site = CallSite {
+          dst: *dst,
           args,
           span,
-          &mut new_insns,
-          &mut new_spans,
-          &mut subst,
-        );
+        };
+
+        self.splice(candidate, &site, &mut rebuilt);
 
         continue;
       }
 
-      new_insns.push(insn);
-      new_spans.push(span);
+      rebuilt.push(insn, span);
     }
+
+    let Rebuilt {
+      insns: mut new_insns,
+      spans: new_spans,
+      subst,
+    } = rebuilt;
 
     for insn in new_insns.iter_mut() {
       insn.visit_value_ids_mut(&mut |value| {
@@ -227,17 +261,13 @@ impl<'a> Inline<'a> {
   }
 
   /// Inlines one call site into the rebuilt stream.
-  #[allow(clippy::too_many_arguments)]
   fn splice(
     &mut self,
     candidate: &Candidate,
-    dst: ValueId,
-    args: &[ValueId],
-    span: Span,
-    new_insns: &mut Vec<Insn>,
-    new_spans: &mut Vec<Span>,
-    subst: &mut HashMap<u32, ValueId>,
+    site: &CallSite<'_>,
+    rebuilt: &mut Rebuilt,
   ) {
+    let CallSite { dst, args, span } = *site;
     let mut body = candidate.body.clone();
     let value_base = self.sir.next_value_id;
 
@@ -260,12 +290,11 @@ impl<'a> Inline<'a> {
             .copied()
             .unwrap_or(ValueId(renumbered));
 
-          subst.insert(dst.0, final_ret);
+          rebuilt.subst.insert(dst.0, final_ret);
         }
 
         for insn in body {
-          new_insns.push(insn);
-          new_spans.push(span);
+          rebuilt.push(insn, span);
         }
       }
       ReturnMode::Slot(ret_ty) => {
@@ -276,14 +305,16 @@ impl<'a> Inline<'a> {
 
         self.sir.next_label_id += 1;
 
-        new_insns.push(Insn::VarDef {
-          name: slot,
-          ty_id: ret_ty,
-          init: None,
-          mutability: Mutability::Yes,
-          pubness: Pubness::No,
-        });
-        new_spans.push(span);
+        rebuilt.push(
+          Insn::VarDef {
+            name: slot,
+            ty_id: ret_ty,
+            init: None,
+            mutability: Mutability::Yes,
+            pubness: Pubness::No,
+          },
+          span,
+        );
 
         for insn in body {
           match insn {
@@ -291,34 +322,34 @@ impl<'a> Inline<'a> {
               value: Some(value),
               ty_id,
             } => {
-              new_insns.push(Insn::Store {
-                name: slot,
-                value,
-                ty_id,
-              });
-              new_spans.push(span);
-              new_insns.push(Insn::Jump { target: merge });
-              new_spans.push(span);
+              rebuilt.push(
+                Insn::Store {
+                  name: slot,
+                  value,
+                  ty_id,
+                },
+                span,
+              );
+              rebuilt.push(Insn::Jump { target: merge }, span);
             }
             Insn::Return { value: None, .. } => {
-              new_insns.push(Insn::Jump { target: merge });
-              new_spans.push(span);
+              rebuilt.push(Insn::Jump { target: merge }, span);
             }
             other => {
-              new_insns.push(other);
-              new_spans.push(span);
+              rebuilt.push(other, span);
             }
           }
         }
 
-        new_insns.push(Insn::Label { id: merge });
-        new_spans.push(span);
-        new_insns.push(Insn::Load {
-          dst,
-          src: LoadSource::Local(slot),
-          ty_id: ret_ty,
-        });
-        new_spans.push(span);
+        rebuilt.push(Insn::Label { id: merge }, span);
+        rebuilt.push(
+          Insn::Load {
+            dst,
+            src: LoadSource::Local(slot),
+            ty_id: ret_ty,
+          },
+          span,
+        );
       }
     }
   }

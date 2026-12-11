@@ -322,13 +322,13 @@ pub struct Sir {
   /// the executor records it here for regalloc and codegen.
   /// `ValueId` keys stay valid: module merge offsets only
   /// library ids, and these calls are in main.
-  pub vec_elem_tys: std::collections::HashMap<u32, TyId>,
+  pub vec_elem_tys: FxHashMap<u32, TyId>,
   /// Display base per int-literal `ValueId` (`.0`). Sparse —
   /// only non-decimal `b#`/`o#`/`x#` literals get an entry;
   /// absence means `Base::Decimal`. The executor stamps each
   /// `ConstInt` and each use of a base-tagged binding so codegen
   /// can format the value in that base at a `showln` site.
-  pub int_bases: std::collections::HashMap<u32, Base>,
+  pub int_bases: FxHashMap<u32, Base>,
   /// Instruction index of the latest definition of each value,
   /// by `ValueId - definition_base`; [`NO_DEFINITION`] for a
   /// value with none. It
@@ -479,8 +479,8 @@ impl Sir {
       next_value_id: 0,
       next_label_id: 0,
       node_cursor: 0,
-      vec_elem_tys: std::collections::HashMap::new(),
-      int_bases: std::collections::HashMap::new(),
+      vec_elem_tys: FxHashMap::default(),
+      int_bases: FxHashMap::default(),
       definitions: Vec::new(),
       definition_base: 0,
       stores: FxHashMap::default(),

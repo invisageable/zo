@@ -447,7 +447,7 @@ pub struct AllocCtx<'a> {
   /// Struct element type of a `Vec` access, keyed by the
   /// `Call`'s `ValueId` (`Sir::vec_elem_tys`). The `Vec`
   /// budget arm reads it to size the struct scratch.
-  pub vec_elem_tys: &'a std::collections::HashMap<u32, TyId>,
+  pub vec_elem_tys: &'a rustc_hash::FxHashMap<u32, TyId>,
   /// Type tables, for sizing struct element scratch.
   pub type_view: Option<(&'a [Ty], &'a TyTable)>,
 }

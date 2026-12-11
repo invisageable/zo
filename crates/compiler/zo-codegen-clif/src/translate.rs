@@ -115,7 +115,7 @@ pub(crate) struct ModuleSource<'a> {
   /// The whole program.
   pub(crate) insns: &'a [Insn],
   /// Display base per int-literal value.
-  pub(crate) int_bases: &'a std::collections::HashMap<u32, Base>,
+  pub(crate) int_bases: &'a rustc_hash::FxHashMap<u32, Base>,
   /// The type tables, when the driver has them.
   pub(crate) types: Option<Types<'a>>,
 }
@@ -416,8 +416,8 @@ pub(crate) fn translate_module(
     // Capture the formatted function before `define_function`
     // consumes the context. Cranelift's `ir::Function` has a
     // Display impl that writes CLIF text directly.
-    use std::fmt::Write as _;
-    let _ = writeln!(ir_text, "{}", ctx.func);
+    ir_text.push_str(&ctx.func.to_string());
+    ir_text.push('\n');
 
     // The verifier refuses a body this translation got wrong: a
     // value of one type used as another, for one. That is this

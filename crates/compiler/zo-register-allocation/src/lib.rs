@@ -276,7 +276,7 @@ pub struct AllocInput<'a> {
   /// Concrete element type of struct-element collection
   /// reads/writes, keyed by the `Call`'s destination
   /// `ValueId` (`Sir::vec_elem_tys`).
-  pub vec_elem_tys: &'a std::collections::HashMap<u32, TyId>,
+  pub vec_elem_tys: &'a rustc_hash::FxHashMap<u32, TyId>,
 }
 
 impl RegAlloc {

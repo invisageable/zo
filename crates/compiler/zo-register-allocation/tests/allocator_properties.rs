@@ -45,7 +45,7 @@ fn run_allocator(insns: &[Insn], interner: &Interner) -> RegAlloc {
   result.value_ids = value_ids.clone();
 
   let struct_return_fns = HashMap::default();
-  let vec_elem_tys = std::collections::HashMap::new();
+  let vec_elem_tys = Default::default();
   let ctx = AllocCtx {
     insns,
     start: 0,

@@ -43,6 +43,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// Auto-detect the system-pack search paths so every caller of
@@ -68,6 +69,20 @@ pub fn default_core_search_paths() -> Vec<PathBuf> {
   }
 
   zo_host_paths::existing_lib_dirs(zo_host_paths::SYSTEM_PACK_ROOTS)
+}
+
+/// Says on stderr that the diagnostics could not be written, so
+/// a closed pipe on stdout does not pass for a build with
+/// nothing to say.
+fn report_render_failure(rendered: io::Result<()>) {
+  let Err(error) = rendered else {
+    return;
+  };
+
+  // Stderr may be what failed, and then no channel is left to
+  // say so. The build's own result still carries its errors.
+  writeln!(io::stderr(), "zo: cannot write the diagnostics: {error}")
+    .unwrap_or_default();
 }
 
 /// A lib.zo `pub pack X;` discovered at manifest scan time —
@@ -2546,7 +2561,7 @@ impl Compiler {
       aggregator.add_errors(errors);
       aggregator.add_details(self.reporter.details());
 
-      let _ = match self.emit_format {
+      let rendered = match self.emit_format {
         DiagnosticFormat::Json => {
           json::to_stdout(&aggregator, file_table, self.snippet_context)
         }
@@ -2555,6 +2570,8 @@ impl Compiler {
         }
         DiagnosticFormat::Human => self.render_human(&aggregator, file_table),
       };
+
+      report_render_failure(rendered);
 
       aggregator.clear();
 
@@ -2765,7 +2782,7 @@ impl Compiler {
       aggregator.add_errors(errors);
       aggregator.add_details(self.reporter.details());
 
-      let _ = self.render_human(&aggregator, &file_table);
+      report_render_failure(self.render_human(&aggregator, &file_table));
 
       aggregator.clear();
 
