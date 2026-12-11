@@ -6,6 +6,8 @@ mod tests;
 
 pub use layout::aggregate_words;
 
+use layout::EnumReturnLayout;
+
 use zo_interner::{Interner, Symbol};
 use zo_sir::Insn;
 use zo_ty::{Ty, TyId, TyTable};
@@ -441,6 +443,7 @@ fn build_struct_return_map(
   let mut callees_of: HashMap<FnKey, Vec<FnKey>> = HashMap::default();
   let mut cur_fn: Option<FnKey> = None;
   let mut cur_fn_return_ty: Option<TyId> = None;
+  let mut return_tys: Vec<(FnKey, TyId)> = Vec::new();
   let mut last_ty: Option<TyId> = None;
   let mut last_fields: Option<u32> = None;
 
@@ -468,6 +471,7 @@ fn build_struct_return_map(
       } => {
         cur_fn = Some((*name, *owning_pack));
         cur_fn_return_ty = Some(*return_ty);
+        return_tys.push(((*name, *owning_pack), *return_ty));
         last_ty = None;
         last_fields = None;
         value_ty.clear();
@@ -634,6 +638,29 @@ fn build_struct_return_map(
           changed = true;
         }
       }
+    }
+  }
+
+  // A caller copies an enum from the layout below, which knows
+  // the struct payloads only once the pass above has handed each
+  // forwarding function the payloads of its callees. The budget
+  // comes from the same layout, so the copy fits the room.
+  if let Some((tys, ty_table)) = type_view {
+    for (function, return_ty) in return_tys {
+      let struct_fields = payload_map.get(&function).map(Vec::as_slice);
+
+      let Some(layout) =
+        EnumReturnLayout::new(return_ty, struct_fields, (tys, ty_table))
+      else {
+        continue;
+      };
+
+      let words = layout.words(tys, ty_table);
+
+      map
+        .entry(function)
+        .and_modify(|existing| *existing = (*existing).max(words))
+        .or_insert(words);
     }
   }
 

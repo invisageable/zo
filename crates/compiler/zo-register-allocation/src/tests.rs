@@ -1,6 +1,8 @@
 use crate::RegAlloc;
 use crate::allocator::{AllocCtx, allocate_function};
-use crate::layout::{CopyStep, aggregate_layout, aggregate_words};
+use crate::layout::{
+  CopyStep, aggregate_layout, aggregate_words, enum_block_words,
+};
 
 use zo_interner::Interner;
 use zo_liveness::compute_value_ids;
@@ -614,10 +616,33 @@ fn inlined_early_return_loop_no_clobber() {
   );
 }
 
+/// One function's instructions and the tables the allocator
+/// reads beside them.
+struct Program<'a> {
+  /// The function, from its `FunDef` to its last instruction.
+  insns: &'a [Insn],
+  /// Number of values the instructions define.
+  num_values: u32,
+  /// Names of the callees.
+  interner: &'a Interner,
+  /// Type tables, when the test sizes a typed block.
+  type_view: Option<(&'a [Ty], &'a TyTable)>,
+}
+
 /// Runs the allocator over one function's instructions.
 fn allocate(insns: &[Insn], num_values: u32, interner: &Interner) -> RegAlloc {
-  let value_ids = compute_value_ids(insns);
-  let n = insns.len();
+  allocate_program(&Program {
+    insns,
+    num_values,
+    interner,
+    type_view: None,
+  })
+}
+
+/// Runs the allocator over one function with its type tables.
+fn allocate_program(program: &Program<'_>) -> RegAlloc {
+  let value_ids = compute_value_ids(program.insns);
+  let n = program.insns.len();
   let mut result = empty_result(n);
 
   result.value_ids = value_ids.clone();
@@ -626,15 +651,15 @@ fn allocate(insns: &[Insn], num_values: u32, interner: &Interner) -> RegAlloc {
   let vec_elem_tys = std::collections::HashMap::new();
 
   let ctx = AllocCtx {
-    insns,
+    insns: program.insns,
     start: 0,
     end: n,
     value_ids: &value_ids,
-    num_values,
-    interner,
+    num_values: program.num_values,
+    interner: program.interner,
     struct_return_fns: &struct_return_fns,
     vec_elem_tys: &vec_elem_tys,
-    type_view: None,
+    type_view: program.type_view,
   };
 
   allocate_function(&ctx, &mut result);
@@ -841,4 +866,57 @@ fn layout_puts_a_nested_block_after_the_words_of_its_owner() {
   );
 
   assert_eq!(aggregate_layout(bool_ty, &tys, &ty_table).words, 1);
+}
+
+/// A unit variant gets a block as wide as the largest variant
+/// of its enum: one word for the tag and two for the payload of
+/// `Pair(int, int)`.
+///
+/// A copy of an enum value reads that many words whatever the
+/// variant, so a narrower block would have it read the words of
+/// its neighbour.
+#[test]
+fn enum_block_is_as_wide_as_the_largest_variant() {
+  const SHAPE_TY: TyId = TyId(11);
+
+  let mut interner = Interner::new();
+  let mut ty_table = TyTable::new();
+
+  let shape_name = interner.intern("Shape");
+  let shape = ty_table.intern_enum(
+    shape_name,
+    &[
+      (interner.intern("Empty"), 0, Vec::new()),
+      (interner.intern("Pair"), 1, vec![INT_TY, INT_TY]),
+    ],
+  );
+
+  let mut tys = vec![Ty::Bool; SHAPE_TY.0 as usize];
+
+  tys.push(Ty::Enum(shape));
+
+  let insns = vec![
+    fundef(&mut interner, "make", &[], 1),
+    Insn::EnumConstruct {
+      dst: ValueId(0),
+      enum_name: shape_name,
+      variant: 0,
+      fields: Vec::new(),
+      ty_id: SHAPE_TY,
+    },
+    Insn::Return {
+      value: Some(ValueId(0)),
+      ty_id: SHAPE_TY,
+    },
+  ];
+
+  let result = allocate_program(&Program {
+    insns: &insns,
+    num_values: 1,
+    interner: &interner,
+    type_view: Some((&tys, &ty_table)),
+  });
+
+  assert_eq!(enum_block_words(SHAPE_TY, &tys, &ty_table), Some(3));
+  assert_eq!(result.function_info[&0].struct_size, 32);
 }

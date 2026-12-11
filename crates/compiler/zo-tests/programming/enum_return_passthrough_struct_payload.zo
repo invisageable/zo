@@ -1,0 +1,59 @@
+-- tests-run-pass: a `Result` with a struct payload, returned through
+-- a function that only forwards it, belongs to the caller. The frame
+-- reserves room for the payload, so the copy leaves `t` intact.
+-- @cmd — zo run enum_return_passthrough_struct_payload.zo
+
+struct S3 {
+  a: int,
+  b: int,
+  c: int,
+}
+
+fun inner(n: int) -> Result<S3, int> {
+  if n < 0 {
+    return Result::Fail(n);
+  }
+
+  Result::Pass(S3 { a = n, b = n + 1, c = n + 2 })
+}
+
+fun wrap(n: int) -> Result<S3, int> {
+  inner(n)
+}
+
+fun dump(s: S3) {
+  showln(s.a);
+  showln(s.b);
+  showln(s.c);
+}
+
+fun main() {
+  imu x: Result<S3, int> = wrap(1);
+  imu y: Result<S3, int> = wrap(4);
+  imu t: (int, int, int) = (70, 80, 90);
+
+  match x {
+    Result::Pass(s) => dump(s),
+    Result::Fail(e) => showln(e),
+  }
+
+  match y {
+    Result::Pass(s) => dump(s),
+    Result::Fail(e) => showln(e),
+  }
+
+  showln(t.0);
+  showln(t.1);
+  showln(t.2);
+}
+
+-- EXPECTED OUTPUT:
+-- 1
+-- 2
+-- 3
+-- 4
+-- 5
+-- 6
+-- 70
+-- 80
+-- 90

@@ -1,3 +1,4 @@
+use crate::layout::enum_construct_words;
 use crate::{
   ALLOCATABLE_FP, ALLOCATABLE_GP, EmitTiming, FnKey, FunctionInfo, RegAlloc,
   RegisterClass, SPAWN_ARGS_SLOTS, SpillKind, SpillOp, aggregate_words,
@@ -794,17 +795,13 @@ pub fn allocate_function(ctx: &AllocCtx<'_>, result: &mut RegAlloc) {
       Insn::StructConstruct { fields, .. } => {
         struct_slots += fields.len() as u32;
       }
-      Insn::EnumConstruct { fields, .. } => {
-        // Every enum construction reserves `1 + fields.len()`
-        // slots: `[tag, f0, f1, ...]`. Unit variants still get
-        // a single slot for the tag so the codegen can return
-        // a stable pointer (uniform pointer representation,
-        // ZO-CL08). Missing this previously silently corrupted
-        // the frame when a function had >0 unit enum
-        // constructions — the prologue reserved too little
-        // stack, and the unit-variant store walked past the
-        // end into the caller's frame.
-        struct_slots += 1 + fields.len() as u32;
+      Insn::EnumConstruct { fields, ty_id, .. } => {
+        // A unit variant still owns a block: an enum value is
+        // the address of its tag, whatever the variant. Counting
+        // fewer words than the code generator writes lets the
+        // store of the tag land in the caller's frame.
+        struct_slots +=
+          enum_construct_words(*ty_id, fields.len() as u32, type_view);
       }
       Insn::ArrayLiteral { elements, .. } => {
         if elements.is_empty() {

@@ -6,7 +6,7 @@
 //! frame budget and the code that emits the copy both read the
 //! layout from here, so the two cannot disagree about its size.
 
-use crate::resolve_ty;
+use crate::{EnumVariantStructFields, resolve_ty};
 
 use zo_ty::{Ty, TyId, TyTable};
 
@@ -184,38 +184,163 @@ pub fn aggregate_words(
 
       Some(total)
     }
-    Ty::Enum(enum_id) => {
-      // An enum returned from a call is `[tag][payload…]`, wide
-      // enough for its largest variant. The payload words of a
-      // variant may point at aggregates in the callee's frame, so
-      // the caller also needs room to copy those. Variants share
-      // the payload words and only one is live, so the room is
-      // the most any single variant asks for.
-      let enum_ty = ty_table.enum_ty(enum_id)?;
-      let variants = ty_table.enum_variants(enum_ty);
+    Ty::Enum(_) => EnumReturnLayout::new(ty_id, None, (tys, ty_table))
+      .map(|layout| layout.words(tys, ty_table)),
+    _ => Some(1),
+  }
+}
 
-      let largest_payload = variants
-        .iter()
-        .map(|variant| variant.field_count)
-        .max()
-        .unwrap_or(0);
+/// Words of the block of an enum value: one for the tag and one
+/// for each payload word of the variant that has the most.
+///
+/// Every variant gets this width, so a copy reads the same
+/// number of words without looking at the tag.
+///
+/// `None` when `ty_id` is not an enum the type table knows.
+pub fn enum_block_words(
+  ty_id: TyId,
+  tys: &[Ty],
+  ty_table: &TyTable,
+) -> Option<u32> {
+  let Ty::Enum(enum_id) = resolve_ty(tys, ty_id) else {
+    return None;
+  };
 
-      let mut most_nested = 0;
+  let enum_ty = ty_table.enum_ty(enum_id)?;
 
-      for variant in variants {
-        let mut nested = 0;
+  let largest_payload = ty_table
+    .enum_variants(enum_ty)
+    .iter()
+    .map(|variant| variant.field_count)
+    .max()
+    .unwrap_or(0);
 
-        for &field_ty in ty_table.variant_fields(variant) {
-          if matches!(resolve_ty(tys, field_ty), Ty::Struct(_)) {
-            nested += aggregate_words(field_ty, tys, ty_table).unwrap_or(1);
+  Some(1 + largest_payload)
+}
+
+/// Words the frame gives to the block an enum construct builds,
+/// for a variant of `payload_words` payload words.
+///
+/// The width of the enum when the type tables know it, so that
+/// the frame budget and the code generator agree on one number.
+/// The width of the variant itself otherwise.
+pub fn enum_construct_words(
+  ty_id: TyId,
+  payload_words: u32,
+  type_view: Option<(&[Ty], &TyTable)>,
+) -> u32 {
+  let own_words = 1 + payload_words;
+
+  type_view
+    .and_then(|(tys, ty_table)| enum_block_words(ty_id, tys, ty_table))
+    .map_or(own_words, |enum_words| enum_words.max(own_words))
+}
+
+/// One variant of an enum a call returns: its tag and the type of
+/// each payload word.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReturnedVariant {
+  /// Tag the callee stores for this variant.
+  pub discriminant: u32,
+  /// Type of each payload word, in payload order.
+  pub field_tys: Vec<TyId>,
+}
+
+/// An enum a call returns, as the caller copies it: the block of
+/// the enum first, then room for the struct payloads of the one
+/// live variant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumReturnLayout {
+  /// Every variant of the enum.
+  pub variants: Vec<ReturnedVariant>,
+}
+
+impl EnumReturnLayout {
+  /// Lays out the enum `ty_id` as a call returns it.
+  ///
+  /// A generic enum declares `$T` for a payload, and the callee
+  /// is the one that knows it builds a struct there.
+  /// `struct_fields` carries those struct types, indexed by tag,
+  /// and each replaces the declared type of its payload word.
+  ///
+  /// `None` when `ty_id` is not an enum the type table knows.
+  pub fn new(
+    ty_id: TyId,
+    struct_fields: Option<&[EnumVariantStructFields]>,
+    type_view: (&[Ty], &TyTable),
+  ) -> Option<Self> {
+    let (tys, ty_table) = type_view;
+
+    let Ty::Enum(enum_id) = resolve_ty(tys, ty_id) else {
+      return None;
+    };
+
+    let enum_ty = ty_table.enum_ty(enum_id)?;
+
+    let variants = ty_table
+      .enum_variants(enum_ty)
+      .iter()
+      .map(|variant| {
+        let mut field_tys = ty_table.variant_fields(variant).to_vec();
+
+        let known = struct_fields
+          .and_then(|fields| fields.get(variant.discriminant as usize));
+
+        for &(field, struct_ty) in known.into_iter().flatten() {
+          if let Some(field_ty) = field_tys.get_mut(field as usize) {
+            *field_ty = struct_ty;
           }
         }
 
-        most_nested = most_nested.max(nested);
-      }
+        ReturnedVariant {
+          discriminant: variant.discriminant,
+          field_tys,
+        }
+      })
+      .collect();
 
-      Some(1 + largest_payload + most_nested)
-    }
-    _ => Some(1),
+    Some(Self { variants })
+  }
+
+  /// Words of the enum's own block: the tag and the payload of
+  /// the variant that has the most words.
+  pub fn block_words(&self) -> u32 {
+    let largest_payload = self
+      .variants
+      .iter()
+      .map(|variant| variant.field_tys.len() as u32)
+      .max()
+      .unwrap_or(0);
+
+    1 + largest_payload
+  }
+
+  /// Words the struct payloads of `variant` take after the
+  /// enum's block.
+  pub fn nested_words(
+    variant: &ReturnedVariant,
+    tys: &[Ty],
+    ty_table: &TyTable,
+  ) -> u32 {
+    variant
+      .field_tys
+      .iter()
+      .filter(|&&field_ty| matches!(resolve_ty(tys, field_ty), Ty::Struct(_)))
+      .map(|&field_ty| aggregate_words(field_ty, tys, ty_table).unwrap_or(1))
+      .sum()
+  }
+
+  /// Words the caller's frame reserves for the copy. One variant
+  /// is live at a time, so the variants share the room after the
+  /// block and the widest one sizes it.
+  pub fn words(&self, tys: &[Ty], ty_table: &TyTable) -> u32 {
+    let most_nested = self
+      .variants
+      .iter()
+      .map(|variant| Self::nested_words(variant, tys, ty_table))
+      .max()
+      .unwrap_or(0);
+
+    self.block_words() + most_nested
   }
 }

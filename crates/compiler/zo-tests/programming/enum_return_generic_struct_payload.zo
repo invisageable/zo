@@ -1,0 +1,63 @@
+-- tests-run-pass: a generic enum whose payload is a struct, returned
+-- from a call, belongs to the caller. The enum has a wider variant,
+-- and the frame reserves room for both the block and the struct.
+-- @cmd — zo run enum_return_generic_struct_payload.zo
+
+struct S3 {
+  a: int,
+  b: int,
+  c: int,
+}
+
+enum G<$T> {
+  One($T),
+  Big(int, int, int),
+  Nil,
+}
+
+fun mk() -> G<S3> {
+  return G::One(S3 { a = 1, b = 2, c = 3 });
+}
+
+fun mk2() -> G<S3> {
+  return G::One(S3 { a = 4, b = 5, c = 6 });
+}
+
+fun dump(s: S3) {
+  showln(s.a);
+  showln(s.b);
+  showln(s.c);
+}
+
+fun main() {
+  imu x: G<S3> = mk();
+  imu y: G<S3> = mk2();
+  imu t: (int, int, int) = (70, 80, 90);
+
+  match x {
+    G::One(s) => dump(s),
+    G::Big(p, q, r) => showln(p),
+    G::Nil => showln(0),
+  }
+
+  match y {
+    G::One(s) => dump(s),
+    G::Big(p, q, r) => showln(p),
+    G::Nil => showln(0),
+  }
+
+  showln(t.0);
+  showln(t.1);
+  showln(t.2);
+}
+
+-- EXPECTED OUTPUT:
+-- 1
+-- 2
+-- 3
+-- 4
+-- 5
+-- 6
+-- 70
+-- 80
+-- 90

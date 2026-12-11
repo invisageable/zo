@@ -19,7 +19,8 @@ use zo_emitter_arm::{
 use zo_interner::{DenseMap, Interner, Sentinel, Symbol};
 use zo_module_resolver::{AbstractDef, AbstractImpl};
 use zo_register_allocation::layout::{
-  AggregateLayout, CopyStep, aggregate_layout, block_word_tys,
+  AggregateLayout, CopyStep, EnumReturnLayout, aggregate_layout,
+  block_word_tys, enum_construct_words,
 };
 use zo_register_allocation::{
   AllocInput, EmitTiming, EnumPayloadFields, FnKey, IO_RESULT_FRAME_SLOTS,
@@ -413,39 +414,6 @@ struct ConstDivide {
   divisor: u64,
   /// Whether the operands are an unsigned integer type.
   is_unsigned: bool,
-}
-
-/// One enum variant's layout snapshot for the
-/// post-call deep-copy. `discriminant` selects the
-/// variant at runtime; `field_tys` mirrors the
-/// in-payload order so per-field deep-copy decisions
-/// (struct vs primitive) match the callee's
-/// `EnumConstruct` emission.
-struct EnumVariantInfo {
-  discriminant: u32,
-  field_tys: Vec<TyId>,
-}
-
-/// Snapshot of an enum return type's layout passed to
-/// `emit_enum_deep_copy_after_call`. `variants` is the
-/// full variant list so the dispatch can compare
-/// against every discriminant.
-struct EnumDeepCopyLayout {
-  variants: Vec<EnumVariantInfo>,
-}
-
-impl EnumDeepCopyLayout {
-  /// `1 + max(variant.field_count)` — discriminant slot
-  /// plus the widest variant's payload. Derived from
-  /// `variants` so the layout never drifts.
-  fn outer_slots(&self) -> u32 {
-    1 + self
-      .variants
-      .iter()
-      .map(|v| v.field_tys.len() as u32)
-      .max()
-      .unwrap_or(0)
-  }
 }
 
 /// Per-slot vtable patch — `slot_offset` is the byte
@@ -5869,55 +5837,21 @@ impl<'a> ARM64Gen<'a> {
               // struct payloads and rewrites the in-
               // payload pointer to the caller's copy.
               // See `emit_enum_deep_copy_after_call`.
-              let enum_layout: Option<EnumDeepCopyLayout> =
-                self.type_view.and_then(|view| {
-                  let Ty::Enum(eid) = resolve_ty(view.tys, ret_ty) else {
-                    return None;
-                  };
-                  let e = view.ty_table.enum_ty(eid)?;
-                  // Per-variant substituted struct payload
-                  // fields from the regalloc's pre-pass.
-                  // The enum's own variant fields are still
-                  // unsubstituted generic placeholders, so
-                  // we splice the regalloc-recorded struct
-                  // types into the matching variant field
-                  // slots. The regalloc also propagates
-                  // callee entries into caller slots the
-                  // caller didn't construct locally — see
-                  // `build_struct_return_map`'s callee
-                  // fixpoint — so a plain per-fn lookup
-                  // covers passthrough functions whose
-                  // match arms route through a callee.
-                  let payload_overrides =
-                    self.enum_payload_struct_fields.get(&(*name, *callee_pack));
-                  let variants: Vec<EnumVariantInfo> = view
-                    .ty_table
-                    .enum_variants(e)
-                    .iter()
-                    .map(|v| {
-                      let mut field_tys: Vec<TyId> =
-                        view.ty_table.variant_fields(v).to_vec();
+              let enum_layout = self.type_view.and_then(|view| {
+                // A forwarding callee has the struct payloads
+                // of the functions it calls, so its own entry
+                // is enough.
+                let struct_fields = self
+                  .enum_payload_struct_fields
+                  .get(&(*name, *callee_pack))
+                  .map(Vec::as_slice);
 
-                      if let Some(over) = payload_overrides
-                        && let Some(variant_over) =
-                          over.get(v.discriminant as usize)
-                      {
-                        for (idx, sty) in variant_over {
-                          let i = *idx as usize;
-                          if i < field_tys.len() {
-                            field_tys[i] = *sty;
-                          }
-                        }
-                      }
-
-                      EnumVariantInfo {
-                        discriminant: v.discriminant,
-                        field_tys,
-                      }
-                    })
-                    .collect();
-                  Some(EnumDeepCopyLayout { variants })
-                });
+                EnumReturnLayout::new(
+                  ret_ty,
+                  struct_fields,
+                  (view.tys, view.ty_table),
+                )
+              });
 
               if let Some(layout) = enum_layout {
                 self.emit_enum_deep_copy_after_call(&layout, dst_base);
@@ -7147,9 +7081,17 @@ impl<'a> ARM64Gen<'a> {
         dst,
         variant,
         fields,
+        ty_id,
         ..
       } => {
-        let slot_count = 1 + fields.len() as u32;
+        // The block is as wide as the largest variant of the
+        // enum, so a copy of the value reads the same number of
+        // words for every variant and stays inside the block.
+        let slot_count = enum_construct_words(
+          *ty_id,
+          fields.len() as u32,
+          self.type_view.map(|view| (view.tys, view.ty_table)),
+        );
         let base = self.struct_base + self.next_struct_slot;
 
         // Pin down the per-construction payload types so the
@@ -11361,10 +11303,10 @@ impl<'a> ARM64Gen<'a> {
   /// scratches with no live values across the call.
   fn emit_enum_deep_copy_after_call(
     &mut self,
-    layout: &EnumDeepCopyLayout,
+    layout: &EnumReturnLayout,
     dst_base: u32,
   ) {
-    let outer_slots = layout.outer_slots();
+    let outer_slots = layout.block_words();
 
     // Step 1: shallow-copy outer enum slots.
     for i in 0..outer_slots {
@@ -11380,10 +11322,14 @@ impl<'a> ARM64Gen<'a> {
       None => return,
     };
 
-    let mut nested_cursor = dst_base + outer_slots * STACK_SLOT_SIZE;
+    let nested_base = dst_base + outer_slots * STACK_SLOT_SIZE;
     let mut end_fixups: Vec<usize> = Vec::new();
 
     for variant in &layout.variants {
+      // One variant is live, so each starts at the same word:
+      // the frame reserves the room of the widest one.
+      let mut nested_cursor = nested_base;
+
       let has_struct = variant
         .field_tys
         .iter()
