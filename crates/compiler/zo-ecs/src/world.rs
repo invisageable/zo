@@ -10,7 +10,7 @@
 #[cfg(test)]
 use crate::archetype::Column;
 use crate::archetype::{Archetype, ArchetypeKey};
-use crate::component::{ComponentId, ComponentRegistry};
+use crate::component::{ComponentId, ComponentInfo, ComponentRegistry};
 use crate::entity::Entity;
 use crate::query::{Query2, Query2Mut};
 
@@ -385,23 +385,141 @@ impl EntityBuilder<'_> {
       );
     }
 
-    self.components.push((id, bytes));
+    // An entity has one value per component. A second `with`
+    // for the same id replaces the first: pushed as well, the
+    // two would land as two rows of one column, and every row
+    // after them would belong to the wrong entity.
+    match self.components.iter_mut().find(|(held, _)| *held == id) {
+      Some((_, held)) => {
+        let replaced = std::mem::replace(held, bytes);
+
+        drop_component(info, &replaced);
+      }
+      None => self.components.push((id, bytes)),
+    }
+
     self
   }
 
   /// Commit the entity. Allocates an entity slot, finds
   /// or creates the archetype matching the component set,
   /// appends the row, records the location.
-  pub fn build(self) -> Entity {
+  pub fn build(mut self) -> Entity {
+    let components = std::mem::take(&mut self.components);
     let entity = self.world.allocate_entity();
-    self.world.insert_entity(entity, self.components);
+
+    self.world.insert_entity(entity, components);
     entity
+  }
+}
+
+impl Drop for EntityBuilder<'_> {
+  /// A builder dropped before `build` still holds the values it
+  /// was given, as bytes: each is dropped as the type it is. A
+  /// built one has handed them to its archetype and holds none.
+  fn drop(&mut self) {
+    for (id, bytes) in std::mem::take(&mut self.components) {
+      drop_component(self.world.registry.info(id), &bytes);
+    }
+  }
+}
+
+/// Drop the component value that `bytes` holds, as the type
+/// `info` describes.
+///
+/// The bytes sit in a buffer with no alignment of its own, and a
+/// destructor reads its value through an aligned address: the
+/// value is moved into an allocation of its own layout first.
+fn drop_component(info: &ComponentInfo, bytes: &[u8]) {
+  let layout = info.layout;
+
+  if layout.size() == 0 {
+    // A value of no size lives at any aligned address.
+    //
+    // Safety: the address is aligned and non-null, which is all
+    // a zero-sized value needs.
+    unsafe { (info.drop)(std::ptr::without_provenance_mut(layout.align())) };
+
+    return;
+  }
+
+  // Safety: the layout has a size, `bytes` holds exactly one
+  // value of it, and the allocation is freed with the layout it
+  // was made with.
+  unsafe {
+    let aligned = std::alloc::alloc(layout);
+
+    if aligned.is_null() {
+      std::alloc::handle_alloc_error(layout);
+    }
+
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), aligned, layout.size());
+
+    (info.drop)(aligned);
+    std::alloc::dealloc(aligned, layout);
   }
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicU32, Ordering};
+
+  /// A component that counts its drops.
+  struct Counted(Arc<AtomicU32>);
+
+  impl Drop for Counted {
+    fn drop(&mut self) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  /// A second value for one component replaces the first, which
+  /// is dropped. Pushed as a second row of the column, it shifted
+  /// every later entity onto another entity's value.
+  #[test]
+  fn second_value_for_a_component_replaces_the_first() {
+    let mut w = World::new();
+    let position = w.register::<u64>();
+    let counted = w.register::<Counted>();
+    let drops = Arc::new(AtomicU32::new(0));
+
+    let first = w
+      .spawn()
+      .with(position, 1u64)
+      .with(position, 2u64)
+      .with(counted, Counted(Arc::clone(&drops)))
+      .with(counted, Counted(Arc::clone(&drops)))
+      .build();
+
+    // The same two components: the same archetype, so a second
+    // row in a column of `first` would be read as this entity's.
+    let second = w
+      .spawn()
+      .with(position, 3u64)
+      .with(counted, Counted(Arc::clone(&drops)))
+      .build();
+
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(w.get::<u64>(first), Some(2));
+    assert_eq!(w.get::<u64>(second), Some(3));
+  }
+
+  /// A builder that is dropped without `build` drops the values
+  /// it was given.
+  #[test]
+  fn abandoned_builder_drops_its_components() {
+    let mut w = World::new();
+    let counted = w.register::<Counted>();
+    let drops = Arc::new(AtomicU32::new(0));
+
+    drop(w.spawn().with(counted, Counted(Arc::clone(&drops))));
+
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(w.len(), 0);
+  }
 
   // --- E1 carry-overs (now via .build()) ---------------
 
@@ -590,7 +708,7 @@ mod tests {
 
   // --- E5: drop safety + alignment --------------------
 
-  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::sync::atomic::AtomicUsize;
 
   /// Test component with a non-trivial Drop. Increments a
   /// shared atomic counter every time `drop` runs — lets

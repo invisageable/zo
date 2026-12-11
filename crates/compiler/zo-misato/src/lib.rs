@@ -155,6 +155,9 @@ unsafe extern "C" {
   ) -> RaylibMesh;
   fn UnloadMesh(mesh: RaylibMesh);
 
+  /// Whether a window, and with it the GL context, is open.
+  fn IsWindowReady() -> bool;
+
   fn LoadMaterialDefault() -> Material;
   fn UnloadMaterial(material: Material);
 
@@ -244,6 +247,14 @@ impl RuntimeState {
 
 impl Drop for RuntimeState {
   fn drop(&mut self) {
+    // This also runs when the thread ends, after the program
+    // has closed its window. The uploads went with the GL
+    // context then, and an unload would call into a context
+    // that no longer exists.
+    if !unsafe { IsWindowReady() } {
+      return;
+    }
+
     // VRAM can outlive the process on some drivers — must
     // explicitly hand each upload back to raylib before the
     // runtime slot disappears.

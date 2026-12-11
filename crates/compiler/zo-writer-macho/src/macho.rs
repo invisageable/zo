@@ -1404,6 +1404,40 @@ pub struct MachO {
   data_segment_size: u32,
 }
 
+/// A load command as it is laid out in the file: a `#[repr(C)]`
+/// struct whose fields fill it with no byte of padding between or
+/// after them.
+///
+/// # Safety
+///
+/// [`MachO::add_load_command`] writes the bytes of the value as
+/// they are. A padding byte is not initialised, so a type with
+/// one would put whatever the stack held into the binary.
+unsafe trait LoadCommand {}
+
+/// Mark `$command` as a [`LoadCommand`] of `$bytes` bytes, the
+/// size the Mach-O format gives it, which is the sum of its
+/// fields. Padding only ever adds to a struct, so a type exactly
+/// that large has none: the build stops on a type that grew. The
+/// check is as good as the number given.
+macro_rules! load_command {
+  ($command:ty, $bytes:expr) => {
+    const _: () = assert!(std::mem::size_of::<$command>() == $bytes);
+
+    // SAFETY: the assertion above rules padding out.
+    unsafe impl LoadCommand for $command {}
+  };
+}
+
+load_command!(BuildVersionCommand, 24);
+load_command!(DyldInfoCommand, 48);
+load_command!(DysymtabCommand, 80);
+load_command!(EntryPointCommand, 24);
+load_command!(LinkeditDataCommand, 16);
+load_command!(SourceVersionCommand, 16);
+load_command!(SymtabCommand, 24);
+load_command!(UuidCommand, 24);
+
 impl MachO {
   /// Creates a new MachO builder configured for ARM64 executables
   pub fn new() -> Self {
@@ -1579,7 +1613,7 @@ impl MachO {
   /// Generic method to add any load command (eliminates duplication)
   /// Based on Graydon's single buffer approach in macho.ml
   #[inline(always)]
-  fn add_load_command<T>(&mut self, cmd: &T) {
+  fn add_load_command<T: LoadCommand>(&mut self, cmd: &T) {
     // Track where this command starts
     self.load_command_offsets.push(self.load_commands_buf.len());
 
@@ -1588,6 +1622,14 @@ impl MachO {
     let bytes =
       unsafe { std::slice::from_raw_parts(cmd as *const T as *const u8, size) };
     self.load_commands_buf.extend_from_slice(bytes);
+  }
+
+  /// Size of a command made of the header `Header` and `payload`
+  /// bytes after it: the whole command is rounded up to 8 bytes,
+  /// as the format asks of every 64-bit load command. Rounding
+  /// the payload alone leaves a 12-byte header 4 bytes short.
+  fn padded_command_size<Header>(payload: usize) -> usize {
+    (std::mem::size_of::<Header>() + payload + 7) & !7
   }
 
   /// Add raw bytes as a load command (for commands with variable data)
@@ -2417,8 +2459,7 @@ impl MachO {
     }
 
     let dylib_name = format!("{name}\0");
-    let padded_len = (dylib_name.len() + 7) & !7;
-    let cmdsize = std::mem::size_of::<DylibCommand>() + padded_len;
+    let cmdsize = Self::padded_command_size::<DylibCommand>(dylib_name.len());
 
     let cmd = DylibCommand {
       cmd: LC_ID_DYLIB,
@@ -2444,7 +2485,7 @@ impl MachO {
       cmd_data.push(0);
     }
 
-    self.add_load_command(&cmd_data);
+    self.add_load_command_bytes(&cmd_data);
   }
 
   /// Add 4-byte literals section
@@ -3930,8 +3971,8 @@ impl MachO {
     }
 
     let path_with_null = format!("{path}\0");
-    let padded_len = (path_with_null.len() + 7) & !7; // Align to 8 bytes
-    let cmd_size = std::mem::size_of::<RpathCommand>() + padded_len;
+    let cmd_size =
+      Self::padded_command_size::<RpathCommand>(path_with_null.len());
 
     let cmd = RpathCommand {
       cmd: LC_RPATH,
@@ -3954,7 +3995,7 @@ impl MachO {
       cmd_data.push(0);
     }
 
-    self.add_load_command(&cmd_data);
+    self.add_load_command_bytes(&cmd_data);
   }
 
   /// Add weak dynamic library (LC_LOAD_WEAK_DYLIB)
@@ -3970,8 +4011,8 @@ impl MachO {
     }
 
     let name_with_null = format!("{name}\0");
-    let padded_len = (name_with_null.len() + 7) & !7;
-    let cmd_size = std::mem::size_of::<DylibCommand>() + padded_len;
+    let cmd_size =
+      Self::padded_command_size::<DylibCommand>(name_with_null.len());
 
     let cmd = DylibCommand {
       cmd: LC_LOAD_WEAK_DYLIB,
@@ -3997,7 +4038,7 @@ impl MachO {
       cmd_data.push(0);
     }
 
-    self.add_load_command(&cmd_data);
+    self.add_load_command_bytes(&cmd_data);
   }
 
   /// Add function starts (LC_FUNCTION_STARTS).
@@ -4044,6 +4085,8 @@ impl MachO {
       pad: u32,       // Padding to make 64-bit aligned
     }
 
+    load_command!(EncryptionInfo64Command, 24);
+
     let cmd = EncryptionInfo64Command {
       cmd: LC_ENCRYPTION_INFO_64,
       cmdsize: std::mem::size_of::<EncryptionInfo64Command>() as u32,
@@ -4067,6 +4110,8 @@ impl MachO {
       sdk: u32,
     }
 
+    load_command!(VersionMinCommand, 16);
+
     let cmd = VersionMinCommand {
       cmd: LC_VERSION_MIN_MACOSX,
       cmdsize: std::mem::size_of::<VersionMinCommand>() as u32,
@@ -4087,6 +4132,8 @@ impl MachO {
       version: u32,
       sdk: u32,
     }
+
+    load_command!(VersionMinCommand, 16);
 
     let cmd = VersionMinCommand {
       cmd: LC_VERSION_MIN_IPHONEOS,
@@ -4109,6 +4156,8 @@ impl MachO {
       sdk: u32,
     }
 
+    load_command!(VersionMinCommand, 16);
+
     let cmd = VersionMinCommand {
       cmd: LC_VERSION_MIN_TVOS,
       cmdsize: std::mem::size_of::<VersionMinCommand>() as u32,
@@ -4128,6 +4177,8 @@ impl MachO {
       version: u32,
       sdk: u32,
     }
+
+    load_command!(VersionMinCommand, 16);
 
     let cmd = VersionMinCommand {
       cmd: LC_VERSION_MIN_WATCHOS,
@@ -4196,8 +4247,8 @@ impl MachO {
     }
 
     let name_with_null = format!("{name}\0");
-    let padded_len = (name_with_null.len() + 7) & !7;
-    let cmd_size = std::mem::size_of::<DylibCommand>() + padded_len;
+    let cmd_size =
+      Self::padded_command_size::<DylibCommand>(name_with_null.len());
 
     let cmd = DylibCommand {
       cmd: LC_REEXPORT_DYLIB,
@@ -4223,7 +4274,7 @@ impl MachO {
       cmd_data.push(0);
     }
 
-    self.add_load_command(&cmd_data);
+    self.add_load_command_bytes(&cmd_data);
   }
 
   /// Add lazy load dylib (LC_LAZY_LOAD_DYLIB)
@@ -4239,8 +4290,8 @@ impl MachO {
     }
 
     let name_with_null = format!("{name}\0");
-    let padded_len = (name_with_null.len() + 7) & !7;
-    let cmd_size = std::mem::size_of::<DylibCommand>() + padded_len;
+    let cmd_size =
+      Self::padded_command_size::<DylibCommand>(name_with_null.len());
 
     let cmd = DylibCommand {
       cmd: LC_LAZY_LOAD_DYLIB,
@@ -4266,7 +4317,7 @@ impl MachO {
       cmd_data.push(0);
     }
 
-    self.add_load_command(&cmd_data);
+    self.add_load_command_bytes(&cmd_data);
   }
 
   /// Add upward dylib (LC_LOAD_UPWARD_DYLIB)
@@ -4282,8 +4333,8 @@ impl MachO {
     }
 
     let name_with_null = format!("{name}\0");
-    let padded_len = (name_with_null.len() + 7) & !7;
-    let cmd_size = std::mem::size_of::<DylibCommand>() + padded_len;
+    let cmd_size =
+      Self::padded_command_size::<DylibCommand>(name_with_null.len());
 
     let cmd = DylibCommand {
       cmd: LC_LOAD_UPWARD_DYLIB,
@@ -4309,7 +4360,7 @@ impl MachO {
       cmd_data.push(0);
     }
 
-    self.add_load_command(&cmd_data);
+    self.add_load_command_bytes(&cmd_data);
   }
 
   /// Add dyld info only (LC_DYLD_INFO_ONLY)
@@ -4329,6 +4380,8 @@ impl MachO {
       export_off: u32,
       export_size: u32,
     }
+
+    load_command!(DyldInfoCommand, 48);
 
     let cmd = DyldInfoCommand {
       cmd: LC_DYLD_INFO_ONLY,
@@ -4364,8 +4417,8 @@ impl MachO {
       option_data.push(0);
     }
 
-    let padded_len = (option_data.len() + 7) & !7;
-    let cmd_size = std::mem::size_of::<LinkerOptionCommand>() + padded_len;
+    let cmd_size =
+      Self::padded_command_size::<LinkerOptionCommand>(option_data.len());
 
     let cmd = LinkerOptionCommand {
       cmd: LC_LINKER_OPTION,
@@ -4388,7 +4441,7 @@ impl MachO {
       cmd_data.push(0);
     }
 
-    self.add_load_command(&cmd_data);
+    self.add_load_command_bytes(&cmd_data);
   }
 
   /// Add LC_CODE_SIGNATURE load command
@@ -5728,8 +5781,8 @@ impl MachO {
     }
 
     let path_with_null = format!("{path}\0");
-    let padded_len = (path_with_null.len() + 7) & !7;
-    let cmdsize = std::mem::size_of::<DylinkerCommand>() + padded_len;
+    let cmdsize =
+      Self::padded_command_size::<DylinkerCommand>(path_with_null.len());
 
     let cmd = DylinkerCommand {
       cmd: LC_ID_DYLINKER,
@@ -5752,7 +5805,7 @@ impl MachO {
       cmd_data.push(0);
     }
 
-    self.add_load_command(&cmd_data);
+    self.add_load_command_bytes(&cmd_data);
   }
 
   /// Add sub-framework (LC_SUB_FRAMEWORK)
@@ -5765,8 +5818,8 @@ impl MachO {
     }
 
     let name_with_null = format!("{name}\0");
-    let padded_len = (name_with_null.len() + 7) & !7;
-    let cmdsize = std::mem::size_of::<SubFrameworkCommand>() + padded_len;
+    let cmdsize =
+      Self::padded_command_size::<SubFrameworkCommand>(name_with_null.len());
 
     let cmd = SubFrameworkCommand {
       cmd: LC_SUB_FRAMEWORK,
@@ -5789,7 +5842,7 @@ impl MachO {
       cmd_data.push(0);
     }
 
-    self.add_load_command(&cmd_data);
+    self.add_load_command_bytes(&cmd_data);
   }
 
   /// Add sub-umbrella (LC_SUB_UMBRELLA)
@@ -5802,8 +5855,8 @@ impl MachO {
     }
 
     let name_with_null = format!("{name}\0");
-    let padded_len = (name_with_null.len() + 7) & !7;
-    let cmdsize = std::mem::size_of::<SubUmbrellaCommand>() + padded_len;
+    let cmdsize =
+      Self::padded_command_size::<SubUmbrellaCommand>(name_with_null.len());
 
     let cmd = SubUmbrellaCommand {
       cmd: LC_SUB_UMBRELLA,
@@ -5826,7 +5879,7 @@ impl MachO {
       cmd_data.push(0);
     }
 
-    self.add_load_command(&cmd_data);
+    self.add_load_command_bytes(&cmd_data);
   }
 
   /// Add sub-client (LC_SUB_CLIENT)
@@ -5839,8 +5892,8 @@ impl MachO {
     }
 
     let name_with_null = format!("{name}\0");
-    let padded_len = (name_with_null.len() + 7) & !7;
-    let cmdsize = std::mem::size_of::<SubClientCommand>() + padded_len;
+    let cmdsize =
+      Self::padded_command_size::<SubClientCommand>(name_with_null.len());
 
     let cmd = SubClientCommand {
       cmd: LC_SUB_CLIENT,
@@ -5863,7 +5916,7 @@ impl MachO {
       cmd_data.push(0);
     }
 
-    self.add_load_command(&cmd_data);
+    self.add_load_command_bytes(&cmd_data);
   }
 
   /// Add sub-library (LC_SUB_LIBRARY)
@@ -5876,8 +5929,8 @@ impl MachO {
     }
 
     let name_with_null = format!("{name}\0");
-    let padded_len = (name_with_null.len() + 7) & !7;
-    let cmdsize = std::mem::size_of::<SubLibraryCommand>() + padded_len;
+    let cmdsize =
+      Self::padded_command_size::<SubLibraryCommand>(name_with_null.len());
 
     let cmd = SubLibraryCommand {
       cmd: LC_SUB_LIBRARY,
@@ -5900,7 +5953,7 @@ impl MachO {
       cmd_data.push(0);
     }
 
-    self.add_load_command(&cmd_data);
+    self.add_load_command_bytes(&cmd_data);
   }
 
   /// Add section with no dead stripping.

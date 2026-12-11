@@ -109,6 +109,10 @@ pub struct StyleSheet {
 ///
 /// Uses FNV-1a for speed (the hash only needs to be unique
 /// within a single compilation unit, not cryptographic).
+///
+/// All 32 bits go into the class name. Cut to 16, two style
+/// blocks of one program share a class once there are a few
+/// hundred of them, and each then styles the other's elements.
 pub fn scope_hash(source: &[u8]) -> String {
   let mut h: u32 = 0x811c_9dc5;
 
@@ -117,7 +121,7 @@ pub fn scope_hash(source: &[u8]) -> String {
     h = h.wrapping_mul(0x0100_0193);
   }
 
-  format!("_zo_{:x}", h & 0xFFFF)
+  format!("_zo_{h:x}")
 }
 
 /// Compiles a [`StyleSheet`] into a CSS string.
@@ -134,16 +138,68 @@ pub fn compile(sheet: &StyleSheet) -> String {
   css
 }
 
+/// The pieces of `selector` between the bytes `is_separator`
+/// accepts. A byte inside `( … )` or `[ … ]` separates nothing:
+/// the comma of `:is(a, b)` and the space of `[title="a b"]` are
+/// part of one compound.
+fn split_outside_groups(
+  selector: &str,
+  is_separator: impl Fn(u8) -> bool,
+) -> Vec<&str> {
+  let mut pieces = Vec::new();
+  let mut depth = 0u32;
+  let mut start = 0;
+
+  for (at, byte) in selector.bytes().enumerate() {
+    match byte {
+      b'(' | b'[' => depth += 1,
+      b')' | b']' => depth = depth.saturating_sub(1),
+      _ if depth == 0 && is_separator(byte) => {
+        pieces.push(&selector[start..at]);
+        start = at + 1;
+      }
+      _ => {}
+    }
+  }
+
+  pieces.push(&selector[start..]);
+  pieces
+}
+
+/// Where the scope class goes in one selector with no top-level
+/// comma: in its last compound, before the first pseudo-class or
+/// pseudo-element of that compound, or at its end.
+fn scope_position(selector: &str) -> usize {
+  let is_combinator =
+    |byte: u8| byte.is_ascii_whitespace() || matches!(byte, b'>' | b'+' | b'~');
+
+  // The selector is trimmed, so its last piece is a compound.
+  let last = split_outside_groups(selector, is_combinator)
+    .last()
+    .map_or("", |compound| *compound);
+
+  let start = selector.len() - last.len();
+
+  let pseudo = split_outside_groups(last, |byte| byte == b':')
+    .first()
+    .map_or(last.len(), |before| before.len());
+
+  start + pseudo
+}
+
 fn emit_rule(css: &mut String, rule: &StyleRule, scope_hash: Option<&str>) {
   match scope_hash {
     Some(hash) => {
-      // Scope each comma part independently, and inside a part
-      // insert the hash BEFORE any pseudo-class suffix so the
-      // compound stays canonical: `.btn:hover` → `.btn._zo_x:hover`,
+      // Scope each comma part independently. The hash goes on
+      // the LAST compound of a part, the one that names the
+      // element the rule styles, and BEFORE any pseudo-class so
+      // the compound stays canonical:
+      // `.btn:hover` → `.btn._zo_x:hover`,
+      // `a:hover span` → `a:hover span._zo_x`,
       // `p, .btn` → `p._zo_x, .btn._zo_x`.
       let mut first = true;
 
-      for part in rule.selector.split(',') {
+      for part in split_outside_groups(&rule.selector, |byte| byte == b',') {
         if !first {
           css.push_str(", ");
         }
@@ -151,15 +207,12 @@ fn emit_rule(css: &mut String, rule: &StyleRule, scope_hash: Option<&str>) {
         first = false;
 
         let part = part.trim();
-        let (base, pseudo) = match part.find(':') {
-          Some(at) => part.split_at(at),
-          None => (part, ""),
-        };
+        let at = scope_position(part);
 
-        css.push_str(base);
+        css.push_str(&part[..at]);
         css.push('.');
         css.push_str(hash);
-        css.push_str(pseudo);
+        css.push_str(&part[at..]);
       }
     }
     None => css.push_str(&rule.selector),
@@ -200,6 +253,39 @@ mod tests {
     let css = compile(&sheet);
 
     assert!(css.starts_with(".btn._zo_x:hover {"), "got: {css}");
+  }
+
+  /// The class goes on the element the rule styles: the last
+  /// compound, whatever comes before it.
+  #[test]
+  fn scope_hash_lands_on_the_last_compound() {
+    let scoped = |selector: &str| {
+      let sheet = StyleSheet {
+        rules: vec![StyleRule {
+          selector: selector.into(),
+          props: Vec::new(),
+        }],
+        scope_hash: Some("_zo_x".into()),
+      };
+
+      let css = compile(&sheet);
+
+      css[..css.find(" {").unwrap()].to_owned()
+    };
+
+    assert_eq!(scoped("a:hover span"), "a:hover span._zo_x");
+    assert_eq!(scoped(".card > p"), ".card > p._zo_x");
+    assert_eq!(scoped("li::before"), "li._zo_x::before");
+    assert_eq!(scoped("ul li:first-child"), "ul li._zo_x:first-child");
+    assert_eq!(scoped(":is(a, b) i"), ":is(a, b) i._zo_x");
+    assert_eq!(scoped("[title=\"a b\"]"), "[title=\"a b\"]._zo_x");
+  }
+
+  /// The class name carries the whole hash.
+  #[test]
+  fn scope_hash_keeps_all_32_bits() {
+    // FNV-1a of the empty input is its offset basis.
+    assert_eq!(scope_hash(b""), "_zo_811c9dc5");
   }
 
   #[test]

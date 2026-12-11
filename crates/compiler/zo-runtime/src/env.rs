@@ -26,9 +26,14 @@ pub unsafe extern "C" fn zo_env_get(name: *const c_char) -> CBytes {
 /// Set environment variable `name` to `value`.
 ///
 /// @note — returns `1` on success, `0` when `name` is empty
-/// or contains `=` (POSIX `setenv` would `EINVAL`). The
-/// underlying `std::env::set_var` is process-wide and not
-/// thread-safe — caller must serialise across tasks.
+/// or contains `=` (POSIX `setenv` would `EINVAL`).
+///
+/// Every environment function of this module goes through
+/// `std::env`, which takes one lock for the process: a write here
+/// and a read or a write on another thread of the runtime do not
+/// race. What the lock cannot cover is C code that reads the
+/// environment on its own (`getenv` inside a library, such as the
+/// time zone lookup of `localtime`) while a task writes it.
 ///
 /// # Safety
 ///

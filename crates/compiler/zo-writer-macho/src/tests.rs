@@ -1526,6 +1526,57 @@ fn many_dylibs_keep_every_load_command() {
   );
 }
 
+/// A command with a path after it is written as its bytes: the
+/// path is in the header. Passed to the helper for plain
+/// commands, the buffer itself was written, three words of
+/// pointer and length, and the path never reached the file.
+#[test]
+fn a_command_with_a_path_writes_the_path() {
+  let rpath = "@loader_path/zo-test-rpath";
+
+  let mut macho = MachO::new();
+
+  macho.add_code(vec![0xAAu8; 64]);
+  macho.add_pagezero_segment();
+  macho.add_text_segment();
+  macho.add_rpath(rpath);
+  macho.add_weak_dylib("@loader_path/zo-test-weak.dylib");
+
+  let code_offset = macho.code_offset() as usize;
+  let binary = macho.finish();
+  let header = &binary[..code_offset];
+
+  let holds = |needle: &str| {
+    header
+      .windows(needle.len())
+      .any(|window| window == needle.as_bytes())
+  };
+
+  assert!(holds(rpath), "the rpath is not in the load commands");
+  assert!(holds("@loader_path/zo-test-weak.dylib"));
+
+  // Each command says its own size, and the next one starts
+  // there: walking them all ends at the end of the commands, on
+  // sizes that are multiples of 8.
+  let command_count = u32::from_le_bytes(binary[16..20].try_into().unwrap());
+  let size_of_commands =
+    u32::from_le_bytes(binary[20..24].try_into().unwrap()) as usize;
+
+  let mut at = std::mem::size_of::<MachHeader64>();
+  let end = at + size_of_commands;
+
+  for _ in 0..command_count {
+    let size =
+      u32::from_le_bytes(binary[at + 4..at + 8].try_into().unwrap()) as usize;
+
+    assert_eq!(size % 8, 0, "a command of {size} bytes");
+
+    at += size;
+  }
+
+  assert_eq!(at, end);
+}
+
 #[test]
 fn bind_ordinal_past_fifteen_uses_the_uleb_opcode() {
   let small = MachO::build_bind_opcodes(&[("_f", DATA_SEGMENT_INDEX, 0, 15)]);
