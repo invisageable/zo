@@ -75,6 +75,8 @@ pub struct Parser<'a> {
   /// tree, not in `expr_buffer`, so the buffer alone cannot tell
   /// that the `-`, `*` or `&` that follows is a binary operator.
   last_was_value: bool,
+  /// For each open `match`, whether it is used as a value.
+  operand_matches: Vec<bool>,
   /// Nesting depth inside type annotation parens: Fn(...) or (ty, ty).
   type_paren_depth: u32,
 }
@@ -100,6 +102,7 @@ impl<'a> Parser<'a> {
       unary_spans: Vec::new(),
       saved_unary_spans: Vec::new(),
       last_was_value: false,
+      operand_matches: Vec::new(),
       type_paren_depth: 0,
     }
   }
@@ -712,64 +715,8 @@ impl<'a> Parser<'a> {
       // op now — but keep the trailing callee chain for the
       // call below. A full flush would bind the callee as the
       // op's right operand and then call the resulting bool.
-      if let Some(split) = self
-        .expr_buffer
-        .iter()
-        .rposition(|(t, _, _)| matches!(t, Token::AmpAmp | Token::PipePipe))
-      {
-        self
-          .operator_stack
-          .retain(|(t, _, _)| !matches!(t, Token::AmpAmp | Token::PipePipe));
+      self.park_outer_expression();
 
-        let tail = self.expr_buffer.split_off(split + 1);
-        let head = std::mem::replace(&mut self.expr_buffer, tail);
-
-        for (token, span, value) in head {
-          self.emit_node_internal(token, span, value);
-        }
-      }
-
-      while let Some(&(op_tok, op_prec, _)) = self.operator_stack.last() {
-        if op_prec >= 12 {
-          self.operator_stack.pop();
-          if let Some(pos) =
-            self.expr_buffer.iter().rposition(|(t, _, _)| *t == op_tok)
-          {
-            let op = self.expr_buffer.remove(pos);
-            self.expr_buffer.push(op);
-          }
-        } else {
-          break;
-        }
-      }
-      let active: Vec<(Token, usize)> = self
-        .operator_stack
-        .iter()
-        .filter_map(|(tok, _, _)| {
-          self
-            .expr_buffer
-            .iter()
-            .rposition(|(t, _, _)| *t == *tok)
-            .map(|p| (*tok, p))
-        })
-        .collect();
-      let old_buffer = std::mem::take(&mut self.expr_buffer);
-      let mut remaining = Vec::with_capacity(old_buffer.len());
-      for (i, entry) in old_buffer.into_iter().enumerate() {
-        let is_active = active.iter().any(|(t, p)| *t == entry.0 && *p == i);
-        if is_active {
-          remaining.push(entry);
-        } else {
-          self.emit_node_internal(entry.0, entry.1, entry.2);
-        }
-      }
-      self
-        .saved_op_stacks
-        .push(std::mem::take(&mut self.operator_stack));
-      self.saved_expr_bufs.push(remaining);
-      self
-        .saved_unary_spans
-        .push(std::mem::take(&mut self.unary_spans));
       let node_index = self.emit_node(Token::LParen);
       self.introducer_stack.push(Introducer {
         state: self.state,
@@ -781,6 +728,118 @@ impl<'a> Parser<'a> {
       // The scope inside starts with no operand, even when the
       // callee is itself a call that just closed: `pick()(-5)`.
       self.last_was_value = false;
+    }
+  }
+
+  /// Parks the expression around an operand that goes straight
+  /// to the tree: a call, a group, or a `match` used as a value.
+  /// The operands already settled are emitted, and the operators
+  /// still waiting for their right side are saved, so the operand
+  /// is parsed in a scope of its own. `restore_outer_expression`
+  /// undoes it when the operand closes.
+  fn park_outer_expression(&mut self) {
+    if let Some(split) = self
+      .expr_buffer
+      .iter()
+      .rposition(|(t, _, _)| matches!(t, Token::AmpAmp | Token::PipePipe))
+    {
+      self
+        .operator_stack
+        .retain(|(t, _, _)| !matches!(t, Token::AmpAmp | Token::PipePipe));
+
+      let tail = self.expr_buffer.split_off(split + 1);
+      let head = std::mem::replace(&mut self.expr_buffer, tail);
+
+      for (token, span, value) in head {
+        self.emit_node_internal(token, span, value);
+      }
+    }
+
+    while let Some(&(op_tok, op_prec, _)) = self.operator_stack.last() {
+      if op_prec >= 12 {
+        self.operator_stack.pop();
+        if let Some(pos) =
+          self.expr_buffer.iter().rposition(|(t, _, _)| *t == op_tok)
+        {
+          let op = self.expr_buffer.remove(pos);
+          self.expr_buffer.push(op);
+        }
+      } else {
+        break;
+      }
+    }
+    let active: Vec<(Token, usize)> = self
+      .operator_stack
+      .iter()
+      .filter_map(|(tok, _, _)| {
+        self
+          .expr_buffer
+          .iter()
+          .rposition(|(t, _, _)| *t == *tok)
+          .map(|p| (*tok, p))
+      })
+      .collect();
+    let old_buffer = std::mem::take(&mut self.expr_buffer);
+    let mut remaining = Vec::with_capacity(old_buffer.len());
+    for (i, entry) in old_buffer.into_iter().enumerate() {
+      let is_active = active.iter().any(|(t, p)| *t == entry.0 && *p == i);
+      if is_active {
+        remaining.push(entry);
+      } else {
+        self.emit_node_internal(entry.0, entry.1, entry.2);
+      }
+    }
+    self
+      .saved_op_stacks
+      .push(std::mem::take(&mut self.operator_stack));
+    self.saved_expr_bufs.push(remaining);
+    self
+      .saved_unary_spans
+      .push(std::mem::take(&mut self.unary_spans));
+  }
+
+  /// Starts a `match`. One that follows `{`, `}` or `;` starts a
+  /// statement. Anywhere else it is an operand, and the
+  /// expression around it waits for its value:
+  /// `a + match k { … } - n`.
+  fn open_match_scope(&mut self) {
+    let is_operand = self.pos > 0
+      && !matches!(
+        self.tokens.kinds[self.pos - 1],
+        Token::LBrace | Token::RBrace | Token::Semicolon
+      );
+
+    if is_operand {
+      self.park_outer_expression();
+    } else {
+      self.flush_expr();
+    }
+
+    self.operand_matches.push(is_operand);
+  }
+
+  /// Ends a `match`. Used as a value, it is an operand in the
+  /// tree: the operators before it come back, and a `-` after it
+  /// subtracts.
+  fn close_match_scope(&mut self) {
+    if self.operand_matches.pop().unwrap_or(false) {
+      self.restore_outer_expression();
+      self.last_was_value = true;
+    }
+  }
+
+  /// Brings back the operators `park_outer_expression` saved.
+  fn restore_outer_expression(&mut self) {
+    if let Some(ops) = self.saved_op_stacks.pop() {
+      self.operator_stack = ops;
+    }
+
+    if let Some(buf) = self.saved_expr_bufs.pop() {
+      self.expr_buffer = buf;
+    }
+
+    if let Some(outer) = self.saved_unary_spans.pop() {
+      self.unary_spans = outer;
     }
   }
 
@@ -1470,6 +1529,7 @@ impl<'a> Parser<'a> {
 
   fn handle_semicolon(&mut self) {
     self.flush_expr();
+
     self.emit_node(Token::Semicolon);
 
     // Close introducers that terminate on semicolon.
@@ -1882,7 +1942,7 @@ impl<'a> Parser<'a> {
   /// separated by `FatArrow` + `Comma` markers — the executor
   /// groups them at lowering time.
   fn handle_match_keyword(&mut self) {
-    self.flush_expr();
+    self.open_match_scope();
 
     let node_index = self.emit_node(Token::Match);
 
@@ -2586,6 +2646,12 @@ impl<'a> Parser<'a> {
       }
 
       self.state = introducer.state;
+
+      // After the children are counted: what comes back here
+      // belongs to the expression around the match.
+      if introducer.token == Token::Match {
+        self.close_match_scope();
+      }
     }
   }
 

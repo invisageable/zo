@@ -1,7 +1,7 @@
 -- tests-run-pass: an operator that follows a call, an index, a
--- cast or a parenthesized group is binary, whatever stands
--- before the operand; one that follows another operator, a
--- comma or an opening delimiter is unary.
+-- cast, a match or a parenthesized group is binary, whatever
+-- stands before the operand; one that follows another operator,
+-- a comma or an opening delimiter is unary.
 -- @cmd — zo run binary_operator_after_call.zo
 
 struct Pair {
@@ -105,6 +105,23 @@ fun range_end(n: int) -> int {
   turns
 }
 
+fun after_a_match(k: int, a: int, n: int) -> int {
+  imu alone: int = match k { 0 => 5, _ => 2 } - 1;
+  imu inside: int = a + match k { 0 => 5, _ => 2 } - n;
+  imu scaled: int = a * match k { 0 => 5, _ => 2 } + n;
+
+  match k {
+    0 => check(alone == 4),
+    _ => check(alone == 1),
+  }
+
+  -- A match used as a statement ends its expression: this `-`
+  -- negates.
+  imu negative: int = -n;
+
+  alone + inside + scaled + negative
+}
+
 fun after_a_statement(a: int) -> int {
   same(a);
 
@@ -121,5 +138,7 @@ fun main() {
   first_argument_of_a_called_result(3);
   array_literal_argument(10, 3);
   check(range_end(3) == 2);
+  check(after_a_match(0, 10, 3) == 66);
+  check(after_a_match(1, 10, 3) == 30);
   check(after_a_statement(4) == -4);
 }

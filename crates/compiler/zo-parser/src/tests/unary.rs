@@ -436,3 +436,36 @@ fn array_literal_argument_keeps_the_sum_around_its_call() {
     ],
   );
 }
+
+#[test]
+fn minus_after_a_match_used_as_a_value_is_a_subtraction() {
+  assert_statement_stream(
+    "r = match k { a => b, c => d } - n;",
+    &[
+      Ident, Eq, Match, Ident, LBrace, Ident, FatArrow, Ident, Comma, Ident,
+      FatArrow, Ident, RBrace, Ident, Minus, Semicolon,
+    ],
+  );
+}
+
+#[test]
+fn a_match_in_a_sum_keeps_the_operand_before_it() {
+  assert_statement_stream(
+    "r = a + match k { b => c } - n;",
+    &[
+      Ident, Eq, Ident, Match, Ident, LBrace, Ident, FatArrow, Ident, RBrace,
+      Plus, Ident, Minus, Semicolon,
+    ],
+  );
+}
+
+#[test]
+fn minus_after_a_match_used_as_a_statement_is_a_negation() {
+  assert_statement_stream(
+    "match k { a => b } -n;",
+    &[
+      Match, Ident, LBrace, Ident, FatArrow, Ident, RBrace, Ident, UnaryMinus,
+      Semicolon,
+    ],
+  );
+}
