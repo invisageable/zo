@@ -1,0 +1,109 @@
+-- tests-run-pass: `n - a * b` gives the same value whether the
+-- product and the difference are one instruction or two, and a
+-- result stored to a local at once is the value the local then
+-- holds: at each integer width, with negative operands, when the
+-- product wraps, and when an operand is the local itself.
+-- @cmd — zo run fused_arithmetic.zo
+
+fun difference(n: int, a: int, b: int) -> int {
+  n - a * b
+}
+
+fun difference_by_constant(n: int, a: int) -> int {
+  n - a * 10
+}
+
+fun difference_wide(n: s64, a: s64, b: s64) -> s64 {
+  n - a * b
+}
+
+fun difference_unsigned(n: u32, a: u32, b: u32) -> u32 {
+  n - a * b
+}
+
+fun difference_byte(n: u8, a: u8, b: u8) -> u8 {
+  n - a * b
+}
+
+-- The product has a second reader, so it stays a multiply.
+fun product_read_twice(n: int, a: int, b: int) -> int {
+  imu product: int = a * b;
+
+  n - product + product
+}
+
+fun digit_sum(n: int) -> int {
+  mut sum: int = 0;
+  mut left: int = n;
+
+  while left > 0 {
+    sum = sum + left % 10;
+    left = left / 10;
+  }
+
+  sum
+}
+
+fun digits_through_a_table(n: int, weights: []int) -> int {
+  mut sum: int = 0;
+  mut left: int = n;
+
+  while left > 0 {
+    sum = sum + weights[left % 10];
+    left = left / 10;
+  }
+
+  sum
+}
+
+fun stored_at_once(start: int, step: int, turns: int) -> int {
+  mut grows: int = start;
+  mut shrinks: int = start;
+  mut flips: int = start;
+  mut squares: int = 3;
+  mut left: int = turns;
+
+  while left > 0 {
+    grows = grows + step;
+    shrinks = shrinks - step;
+    flips = step - flips;
+    squares = squares * squares;
+    left = left - 1;
+  }
+
+  check(grows == start + step * turns);
+  check(shrinks == start - step * turns);
+
+  grows + shrinks + flips + squares
+}
+
+fun stored_remainder(n: int, d: int) -> int {
+  mut rest: int = n;
+  mut quotient: int = n / d;
+
+  rest = rest - quotient * d;
+  quotient = quotient + rest;
+
+  quotient * 100 + rest
+}
+
+fun main() {
+  check(difference(100, 7, 9) == 37);
+  check(difference(-100, 7, -9) == -37);
+  check(difference(0, 65536, 65536) == 0);
+  check(difference(5, 2147483647, 2) == 7);
+  check(difference_by_constant(47, 4) == 7);
+  check(difference_by_constant(-47, -4) == -7);
+  check(difference_wide(10000000000, 3000000000, 3) == 1000000000);
+  check(difference_unsigned(5, 2, 3) == 4294967295);
+  check(difference_byte(5, 2, 3) == 255);
+  check(difference_byte(200, 100, 3) == 156);
+  check(product_read_twice(100, 7, 9) == 100);
+  check(digit_sum(98765) == 35);
+  check(digit_sum(0) == 0);
+  check(digits_through_a_table(907, [1, 0, 0, 0, 0, 0, 0, 50, 0, 300]) == 351);
+  check(stored_at_once(10, 3, 4) == 10 + 12 + 10 - 12 + 10 + 43046721);
+  check(stored_at_once(10, 3, 5) == 25 + (-5) + (-7) + (-501334399));
+  check(stored_remainder(47, 10) == 1107);
+  check(stored_remainder(-47, 10) == -1107);
+}

@@ -16,9 +16,14 @@ fn is_compare_whole(insn: u32) -> bool {
   insn & 0xFFE0_FC1F == 0xEB00_001F || insn & 0xFFC0_001F == 0xF100_001F
 }
 
-/// `b` to an earlier address: the jump that closes a loop.
+/// `b` or `b.cond` to an earlier address: the branch that closes
+/// a loop.
 fn is_backward_jump(insn: u32) -> bool {
-  insn >> 26 == 0b000101 && insn & (1 << 25) != 0
+  let is_jump = insn >> 26 == 0b000101 && insn & (1 << 25) != 0;
+  let is_conditional =
+    insn & 0xFF00_0010 == 0x5400_0000 && insn & (1 << 23) != 0;
+
+  is_jump || is_conditional
 }
 
 fn sign_extensions(code: &[u8]) -> usize {
@@ -80,8 +85,9 @@ fn an_int_compare_reads_32_bits() {
   let words = insn_words(&code).filter(|i| is_compare_word(*i)).count();
   let wholes = insn_words(&code).filter(|i| is_compare_whole(*i)).count();
 
-  // `left > 0` and `sum == n`.
-  assert_eq!(words, 2);
+  // `left > 0` at the top and at the bottom of the loop, and
+  // `sum == n`.
+  assert_eq!(words, 3);
   assert_eq!(wholes, 0);
 }
 
@@ -99,7 +105,7 @@ fn a_returned_sum_is_extended_once_after_its_loop() {
     let loop_end = insns
       .iter()
       .position(|insn| is_backward_jump(*insn))
-      .expect("the loop closes with a backward jump");
+      .expect("the loop closes with a backward branch");
 
     assert_eq!(sign_extensions(&code), 1);
     assert!(loop_end < extension);
@@ -161,7 +167,7 @@ fun main() {
   let loop_end = insns
     .iter()
     .position(|insn| is_backward_jump(*insn))
-    .expect("the loop closes with a backward jump");
+    .expect("the loop closes with a backward branch");
 
   assert_eq!(sign_extensions(&code), 1);
   assert!(extension < loop_end);

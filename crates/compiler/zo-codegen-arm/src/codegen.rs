@@ -526,6 +526,53 @@ struct FrameAreas {
   promo_save_fp_size: u32,
 }
 
+/// Most instructions a loop test may hold and still be emitted a
+/// second time at the bottom of its loop. A longer test costs
+/// more in code size than the jump it saves.
+const LOOP_TEST_MAX_INSNS: usize = 6;
+/// Farthest a conditional branch reaches, in bytes, either way.
+const BCOND_REACH: u32 = 1 << 20;
+
+/// The test at the top of a loop: the instructions between the
+/// loop's label and the conditional branch that leaves it.
+#[derive(Clone, Copy)]
+struct LoopTest {
+  /// Index of the first instruction after the label.
+  first: usize,
+  /// Index of the `BranchIfNot` that ends the test.
+  branch: usize,
+  /// Label the branch leaves the loop to.
+  exit: u32,
+  /// Code offset of the first instruction of the body, right
+  /// after the branch.
+  body_offset: u32,
+}
+
+/// An integer multiply deferred to the subtract that follows it:
+/// `n - a * b` is one `MSUB`.
+#[derive(Clone, Copy)]
+struct PendingMsub {
+  /// The product value id: the right operand of the subtract
+  /// that follows.
+  product: u32,
+  /// Register of the left factor, read at the multiply. No
+  /// instruction stands between the multiply and the subtract,
+  /// so it still holds the factor there.
+  lhs: Register,
+  /// The right factor.
+  rhs: MsubFactor,
+}
+
+/// The right factor of a deferred integer multiply.
+#[derive(Clone, Copy)]
+enum MsubFactor {
+  /// A value in a register.
+  Register(Register),
+  /// A constant, which the subtract loads into a scratch
+  /// register: no general register has to hold it.
+  Constant(u64),
+}
+
 /// A float multiply whose `FMUL` was deferred because the
 /// next instruction fuses it into an `FMADD`-family op. The
 /// multiply's product is single-use and consumed by the
@@ -1055,6 +1102,11 @@ pub struct ARM64Gen<'a> {
   labels: HashMap<u32, u32>,
   /// The branch fixups: (code_offset, target_label_id).
   branch_fixups: Vec<(u32, u32)>,
+  /// The label most recently placed, with its instruction index.
+  last_label: Option<(u32, usize)>,
+  /// The test of each loop of the current function that can be
+  /// emitted again at the bottom, by the loop's label.
+  loop_tests: HashMap<u32, LoopTest>,
   /// Emit each conditional branch to a label as its inverse
   /// skipping an unconditional branch, which reaches 128 MiB
   /// where the conditional one reaches 1 MiB.
@@ -1094,6 +1146,9 @@ pub struct ARM64Gen<'a> {
   /// A deferred float multiply awaiting its fusing add / sub.
   /// `Some` only between the multiply and the next instruction.
   pending_fma: Option<PendingFma>,
+  /// A deferred integer multiply awaiting the subtract that
+  /// reads its product. `Some` only between the two.
+  pending_msub: Option<PendingMsub>,
   /// Mutable variable stack slots: name → offset from SP.
   mutable_slots: HashMap<u32, u32>,
   /// Register-promotion plan for the current function:
@@ -1577,6 +1632,8 @@ impl<'a> ARM64Gen<'a> {
       has_templates: false,
       labels: HashMap::default(),
       branch_fixups: Vec::new(),
+      last_label: None,
+      loop_tests: HashMap::default(),
       far_branches: false,
       needs_far_branches: false,
       reg_alloc: None,
@@ -1587,6 +1644,7 @@ impl<'a> ARM64Gen<'a> {
       current_emit_idx: 0,
       fma_operand_uses: HashMap::default(),
       pending_fma: None,
+      pending_msub: None,
       mutable_slots: HashMap::default(),
       promotion: Promotion::default(),
       prints_aggregate: false,
@@ -2106,6 +2164,9 @@ impl<'a> ARM64Gen<'a> {
     self.composite_value_slots.clear();
     self.fma_operand_uses.clear();
     self.pending_fma = None;
+    self.pending_msub = None;
+    self.last_label = None;
+    self.loop_tests.clear();
 
     let fn_end = all_insns[idx + 1..]
       .iter()
@@ -2181,7 +2242,7 @@ impl<'a> ARM64Gen<'a> {
       }
     }
 
-    self.collect_immediate_consts(&all_insns[idx..fn_end], all_insns);
+    self.collect_immediate_consts(idx..fn_end, all_insns);
 
     // After the definition index: `extends_result` looks up the
     // quotient behind a subtract or a multiply.
@@ -2221,26 +2282,289 @@ impl<'a> ARM64Gen<'a> {
     }
   }
 
-  /// Fills `immediate_consts` for the function `body`. It runs
-  /// after the use counts and the definition index are built:
-  /// a constant qualifies when its immediate uses are all of its
-  /// uses.
-  fn collect_immediate_consts(&mut self, body: &[Insn], all_insns: &[Insn]) {
-    let mut immediate_uses: HashMap<u32, u32> = HashMap::default();
+  /// Fills `immediate_consts` for the function at `body`, a range
+  /// of `all_insns`. It runs after the use counts and the
+  /// definition index are built: a constant qualifies when the
+  /// uses that need no register are all of its uses.
+  fn collect_immediate_consts(
+    &mut self,
+    body: std::ops::Range<usize>,
+    all_insns: &[Insn],
+  ) {
+    let mut register_free_uses: HashMap<u32, u32> = HashMap::default();
 
-    for insn in body {
-      if let Insn::BinOp { rhs, .. } = insn
-        && self.immediate_rhs(insn, all_insns).is_some()
-      {
-        *immediate_uses.entry(rhs.0).or_insert(0) += 1;
+    for idx in body {
+      if let Some(constant) = self.register_free_const(idx, all_insns) {
+        *register_free_uses.entry(constant.0).or_insert(0) += 1;
       }
     }
 
-    for (value, uses) in immediate_uses {
+    for (value, uses) in register_free_uses {
       if self.value_use_counts.get(&value) == Some(&uses) {
         self.immediate_consts.insert(value);
       }
     }
+  }
+
+  /// The constant right operand of the instruction at `idx` when
+  /// that instruction reads it from no register:
+  ///
+  /// - an add, a subtract or a compare that encodes it;
+  /// - an integer divide or remainder by a constant other than
+  ///   zero, which multiplies by a reciprocal built from the
+  ///   value;
+  /// - a multiply folded into the subtract after it, which loads
+  ///   the constant into a scratch register.
+  fn register_free_const(
+    &self,
+    idx: usize,
+    all_insns: &[Insn],
+  ) -> Option<ValueId> {
+    let insn = all_insns.get(idx)?;
+
+    let Insn::BinOp {
+      op,
+      lhs,
+      rhs,
+      ty_id,
+      ..
+    } = insn
+    else {
+      return None;
+    };
+
+    if self.immediate_rhs(insn, all_insns).is_some() {
+      return Some(*rhs);
+    }
+
+    // The same value on both sides still needs its register for
+    // the left operand.
+    if lhs == rhs || !(INT_TYPE_ID_MIN..=INT_TYPE_ID_MAX).contains(&ty_id.0) {
+      return None;
+    }
+
+    let constant = self.const_int_of(*rhs, all_insns)?;
+
+    let is_free = match op {
+      BinOp::Div | BinOp::Rem => constant != 0,
+      BinOp::Mul => self.fuses_into_subtract(idx, all_insns),
+      _ => false,
+    };
+
+    is_free.then_some(*rhs)
+  }
+
+  /// Records the test that ends at the `BranchIfNot` at `branch`
+  /// when it is the test of a loop and can be emitted again: it
+  /// starts right after a label, it is short, and each of its
+  /// instructions only reads locals and computes integers, so a
+  /// second copy of it does exactly what the first does.
+  fn record_loop_test(&mut self, branch: usize, exit: u32, all_insns: &[Insn]) {
+    let Some((label, at)) = self.last_label else {
+      return;
+    };
+
+    let first = at + 1;
+
+    // A move the allocator placed on the label would run on the
+    // way back to it and not in the copy.
+    let is_repeatable = branch - first <= LOOP_TEST_MAX_INSNS
+      && !self.has_spill_ops(at)
+      && !self.has_spill_ops(branch)
+      && (first..branch).all(|idx| {
+        !self.has_spill_ops(idx)
+          && match &all_insns[idx] {
+            Insn::ConstInt { .. } => true,
+            Insn::Load {
+              src: LoadSource::Local(name),
+              ..
+            } => !self.reactive_slots.contains_key(name),
+            Insn::Load {
+              src: LoadSource::Param(_),
+              ..
+            } => true,
+            Insn::BinOp { op, ty_id, .. } => {
+              (INT_TYPE_ID_MIN..=INT_TYPE_ID_MAX).contains(&ty_id.0)
+                && matches!(
+                  op,
+                  BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Lt
+                    | BinOp::Lte
+                    | BinOp::Gt
+                    | BinOp::Gte
+                    | BinOp::Eq
+                    | BinOp::Neq
+                )
+            }
+            _ => false,
+          }
+      });
+
+    if is_repeatable {
+      self.loop_tests.insert(
+        label,
+        LoopTest {
+          first,
+          branch,
+          exit,
+          body_offset: self.emitter.current_offset(),
+        },
+      );
+    }
+  }
+
+  /// Ends a loop with its test, in place of a jump back to the
+  /// test at the top: one branch for each pass, where the jump
+  /// made two. Returns whether it did.
+  ///
+  /// `jump` is the index of a `Jump` to `label`. It closes a loop
+  /// when `label` has a recorded test and the instruction after
+  /// the jump is the label that test leaves to: the fall-through
+  /// of the new branch is then the loop's exit.
+  fn emit_loop_test_at_bottom(
+    &mut self,
+    label: u32,
+    jump: usize,
+    all_insns: &[Insn],
+  ) -> bool {
+    let Some(&test) = self.loop_tests.get(&label) else {
+      return false;
+    };
+
+    let leaves_to_exit = matches!(
+      all_insns.get(jump + 1),
+      Some(Insn::Label { id }) if *id == test.exit
+    );
+
+    // The copy of the test adds at most a few instructions per
+    // source instruction to the distance the branch covers.
+    let distance = self.emitter.current_offset() - test.body_offset;
+
+    if self.far_branches
+      || !leaves_to_exit
+      // A move the allocator placed after the jump, or before
+      // the exit label, would now run on the way out of the loop.
+      || self.has_spill_ops(jump)
+      || self.has_spill_ops(jump + 1)
+      || distance >= BCOND_REACH / 2
+    {
+      return false;
+    }
+
+    for idx in test.first..test.branch {
+      // Each instruction finds its operands where they were at
+      // the top of the loop.
+      self.current_emit_idx = idx;
+      self.translate_insn(&all_insns[idx], idx, all_insns);
+    }
+
+    self.current_emit_idx = jump;
+
+    let Some((_, code)) = self.fused_branch_cond.take() else {
+      // The compare did not arm a branch: the test was only run
+      // twice. The jump back is still right.
+      return false;
+    };
+
+    let offset = test.body_offset as i32 - self.emitter.current_offset() as i32;
+
+    self.emitter.emit_bcond(code, offset);
+
+    true
+  }
+
+  /// Whether the allocator moves a value to or from the frame
+  /// around the instruction at `idx`.
+  fn has_spill_ops(&self, idx: usize) -> bool {
+    self.reg_alloc.is_some()
+      && self
+        .spill_offsets
+        .get(idx..=idx + 1)
+        .is_some_and(|bounds| bounds[0] != bounds[1])
+  }
+
+  /// Whether the integer multiply at `idx` folds into the
+  /// subtract after it as one `MSUB`: the subtract is the only
+  /// reader of the product, and it reads it as its right
+  /// operand.
+  ///
+  /// The multiply's factors are read at the subtract, one
+  /// instruction late. A reload between the two could reuse a
+  /// register a factor sat in, so the fold needs that no value
+  /// moves around either instruction.
+  fn fuses_into_subtract(&self, idx: usize, all_insns: &[Insn]) -> bool {
+    let Some(Insn::BinOp {
+      dst,
+      op: BinOp::Mul,
+      ty_id,
+      ..
+    }) = all_insns.get(idx)
+    else {
+      return false;
+    };
+
+    let Some(Insn::BinOp {
+      op: BinOp::Sub,
+      lhs,
+      rhs,
+      ty_id: sub_ty,
+      ..
+    }) = all_insns.get(idx + 1)
+    else {
+      return false;
+    };
+
+    (INT_TYPE_ID_MIN..=INT_TYPE_ID_MAX).contains(&ty_id.0)
+      && sub_ty == ty_id
+      && rhs == dst
+      && lhs != dst
+      && self.value_use_counts.get(&dst.0) == Some(&1)
+      && !self.has_spill_ops(idx)
+      && !self.has_spill_ops(idx + 1)
+  }
+
+  /// The promotion register of the local an add, a subtract or a
+  /// multiply is stored to by the next instruction, when that
+  /// store is the result's only reader. The result is then
+  /// computed in that register and the store moves nothing.
+  ///
+  /// Each of the three writes its destination after it read its
+  /// operands, so an operand that is the local itself,
+  /// `sum = sum + x`, is still read first.
+  fn stored_at_once(
+    &self,
+    idx: usize,
+    all_insns: &[Insn],
+  ) -> Option<(ValueId, Register)> {
+    let Insn::BinOp {
+      dst,
+      op: BinOp::Add | BinOp::Sub | BinOp::Mul,
+      ty_id,
+      ..
+    } = all_insns.get(idx)?
+    else {
+      return None;
+    };
+
+    let Insn::Store { name, value, .. } = all_insns.get(idx + 1)? else {
+      return None;
+    };
+
+    let is_foldable = (INT_TYPE_ID_MIN..=INT_TYPE_ID_MAX).contains(&ty_id.0)
+      && value == dst
+      && self.value_use_counts.get(&dst.0) == Some(&1)
+      && !self.reactive_slots.contains_key(name)
+      // The allocator would spill the register it gave the
+      // result, which this fold leaves unwritten.
+      && !self.has_spill_ops(idx)
+      && !self.has_spill_ops(idx + 1);
+
+    if !is_foldable {
+      return None;
+    }
+
+    self.promotion.reg_of(*name).map(|reg| (*dst, reg))
   }
 
   /// The right operand of `insn` as an immediate, when `insn` is
@@ -4915,6 +5239,10 @@ impl<'a> ARM64Gen<'a> {
       }
     }
 
+    if let Some((value, reg)) = self.stored_at_once(idx, all_insns) {
+      self.promo_value_reg.insert(value.0, reg);
+    }
+
     // Register value types for O(1) type detection.
     match insn {
       Insn::ConstInt { dst, ty_id, .. }
@@ -5649,9 +5977,26 @@ impl<'a> ARM64Gen<'a> {
               }
             }
             BinOp::Sub => {
-              match immediate {
-                Some(value) => self.emitter.emit_sub_imm(d, l, value),
-                None => self.emitter.emit_sub(d, l, r),
+              let pending = self
+                .pending_msub
+                .take()
+                .filter(|pending| pending.product == rhs.0);
+
+              match (pending, immediate) {
+                (Some(pending), _) => {
+                  let factor = match pending.rhs {
+                    MsubFactor::Register(reg) => reg,
+                    MsubFactor::Constant(value) => {
+                      self.emit_mov_imm_64(X16, value);
+
+                      X16
+                    }
+                  };
+
+                  self.emitter.emit_msub(d, pending.lhs, factor, l);
+                }
+                (None, Some(value)) => self.emitter.emit_sub_imm(d, l, value),
+                (None, None) => self.emitter.emit_sub(d, l, r),
               }
 
               if !self.low_words.skips_extension(*dst)
@@ -5659,6 +6004,20 @@ impl<'a> ARM64Gen<'a> {
               {
                 self.emit_wrap_to_type(d, *ty_id);
               }
+            }
+            // The subtract after it emits the product and the
+            // difference as one instruction.
+            BinOp::Mul if self.fuses_into_subtract(idx, all_insns) => {
+              let rhs = match self.const_int_of(*rhs, all_insns) {
+                Some(value) => MsubFactor::Constant(value),
+                None => MsubFactor::Register(r),
+              };
+
+              self.pending_msub = Some(PendingMsub {
+                product: dst.0,
+                lhs: l,
+                rhs,
+              });
             }
             BinOp::Mul => {
               self.emitter.emit_mul(d, l, r);
@@ -6835,9 +7194,14 @@ impl<'a> ARM64Gen<'a> {
 
       Insn::Label { id } => {
         self.labels.insert(*id, self.emitter.current_offset());
+        self.last_label = Some((*id, idx));
       }
 
-      Insn::Jump { target } => self.emit_jump_to_label(*target),
+      Insn::Jump { target } => {
+        if !self.emit_loop_test_at_bottom(*target, idx, all_insns) {
+          self.emit_jump_to_label(*target);
+        }
+      }
 
       Insn::BranchIfNot { cond, target } => {
         // A fused comparison armed this branch: the flags are
@@ -6857,6 +7221,7 @@ impl<'a> ARM64Gen<'a> {
               .push((self.emitter.current_offset(), *target));
 
             self.emitter.emit_bcond(code ^ 1, 0);
+            self.record_loop_test(idx, *target, all_insns);
           }
         } else {
           let reg = self.alloc_reg(*cond).unwrap_or(X0);

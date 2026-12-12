@@ -1,0 +1,177 @@
+-- tests-run-pass: a loop whose test is emitted again at its end
+-- runs the same passes as one that jumps back to the test: no
+-- pass when the test fails at once, with `break` and `continue`,
+-- nested, counted with `for`, and with more locals than the code
+-- generator keeps in registers.
+-- @cmd — zo run loop_tested_at_bottom.zo
+
+fun counts(from: int) -> int {
+  mut left: int = from;
+  mut turns: int = 0;
+
+  while left > 0 {
+    left = left - 1;
+    turns = turns + 1;
+  }
+
+  turns
+}
+
+fun stops_early(limit: int) -> int {
+  mut i: int = 0;
+  mut seen: int = 0;
+
+  while i < limit {
+    if i == 5 {
+      break;
+    }
+
+    seen = seen + i;
+    i = i + 1;
+  }
+
+  seen
+}
+
+fun skips_odd(limit: int) -> int {
+  mut i: int = 0;
+  mut even: int = 0;
+
+  while i < limit {
+    i = i + 1;
+
+    if i % 2 == 1 {
+      continue;
+    }
+
+    even = even + i;
+  }
+
+  even
+}
+
+fun nested(rows: int, columns: int) -> int {
+  mut total: int = 0;
+  mut row: int = 0;
+
+  while row < rows {
+    mut column: int = 0;
+
+    while column < columns {
+      total = total + row * column;
+      column = column + 1;
+    }
+
+    row = row + 1;
+  }
+
+  total
+}
+
+fun counted(n: int) -> int {
+  mut total: int = 0;
+
+  for i := 0..n {
+    total = total + i;
+  }
+
+  for i := 1..=n {
+    total = total + i;
+  }
+
+  total
+}
+
+fun bound_changes(start: int) -> int {
+  mut low: int = 0;
+  mut high: int = start;
+  mut turns: int = 0;
+
+  while low + 1 < high - 1 {
+    low = low + 2;
+    high = high - 1;
+    turns = turns + 1;
+  }
+
+  turns * 1000 + low * 10 + high
+}
+
+fun many_locals(n: int) -> int {
+  mut a: int = 0;
+  mut b: int = 1;
+  mut c: int = 2;
+  mut d: int = 3;
+  mut e: int = 4;
+  mut f: int = 5;
+  mut g: int = 6;
+  mut h: int = 7;
+  mut i: int = 8;
+  mut j: int = 9;
+  mut k: int = 10;
+  mut l: int = 11;
+  mut left: int = n;
+
+  while left > a - a {
+    a = a + b;
+    b = b + c;
+    c = c + d;
+    d = d + e;
+    e = e + f;
+    f = f + g;
+    g = g + h;
+    h = h + i;
+    i = i + j;
+    j = j + k;
+    k = k + l;
+    l = l + 1;
+    left = left - 1;
+  }
+
+  a + l
+}
+
+fun wide(limit: s64) -> s64 {
+  mut i: s64 = 0;
+  mut total: s64 = 0;
+
+  while i < limit {
+    total = total + i * 1000000000;
+    i = i + 1;
+  }
+
+  total
+}
+
+fun unsigned(limit: u32) -> u32 {
+  mut i: u32 = limit;
+  mut turns: u32 = 0;
+
+  while i > 0 {
+    i = i - 1;
+    turns = turns + 1;
+  }
+
+  turns
+}
+
+fun main() {
+  check(counts(0) == 0);
+  check(counts(-3) == 0);
+  check(counts(1) == 1);
+  check(counts(1000) == 1000);
+  check(stops_early(100) == 10);
+  check(stops_early(3) == 3);
+  check(skips_odd(10) == 30);
+  check(nested(4, 5) == 60);
+  check(nested(0, 5) == 0);
+  check(nested(4, 0) == 0);
+  check(counted(10) == 100);
+  check(counted(0) == 0);
+  check(bound_changes(20) == 6000 + 120 + 14);
+  check(bound_changes(2) == 2);
+  check(many_locals(0) == 11);
+  check(many_locals(3) == 26);
+  check(wide(5) == 10000000000);
+  check(unsigned(7) == 7);
+  check(unsigned(0) == 0);
+}
