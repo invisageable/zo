@@ -181,6 +181,15 @@ const MAX_SCALED_STORE_OFFSET: u32 = 4095 * 8;
 /// than 4096 bytes, so a read every 4080, the largest multiple of
 /// the stack alignment one subtract encodes, lands in every page.
 const STACK_PROBE_STRIDE: u32 = 4080;
+/// First integer `TyId`: `s8`. The integers run to
+/// [`INT_TYPE_ID_MAX`] in the `TyChecker::new` registration
+/// order, signed then unsigned.
+const INT_TYPE_ID_MIN: u32 = 6;
+/// Last integer `TyId`: `u64`.
+const INT_TYPE_ID_MAX: u32 = 14;
+/// Largest constant an add, a subtract or a compare encodes in
+/// its 12-bit immediate field.
+const IMM12_MAX: u32 = 0xFFF;
 const FLOAT_TYPE_ID_MIN: u32 = 15; // TyChecker: F32  @ index 15
 const F64_TYPE_ID: u32 = 16; //         TyChecker: F64  @ index 16
 const FLOAT_TYPE_ID_MAX: u32 = 17; // TyChecker: Arch @ index 17 (range upper bound)
@@ -1128,6 +1137,11 @@ pub struct ARM64Gen<'a> {
   /// Per-function use count per ValueId — the single-use test
   /// behind compare/branch fusion. Rebuilt by `enter_function`.
   value_use_counts: HashMap<u32, u32>,
+  /// Integer constants whose every use is an operand an
+  /// instruction encodes as an immediate. No register ever holds
+  /// one, so its `mov` is not emitted. Rebuilt by
+  /// `enter_function`.
+  immediate_consts: HashSet<u32>,
   /// ValueIds produced by `Load { Param(k) }` → k. Lets the
   /// `TupleIndex` arm recognize a parameter-rooted field read
   /// and alias it to its promoted field-pointer register.
@@ -1571,6 +1585,7 @@ impl<'a> ARM64Gen<'a> {
       param_promo_fp_reg: HashMap::default(),
       fused_branch_cond: None,
       value_use_counts: HashMap::default(),
+      immediate_consts: HashSet::default(),
       param_root_vids: HashMap::default(),
       array_var_blocks: HashMap::default(),
       param_slots: HashMap::default(),
@@ -2066,6 +2081,7 @@ impl<'a> ARM64Gen<'a> {
     self.param_promo_fp_reg.clear();
     self.fused_branch_cond = None;
     self.value_use_counts.clear();
+    self.immediate_consts.clear();
     self.param_root_vids.clear();
     self.array_var_blocks.clear();
     self.next_mut_slot = 0;
@@ -2138,6 +2154,74 @@ impl<'a> ARM64Gen<'a> {
         _ => {}
       }
     }
+
+    self.collect_immediate_consts(&all_insns[idx..fn_end], all_insns);
+  }
+
+  /// Fills `immediate_consts` for the function `body`. It runs
+  /// after the use counts and the definition index are built:
+  /// a constant qualifies when its immediate uses are all of its
+  /// uses.
+  fn collect_immediate_consts(&mut self, body: &[Insn], all_insns: &[Insn]) {
+    let mut immediate_uses: HashMap<u32, u32> = HashMap::default();
+
+    for insn in body {
+      if let Insn::BinOp { rhs, .. } = insn
+        && self.immediate_rhs(insn, all_insns).is_some()
+      {
+        *immediate_uses.entry(rhs.0).or_insert(0) += 1;
+      }
+    }
+
+    for (value, uses) in immediate_uses {
+      if self.value_use_counts.get(&value) == Some(&uses) {
+        self.immediate_consts.insert(value);
+      }
+    }
+  }
+
+  /// The right operand of `insn` as an immediate, when `insn` is
+  /// an integer add, subtract or compare by a constant the
+  /// 12-bit immediate field holds. The type test names the
+  /// integer types only, so a float, a string or an enum
+  /// operation, each with its own emission path, never matches.
+  fn immediate_rhs(&self, insn: &Insn, all_insns: &[Insn]) -> Option<u16> {
+    let Insn::BinOp {
+      op,
+      lhs,
+      rhs,
+      ty_id,
+      ..
+    } = insn
+    else {
+      return None;
+    };
+
+    let encodes_immediate = matches!(
+      op,
+      BinOp::Add
+        | BinOp::Sub
+        | BinOp::Lt
+        | BinOp::Lte
+        | BinOp::Gt
+        | BinOp::Gte
+        | BinOp::Eq
+        | BinOp::Neq
+    );
+
+    // The same value on both sides still needs its register for
+    // the left operand.
+    if !encodes_immediate
+      || lhs == rhs
+      || !(INT_TYPE_ID_MIN..=INT_TYPE_ID_MAX).contains(&ty_id.0)
+    {
+      return None;
+    }
+
+    self
+      .const_int_of(*rhs, all_insns)
+      .filter(|&value| value <= u64::from(IMM12_MAX))
+      .map(|value| value as u16)
   }
 
   /// Build the register-promotion plan for the function body
@@ -5025,6 +5109,8 @@ impl<'a> ARM64Gen<'a> {
           // emit nothing.
           if let Some(promo) = self.promotion.creg_of(*value) {
             self.promo_value_reg.insert(dst.0, promo);
+          } else if self.immediate_consts.contains(&dst.0) {
+            // Every use encodes the value in its own instruction.
           } else if let Some(reg) = self.reg_for_insn(idx) {
             self.emit_mov_imm_64(reg, *value);
           }
@@ -5457,6 +5543,7 @@ impl<'a> ARM64Gen<'a> {
           // Integer: use allocated registers.
           let d = self.alloc_reg(*dst).unwrap_or(X0);
           let l = self.alloc_reg(*lhs).unwrap_or(X0);
+          let immediate = self.immediate_rhs(insn, all_insns);
           let r = self.alloc_reg(*rhs).unwrap_or(X1);
 
           // Unsigned integer types occupy TyId 11..=14
@@ -5479,11 +5566,18 @@ impl<'a> ARM64Gen<'a> {
 
           match op {
             BinOp::Add => {
-              self.emitter.emit_add(d, l, r);
+              match immediate {
+                Some(value) => self.emitter.emit_add_imm(d, l, value),
+                None => self.emitter.emit_add(d, l, r),
+              }
+
               self.emit_wrap_to_type(d, *ty_id);
             }
             BinOp::Sub => {
-              self.emitter.emit_sub(d, l, r);
+              match immediate {
+                Some(value) => self.emitter.emit_sub_imm(d, l, value),
+                None => self.emitter.emit_sub(d, l, r),
+              }
 
               if !self.fits_without_wrap(insn, all_insns) {
                 self.emit_wrap_to_type(d, *ty_id);
@@ -5600,7 +5694,11 @@ impl<'a> ARM64Gen<'a> {
                 _ => COND_NE,
               };
 
-              self.emitter.emit_cmp(l, r);
+              match immediate {
+                Some(value) => self.emitter.emit_cmp_imm(l, value),
+                None => self.emitter.emit_cmp(l, r),
+              }
+
               self.finish_compare(
                 BoolDest {
                   dst: dst.0,
@@ -6923,18 +7021,24 @@ impl<'a> ARM64Gen<'a> {
         } else {
           // Array layout: [len:8][cap:8][e0:8][e1:8]...
           // Element at index i is at base + 16 + i * 8.
-          self.emitter.emit_lsl(X16, idx_reg, ARRAY_ELEMENT_SHIFT);
-          self.emitter.emit_add(X16, arr_reg, X16);
-          self.emitter.emit_add_imm(X16, X16, ARRAY_HEADER_SIZE);
+          // The scaled index goes into the add and the header
+          // into the load's offset: two instructions.
+          self.emitter.emit_add_lsl(
+            X16,
+            (arr_reg, idx_reg),
+            ARRAY_ELEMENT_SHIFT,
+          );
 
           let is_flt =
             ty_id.0 >= FLOAT_TYPE_ID_MIN && ty_id.0 <= FLOAT_TYPE_ID_MAX;
 
           if is_flt {
             let fp_dst = self.fp_reg_for_insn(idx).unwrap_or(D0);
-            self.emitter.emit_ldr_fp(fp_dst, X16, 0);
+            self.emitter.emit_ldr_fp(fp_dst, X16, ARRAY_HEADER_SIZE);
           } else if let Some(dst_reg) = self.alloc_reg(*dst) {
-            self.emitter.emit_ldr(dst_reg, X16, 0);
+            self
+              .emitter
+              .emit_ldr(dst_reg, X16, ARRAY_HEADER_SIZE as i16);
           }
         }
       }
@@ -6989,20 +7093,23 @@ impl<'a> ARM64Gen<'a> {
           return;
         }
 
-        // Compute element address.
-        self.emitter.emit_lsl(X16, idx_reg, ARRAY_ELEMENT_SHIFT);
-        self.emitter.emit_add(X16, arr_reg, X16);
-        self.emitter.emit_add_imm(X16, X16, ARRAY_HEADER_SIZE);
+        // The scaled index goes into the add and the header into
+        // the store's offset: two instructions.
+        self
+          .emitter
+          .emit_add_lsl(X16, (arr_reg, idx_reg), ARRAY_ELEMENT_SHIFT);
 
         let is_flt =
           ty_id.0 >= FLOAT_TYPE_ID_MIN && ty_id.0 <= FLOAT_TYPE_ID_MAX;
 
         if is_flt {
           let fp = self.alloc_fp_reg(*value).unwrap_or(D0);
-          self.emitter.emit_str_fp(fp, X16, 0);
+          self.emitter.emit_str_fp(fp, X16, ARRAY_HEADER_SIZE);
         } else {
           let val_reg = self.alloc_reg(*value).unwrap_or(X2);
-          self.emitter.emit_str(val_reg, X16, 0);
+          self
+            .emitter
+            .emit_str(val_reg, X16, ARRAY_HEADER_SIZE as i16);
         }
       }
 

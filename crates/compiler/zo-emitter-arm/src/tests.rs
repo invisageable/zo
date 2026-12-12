@@ -569,3 +569,23 @@ fn emit_load_at_a_word_index_from_the_stack_pointer() {
 
   assert_eq!(read_insn(&emitter.code(), 0), 0xF862_7BE0);
 }
+
+#[test]
+fn add_lsl_encodes_a_base_plus_a_scaled_index() {
+  let mut emitter = ARM64Emitter::new();
+
+  // add x16, x9, x13, lsl #3
+  emitter.emit_add_lsl(
+    Register::new(16),
+    (Register::new(9), Register::new(13)),
+    3,
+  );
+  // add x0, x1, x2, lsl #0 is the plain register add.
+  emitter.emit_add_lsl(X0, (Register::new(1), Register::new(2)), 0);
+  emitter.emit_add(X0, Register::new(1), Register::new(2));
+
+  let code = emitter.code();
+
+  assert_eq!(read_insn(&code, 0), 0x8B0D_0D30);
+  assert_eq!(read_insn(&code, 4), read_insn(&code, 8));
+}

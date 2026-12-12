@@ -26,6 +26,9 @@ const RET_INSN: u32 = 0xD65F03C0;
 const SVC: u32 = 0xD4000001;
 const NOP_INSN: u32 = 0xD503201F;
 const ADD_REG: u32 = 0x8B000000;
+/// Largest left shift the 6-bit amount of a 64-bit shifted add
+/// holds.
+const ADD_SHIFT_MAX: u8 = 63;
 const SUB_REG: u32 = 0xCB000000;
 // Extended register forms — treats register 31 as SP.
 const ADD_EXT: u32 = 0x8B206000; // UXTX, shift=0
@@ -601,6 +604,30 @@ impl ARM64Emitter {
   pub fn emit_sub(&mut self, dst: Register, src1: Register, src2: Register) {
     let insn = SUB_REG
       | ((src2.index() as u32) << 16)
+      | ((src1.index() as u32) << 5)
+      | (dst.index() as u32);
+
+    self.emit_u32(insn);
+  }
+
+  /// Emits `ADD dst, src1, src2, LSL #shift`: one instruction
+  /// for a base plus a scaled index. Register 31 = XZR in this
+  /// encoding.
+  pub fn emit_add_lsl(
+    &mut self,
+    dst: Register,
+    operands: (Register, Register),
+    shift: u8,
+  ) {
+    assert!(
+      shift <= ADD_SHIFT_MAX,
+      "shift {shift} does not fit the shifted add",
+    );
+
+    let (src1, src2) = operands;
+    let insn = ADD_REG
+      | ((src2.index() as u32) << 16)
+      | ((shift as u32) << 10)
       | ((src1.index() as u32) << 5)
       | (dst.index() as u32);
 

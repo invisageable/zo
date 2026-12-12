@@ -1,0 +1,99 @@
+-- tests-run-pass: an add, a subtract or a compare by a small
+-- constant gives the same result as one by a variable: at each
+-- end of the range one instruction encodes, at every integer
+-- width, and when the constant also has a use that needs it in a
+-- register.
+-- @cmd — zo run binop_immediate_operand.zo
+
+fun add_edges(x: int) {
+  check(x + 0 == x);
+  check(x + 1 == 11);
+  check(x + 4095 == 4105);
+  check(x + 4096 == 4106);
+  check(x + 70000 == 70010);
+}
+
+fun sub_edges(x: int) {
+  check(x - 0 == x);
+  check(x - 1 == 9);
+  check(x - 10 == 0);
+  check(x - 11 == -1);
+  check(x - 4095 == -4085);
+  check(x - 4096 == -4086);
+}
+
+fun compare_edges(x: int, low: int) {
+  check(x == 10);
+  check(x != 11);
+  check(x < 11);
+  check(x <= 10);
+  check(x > 9);
+  check(x >= 10);
+  check(x < 4095);
+  check(x < 4096);
+  check(low < 0);
+  check(low <= 0);
+  check(low != 0);
+  check(!(low > 0));
+  check(!(low >= 1));
+}
+
+fun wraps(small: u8, signed: s8, wide: int) {
+  check(small + 1 == 0);
+  check(small - 255 == 0);
+  check(signed + 1 == -128);
+  check(wide + 1 == -2147483648);
+}
+
+fun unsigned_compares(big: u64, word: u32) {
+  check(big > 1);
+  check(big >= 4095);
+  check(!(big < 4095));
+  check(word > 0);
+  check(word - 1 == 4294967294);
+}
+
+fun wide_values(a: s64, b: u64) {
+  check(a + 4095 == 5000004095);
+  check(a - 4095 == 4999995905);
+  check(b + 1 == 5000000001);
+  check(a > 4095);
+}
+
+fun shared_constant(x: int) -> int {
+  imu seven: int = 7;
+  mut total: int = 0;
+
+  total = x + 7;
+  total = total * 7;
+  total = total - 7;
+
+  if total > 7 {
+    total = total + seven;
+  }
+
+  total
+}
+
+fun counts_down(from: int) -> int {
+  mut left: int = from;
+  mut turns: int = 0;
+
+  while left > 0 {
+    left = left - 1;
+    turns = turns + 1;
+  }
+
+  turns
+}
+
+fun main() {
+  add_edges(10);
+  sub_edges(10);
+  compare_edges(10, -5);
+  wraps(255, 127, 2147483647);
+  unsigned_compares(18000000000000000000, 4294967295);
+  wide_values(5000000000, 5000000000);
+  check(shared_constant(3) == 70);
+  check(counts_down(1000) == 1000);
+}
