@@ -1,0 +1,125 @@
+-- tests-run-pass: an operator that follows a call, an index, a
+-- cast or a parenthesized group is binary, whatever stands
+-- before the operand; one that follows another operator, a
+-- comma or an opening delimiter is unary.
+-- @cmd — zo run binary_operator_after_call.zo
+
+struct Pair {
+  left: int,
+  right: int,
+}
+
+fun same(x: int) -> int {
+  x
+}
+
+fun second(a: int, b: int) -> int {
+  b
+}
+
+fun after_a_call(a: int, n: int) {
+  check(a + same(n) - n == 10);
+  check(a - same(n) - n == 4);
+  check(a * same(n) - n == 27);
+  check(a + same(n) * n == 19);
+  check(a + same(n) + n - n - n == 10);
+  check(a - same(n) + n == 10);
+  check(same(a) - n == 7);
+  check(a + same(n) - same(n) - n == 7);
+  check(a + same(same(n)) - n == 10);
+  check(a + second(a, n) - n == 10);
+}
+
+fun after_an_index(a: int, values: []int) {
+  check(a + values[0] - values[1] == 9);
+  check(a - values[0] - values[1] == 5);
+  check(a * values[0] - values[1] == 17);
+  check(a + values[values[2]] - a == 2);
+}
+
+fun after_a_group(a: int, n: int) {
+  check(a + (n) - n == 10);
+  check(a + (n + n) - n == 13);
+  check(a - (n) - n == 4);
+}
+
+fun after_a_field(a: int, pair: Pair) {
+  check(a + pair.left - pair.right == 9);
+  check(a - pair.left - pair.right == 5);
+}
+
+fun still_unary(a: int, n: int) {
+  check(same(a) + -n == 7);
+  check(same(a) - -n == 13);
+  check(same(a) * -n == -30);
+  check(second(same(a), -n) == -3);
+  check(same(-n) == -3);
+  check(a + same(-n) - -n == 10);
+  check(same(a) == - -a);
+  check((same(a)) + -(n) == 7);
+
+  imu negatives: []int = [same(a), -n];
+
+  check(negatives[1] == -3);
+
+  imu picked: int = when same(a) > 0 ? -n : n;
+
+  check(picked == -3);
+}
+
+fun after_a_cast(a: int) {
+  check(a as s64 - 3 == 7);
+  check(a as float - 1.0 == 9.0);
+}
+
+fun negate(x: int) -> int {
+  0 - x
+}
+
+fun pick() -> Fn(int) -> int {
+  negate
+}
+
+fun first_argument_of_a_called_result(n: int) {
+  check(pick()(-n) == 3);
+  check(pick()(n) == -3);
+  check(pick()(-n) - n == 0);
+}
+
+fun total(values: []int) -> int {
+  values[0] + values[1]
+}
+
+fun array_literal_argument(a: int, n: int) {
+  check(a + total([1, 2]) - n == 10);
+  check(a - total([n, -n]) - n == 7);
+}
+
+fun range_end(n: int) -> int {
+  mut turns: int = 0;
+
+  for i := -5..-n {
+    turns = turns + 1;
+  }
+
+  turns
+}
+
+fun after_a_statement(a: int) -> int {
+  same(a);
+
+  -a
+}
+
+fun main() {
+  after_a_call(10, 3);
+  after_an_index(10, [2, 3, 0]);
+  after_a_group(10, 3);
+  after_a_field(10, Pair { left = 2, right = 3 });
+  still_unary(10, 3);
+  after_a_cast(10);
+  first_argument_of_a_called_result(3);
+  array_literal_argument(10, 3);
+  check(range_end(3) == 2);
+  check(after_a_statement(4) == -4);
+}

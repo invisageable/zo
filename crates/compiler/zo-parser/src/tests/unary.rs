@@ -343,3 +343,96 @@ fn test_unary_not_on_field_access() {
     ],
   );
 }
+
+/// The node stream of `fun main() { <statement> }`, with every
+/// identifier written as the same placeholder: the helper
+/// compares the kind of a value, not its text.
+fn assert_statement_stream(statement: &str, expected: &[zo_token::Token]) {
+  let name = Some(NodeValue::TextRange(0, 0));
+  let mut nodes = vec![
+    (Fun, None),
+    (Ident, name),
+    (LParen, None),
+    (RParen, None),
+    (LBrace, None),
+  ];
+
+  nodes.extend(expected.iter().map(|token| match token {
+    Ident => (Ident, name),
+    token => (*token, None),
+  }));
+  nodes.push((RBrace, None));
+
+  assert_nodes_stream(&format!("fun main() {{ {statement} }}"), &nodes);
+}
+
+#[test]
+fn minus_after_a_call_in_a_sum_is_a_subtraction() {
+  assert_statement_stream(
+    "r = a + f(x) - n;",
+    &[
+      Ident, Eq, Ident, Ident, LParen, Ident, RParen, Plus, Ident, Minus,
+      Semicolon,
+    ],
+  );
+}
+
+#[test]
+fn minus_after_an_index_in_a_sum_is_a_subtraction() {
+  assert_statement_stream(
+    "r = a + v[i] - n;",
+    &[
+      Ident, Eq, Ident, Ident, LBracket, Ident, RBracket, Plus, Ident, Minus,
+      Semicolon,
+    ],
+  );
+}
+
+#[test]
+fn minus_after_an_operator_that_follows_a_call_is_a_negation() {
+  assert_statement_stream(
+    "r = f(x) + -n;",
+    &[
+      Ident, Eq, Ident, LParen, Ident, RParen, Ident, UnaryMinus, Plus,
+      Semicolon,
+    ],
+  );
+}
+
+#[test]
+fn minus_that_opens_the_arguments_of_a_called_result_is_a_negation() {
+  assert_statement_stream(
+    "r = f()(-n);",
+    &[
+      Ident, Eq, Ident, LParen, RParen, LParen, Ident, UnaryMinus, RParen,
+      Semicolon,
+    ],
+  );
+}
+
+#[test]
+fn minus_after_a_cast_is_a_subtraction() {
+  assert_statement_stream(
+    "r = x as int - n;",
+    &[Ident, Eq, Ident, As, IntType, Ident, Minus, Semicolon],
+  );
+}
+
+#[test]
+fn minus_after_a_range_operator_is_a_negation() {
+  assert_statement_stream(
+    "r = a..-n;",
+    &[Ident, Eq, Ident, Ident, UnaryMinus, DotDot, Semicolon],
+  );
+}
+
+#[test]
+fn array_literal_argument_keeps_the_sum_around_its_call() {
+  assert_statement_stream(
+    "r = a + f([b, c]) - n;",
+    &[
+      Ident, Eq, Ident, Ident, LParen, LBracket, Ident, Comma, Ident, RBracket,
+      RParen, Plus, Ident, Minus, Semicolon,
+    ],
+  );
+}

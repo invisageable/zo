@@ -1,5 +1,6 @@
 pub(crate) mod template;
 
+use crate::low_word::{Body, LowWords};
 use crate::magic::{signed_magic, unsigned_magic};
 use crate::promotion::{
   ConstCandidate, FieldPtrCandidate, LocalKind, Promotion,
@@ -427,7 +428,7 @@ impl BlockSlot {
 /// An integer type narrower than a 64-bit register. A value of
 /// such a type lives in a full register, extended by its own
 /// signedness.
-struct NarrowInt {
+pub(crate) struct NarrowInt {
   /// Width of the type in bits.
   bits: u8,
   /// Whether the type sign-extends into the register.
@@ -451,6 +452,12 @@ impl NarrowInt {
     };
 
     Some(Self { bits, is_signed })
+  }
+
+  /// Whether `ty_id` is an integer type as wide as the W view of
+  /// a register: `int`, `u32` or `char`.
+  pub(crate) fn is_word(ty_id: u32) -> bool {
+    Self::of(ty_id).is_some_and(|narrow| narrow.bits == W_REGISTER_BITS)
   }
 
   /// The narrow integer a value of type `ty_id` is when it sits
@@ -1142,6 +1149,10 @@ pub struct ARM64Gen<'a> {
   /// one, so its `mov` is not emitted. Rebuilt by
   /// `enter_function`.
   immediate_consts: HashSet<u32>,
+  /// Which 32-bit results skip their extension, and which loads
+  /// of a local extend in their place. Rebuilt by
+  /// `enter_function`.
+  low_words: LowWords,
   /// ValueIds produced by `Load { Param(k) }` → k. Lets the
   /// `TupleIndex` arm recognize a parameter-rooted field read
   /// and alias it to its promoted field-pointer register.
@@ -1586,6 +1597,7 @@ impl<'a> ARM64Gen<'a> {
       fused_branch_cond: None,
       value_use_counts: HashMap::default(),
       immediate_consts: HashSet::default(),
+      low_words: LowWords::default(),
       param_root_vids: HashMap::default(),
       array_var_blocks: HashMap::default(),
       param_slots: HashMap::default(),
@@ -2106,14 +2118,28 @@ impl<'a> ARM64Gen<'a> {
     // and subtracting that single definition yields the number
     // of operand reads. A float product with exactly one read is
     // safe to fold into an `FMADD`-family op (dead afterward).
-    for insn in &all_insns[idx..fn_end] {
-      insn.visit_value_ids(&mut |vid| {
-        *self.fma_operand_uses.entry(vid.0).or_insert(0) += 1;
-      });
-    }
+    //
+    // Only a float multiply reads the counts, so a body without
+    // one skips them: most bodies have none, and the counts cost
+    // one table write for each value an instruction names.
+    let has_float_product = all_insns[idx..fn_end].iter().any(|insn| {
+      matches!(
+        insn,
+        Insn::BinOp { op: BinOp::Mul, ty_id, .. }
+          if Self::is_float_ty_id(*ty_id)
+      )
+    });
 
-    for count in self.fma_operand_uses.values_mut() {
-      *count = count.saturating_sub(1);
+    if has_float_product {
+      for insn in &all_insns[idx..fn_end] {
+        insn.visit_value_ids(&mut |vid| {
+          *self.fma_operand_uses.entry(vid.0).or_insert(0) += 1;
+        });
+      }
+
+      for count in self.fma_operand_uses.values_mut() {
+        *count = count.saturating_sub(1);
+      }
     }
 
     self.caller_save_reserve =
@@ -2156,6 +2182,43 @@ impl<'a> ARM64Gen<'a> {
     }
 
     self.collect_immediate_consts(&all_insns[idx..fn_end], all_insns);
+
+    // After the definition index: `extends_result` looks up the
+    // quotient behind a subtract or a multiply.
+    // The plan keeps its working tables from one function to the
+    // next, so it is filled in place.
+    let mut low_words = std::mem::take(&mut self.low_words);
+
+    low_words.plan(
+      Body {
+        insns: body,
+        loop_depth: self.promotion.loop_depth(),
+      },
+      |insn| self.extends_result(insn, all_insns),
+      |name| self.reactive_slots.contains_key(&name),
+    );
+
+    self.low_words = low_words;
+  }
+
+  /// Whether the code generator extends the result of `insn`
+  /// back to its type after the operation: an add, a left shift
+  /// and a negation always, a subtract and a multiply unless the
+  /// result is known to fit. A signed divide extends by its own
+  /// rule and is not counted: `LowWords` never lifts it.
+  fn extends_result(&self, insn: &Insn, all_insns: &[Insn]) -> bool {
+    match insn {
+      Insn::BinOp {
+        op: BinOp::Add | BinOp::Shl,
+        ..
+      } => true,
+      Insn::BinOp {
+        op: BinOp::Sub | BinOp::Mul,
+        ..
+      } => !self.fits_without_wrap(insn, all_insns),
+      Insn::UnOp { op: UnOp::Neg, .. } => true,
+      _ => false,
+    }
   }
 
   /// Fills `immediate_consts` for the function `body`. It runs
@@ -5217,6 +5280,12 @@ impl<'a> ARM64Gen<'a> {
           if let Some(reg) = self.promotion.reg_of(*sym) {
             self.promo_value_reg.insert(dst.0, reg);
 
+            // The local keeps the same 32 bits, so extending its
+            // own register serves this reader and harms no other.
+            if self.low_words.extends_load(*dst) {
+              self.emit_wrap_to_type(reg, *ty_id);
+            }
+
             return;
           }
 
@@ -5256,6 +5325,10 @@ impl<'a> ARM64Gen<'a> {
           if let Some(&offset) = self.mutable_slots.get(&slot) {
             if let Some(dst_reg) = self.alloc_reg(*dst) {
               self.emit_ldr_sp(dst_reg, offset);
+
+              if self.low_words.extends_load(*dst) {
+                self.emit_wrap_to_type(dst_reg, *ty_id);
+              }
             } else if let Some(fp_dst) = self
               .alloc_fp_reg(*dst)
               .or_else(|| self.fp_reg_for_insn(idx))
@@ -5571,7 +5644,9 @@ impl<'a> ARM64Gen<'a> {
                 None => self.emitter.emit_add(d, l, r),
               }
 
-              self.emit_wrap_to_type(d, *ty_id);
+              if !self.low_words.skips_extension(*dst) {
+                self.emit_wrap_to_type(d, *ty_id);
+              }
             }
             BinOp::Sub => {
               match immediate {
@@ -5579,14 +5654,18 @@ impl<'a> ARM64Gen<'a> {
                 None => self.emitter.emit_sub(d, l, r),
               }
 
-              if !self.fits_without_wrap(insn, all_insns) {
+              if !self.low_words.skips_extension(*dst)
+                && !self.fits_without_wrap(insn, all_insns)
+              {
                 self.emit_wrap_to_type(d, *ty_id);
               }
             }
             BinOp::Mul => {
               self.emitter.emit_mul(d, l, r);
 
-              if !self.fits_without_wrap(insn, all_insns) {
+              if !self.low_words.skips_extension(*dst)
+                && !self.fits_without_wrap(insn, all_insns)
+              {
                 self.emit_wrap_to_type(d, *ty_id);
               }
             }
@@ -5666,7 +5745,10 @@ impl<'a> ARM64Gen<'a> {
             // carries the real count.
             BinOp::Shl => {
               self.emitter.emit_lslv(d, l, r);
-              self.emit_wrap_to_type(d, *ty_id);
+
+              if !self.low_words.skips_extension(*dst) {
+                self.emit_wrap_to_type(d, *ty_id);
+              }
             }
             BinOp::Shr => {
               if is_unsigned {
@@ -5681,6 +5763,11 @@ impl<'a> ARM64Gen<'a> {
             | BinOp::Gte
             | BinOp::Eq
             | BinOp::Neq => {
+              // A `char` is an unsigned 32-bit scalar. The compare
+              // below reads 32 bits, where a signed condition
+              // would order a char past 0x7FFF_FFFF below zero.
+              let is_unsigned = is_unsigned || ty_id.0 == CHAR_TYPE_ID;
+
               let c = match op {
                 BinOp::Lt if is_unsigned => COND_CC,
                 BinOp::Lt => COND_LT,
@@ -5694,9 +5781,16 @@ impl<'a> ARM64Gen<'a> {
                 _ => COND_NE,
               };
 
-              match immediate {
-                Some(value) => self.emitter.emit_cmp_imm(l, value),
-                None => self.emitter.emit_cmp(l, r),
+              // A 32-bit operand may hold stale bits above bit
+              // 31: `LowWords` counts on this compare to ignore
+              // them.
+              let is_word = NarrowInt::is_word(ty_id.0);
+
+              match (immediate, is_word) {
+                (Some(value), true) => self.emitter.emit_cmp_imm_w(l, value),
+                (Some(value), false) => self.emitter.emit_cmp_imm(l, value),
+                (None, true) => self.emitter.emit_cmp_w(l, r),
+                (None, false) => self.emitter.emit_cmp(l, r),
               }
 
               self.finish_compare(
@@ -5740,7 +5834,10 @@ impl<'a> ARM64Gen<'a> {
             let r = self.alloc_reg(*rhs).unwrap_or(X0);
 
             self.emitter.emit_sub(d, XZR, r);
-            self.emit_wrap_to_type(d, *ty_id);
+
+            if !self.low_words.skips_extension(*dst) {
+              self.emit_wrap_to_type(d, *ty_id);
+            }
           }
           UnOp::Not => {
             let d = self.alloc_reg(*dst).unwrap_or(X0);
@@ -11499,20 +11596,31 @@ impl<'a> ARM64Gen<'a> {
 
         true
       }
-      Insn::Load { src, .. } => match src {
+      Insn::Load { src, ty_id, .. } => match src {
         LoadSource::Local(sym) => {
           let slot = sym.as_u32();
+          // This read stands in for the load, so it extends as
+          // the load would.
+          let extends = self.low_words.extends_load(elem);
 
           // Promoted local: its value lives in a callee-saved
           // register, not on the stack. Copy it into X16.
           if let Some(reg) = self.promotion.reg_of(*sym) {
             self.emitter.emit_mov_reg(X16, reg);
 
+            if extends {
+              self.emit_wrap_to_type(X16, *ty_id);
+            }
+
             return true;
           }
 
           if let Some(&offset) = self.mutable_slots.get(&slot) {
             self.emit_ldr_sp(X16, offset + sp_bias);
+
+            if extends {
+              self.emit_wrap_to_type(X16, *ty_id);
+            }
 
             return true;
           }

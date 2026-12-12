@@ -589,3 +589,20 @@ fn add_lsl_encodes_a_base_plus_a_scaled_index() {
   assert_eq!(read_insn(&code, 0), 0x8B0D_0D30);
   assert_eq!(read_insn(&code, 4), read_insn(&code, 8));
 }
+
+#[test]
+fn cmp_w_encodes_the_32_bit_compare() {
+  let mut emitter = ARM64Emitter::new();
+
+  // cmp w20, w22
+  emitter.emit_cmp_w(Register::new(20), Register::new(22));
+  // cmp w19, #0 and cmp w9, #4095
+  emitter.emit_cmp_imm_w(Register::new(19), 0);
+  emitter.emit_cmp_imm_w(Register::new(9), 4095);
+
+  let code = emitter.code();
+
+  assert_eq!(read_insn(&code, 0), 0x6B16_029F);
+  assert_eq!(read_insn(&code, 4), 0x7100_027F);
+  assert_eq!(read_insn(&code, 8), 0x713F_FD3F);
+}

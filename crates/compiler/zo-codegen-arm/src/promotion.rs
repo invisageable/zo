@@ -142,9 +142,19 @@ pub struct Promotion {
   /// `(param index, field slot) -> register` for promoted
   /// invariant field pointers.
   fpmap: HashMap<(u32, u32), Register>,
+  /// Loop-nesting depth at each instruction of the body, kept
+  /// for the passes that weigh an access the same way.
+  loop_depth: Vec<u32>,
 }
 
 impl Promotion {
+  /// Loop-nesting depth at each instruction of the planned
+  /// body. Empty before the first plan.
+  #[inline]
+  pub(crate) fn loop_depth(&self) -> &[u32] {
+    &self.loop_depth
+  }
+
   /// The promotion register for `symbol`, if promoted.
   #[inline]
   pub fn reg_of(&self, symbol: Symbol) -> Option<Register> {
@@ -302,7 +312,7 @@ impl Promotion {
     };
 
     for (i, insn) in body.iter().enumerate() {
-      let weight = 1 + LOOP_WEIGHT * loop_depth[i];
+      let weight = access_weight(loop_depth[i]);
 
       match insn {
         Insn::Store { name, ty_id, .. } => {
@@ -388,7 +398,7 @@ impl Promotion {
       let key = (candidate.value, is_fp);
       let depth = loop_depth.get(candidate.index).copied().unwrap_or(0);
 
-      *const_score.entry(key).or_insert(0) += 1 + LOOP_WEIGHT * depth;
+      *const_score.entry(key).or_insert(0) += access_weight(depth);
 
       if depth > 0 {
         const_in_loop.insert(key, true);
@@ -416,7 +426,7 @@ impl Promotion {
       let key = (candidate.param, candidate.field);
       let depth = loop_depth.get(candidate.index).copied().unwrap_or(0);
 
-      *ptr_score.entry(key).or_insert(0) += 1 + LOOP_WEIGHT * depth;
+      *ptr_score.entry(key).or_insert(0) += access_weight(depth);
 
       if depth > 0 {
         ptr_in_loop.insert(key, true);
@@ -493,6 +503,8 @@ impl Promotion {
       plan.fp_used.push(reg);
     }
 
+    plan.loop_depth = loop_depth;
+
     plan
   }
 }
@@ -503,6 +515,11 @@ enum Claim {
   Const(u64),
   /// An invariant `(param, field)` array pointer.
   FieldPtr(u32, u32),
+}
+
+/// How much one access counts at loop depth `depth`.
+pub(crate) fn access_weight(depth: u32) -> u32 {
+  1 + LOOP_WEIGHT * depth
 }
 
 /// Loop-nesting depth at each instruction index.

@@ -47,6 +47,9 @@ const UDIV: u32 = 0x9AC00800;
 const AND: u32 = 0x8A000000;
 const ORR: u32 = 0xAA000000;
 const EOR: u32 = 0xCA000000;
+/// Bit 31 of a data-processing instruction: set for the 64-bit
+/// form, clear for the 32-bit one.
+const SF_BIT: u32 = 1 << 31;
 const CMP_REG: u32 = 0xEB00001F;
 const CMP_IMM: u32 = 0xF100001F;
 const CSEL: u32 = 0x9A800000;
@@ -768,6 +771,32 @@ impl ARM64Emitter {
 
     let imm12 = imm as u32;
     let insn = CMP_IMM | (imm12 << 10) | ((src.index() as u32) << 5);
+
+    self.emit_u32(insn);
+  }
+
+  /// SUBS WZR, Wn, Wm — compare the low 32 bits of two registers.
+  /// The bits above them take no part, so the operands may hold
+  /// anything there.
+  pub fn emit_cmp_w(&mut self, src1: Register, src2: Register) {
+    let insn = (CMP_REG & !SF_BIT)
+      | ((src2.index() as u32) << 16)
+      | ((src1.index() as u32) << 5);
+
+    self.emit_u32(insn);
+  }
+
+  /// SUBS WZR, Wn, #imm — compare the low 32 bits of a register
+  /// with an immediate.
+  pub fn emit_cmp_imm_w(&mut self, src: Register, imm: u16) {
+    assert!(
+      imm as u32 <= IMM12_MAX,
+      "compare immediate {imm} has no encoding",
+    );
+
+    let imm12 = imm as u32;
+    let insn =
+      (CMP_IMM & !SF_BIT) | (imm12 << 10) | ((src.index() as u32) << 5);
 
     self.emit_u32(insn);
   }

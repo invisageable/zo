@@ -70,9 +70,10 @@ pub struct Parser<'a> {
   unary_spans: Vec<(Token, Span)>,
   /// Saved unary spans for nested calls/indices.
   saved_unary_spans: Vec<Vec<(Token, Span)>>,
-  /// True after emitting a value-producing token (RParen,
-  /// RBracket, Ident, literal) when expr_buffer is empty.
-  /// Prevents `*` / `&` from being misidentified as unary.
+  /// True when a call, an index or a parenthesized group closed
+  /// after the last buffered token. Such an operand is in the
+  /// tree, not in `expr_buffer`, so the buffer alone cannot tell
+  /// that the `-`, `*` or `&` that follows is a binary operator.
   last_was_value: bool,
   /// Nesting depth inside type annotation parens: Fn(...) or (ty, ty).
   type_paren_depth: u32,
@@ -449,6 +450,9 @@ impl<'a> Parser<'a> {
         {
           self.pos += 1;
           self.emit_node(self.tokens.kinds[self.pos]);
+          // The cast is a complete operand in the tree: a `-`
+          // after it subtracts, `x as float - 1.0`.
+          self.last_was_value = true;
         }
       }
 
@@ -774,6 +778,9 @@ impl<'a> Parser<'a> {
         children_start: self.tree.nodes.len() as u32,
       });
       self.state = ParserState::Expression;
+      // The scope inside starts with no operand, even when the
+      // callee is itself a call that just closed: `pick()(-5)`.
+      self.last_was_value = false;
     }
   }
 
@@ -934,6 +941,20 @@ impl<'a> Parser<'a> {
     } else {
       // This is array literal: [1, 2, 3]
       self.flush_expr();
+
+      // The `]` restores what its `[` parked, for a literal as
+      // for an index. Parking the empty scope here keeps the
+      // pair balanced: without it the `]` took the operators the
+      // enclosing call had parked, `a + f([b, c]) - n`.
+      self
+        .saved_op_stacks
+        .push(std::mem::take(&mut self.operator_stack));
+      self
+        .saved_expr_bufs
+        .push(std::mem::take(&mut self.expr_buffer));
+      self
+        .saved_unary_spans
+        .push(std::mem::take(&mut self.unary_spans));
 
       let node_index = self.emit_node(Token::LBracket);
 
@@ -1563,8 +1584,16 @@ impl<'a> Parser<'a> {
     // 4. Last token is a comma (e.g., "f(x, -y)")
     // 5. Last token is an assignment (e.g., "x = -y")
 
+    // A call, an index or a parenthesized group that closed
+    // since the last buffered token is an operand, though it
+    // went to the tree and the buffer still ends on the
+    // operator before it: `a + f(x) - n`.
+    if self.last_was_value {
+      return false;
+    }
+
     if self.expr_buffer.is_empty() {
-      return !self.last_was_value;
+      return true;
     }
 
     if let Some((last_token, _, _)) = self.expr_buffer.last() {
@@ -1601,6 +1630,8 @@ impl<'a> Parser<'a> {
           | Token::Caret
           | Token::LShift
           | Token::RShift
+          | Token::DotDot
+          | Token::DotDotEq
           | Token::LParen
           | Token::LBracket
           | Token::Comma
@@ -2425,6 +2456,9 @@ impl<'a> Parser<'a> {
       self.operator_stack.push((kind, precedence, assoc));
       // Buffer the operator (will be reordered later)
       self.expr_buffer.push((kind, self.current_span(), None));
+      // The operator consumed the operand before it: a `-` that
+      // follows is a negation, `f(x) + -n`.
+      self.last_was_value = false;
     } else {
       // Not an operator we recognize
       self.handle_operand(kind);
