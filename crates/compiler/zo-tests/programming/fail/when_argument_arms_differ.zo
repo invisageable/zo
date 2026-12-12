@@ -1,0 +1,24 @@
+-- tests-compile-fail: the two arms of a `when` passed as an
+-- argument must have one type. `n == -3` is a `bool` and `-n` is
+-- an `int`.
+-- @cmd — zo build when_argument_arms_differ.zo
+
+fun main() {
+  imu c: bool = true;
+  imu n: int = 3;
+
+  check(when c ? -n : n == -3);
+}
+
+-- EXPECTED OUTPUT:
+-- [E0304] Error • Type mismatch
+--     ╭─[ when_argument_arms_differ.zo:10:25 ]
+--     │
+--  10 │   check(when c ? -n : n == -3);
+--     │                  ┬      ─┬
+--     │                  ╰────────── conflicts with this type `int`
+--     │                          │
+--     │                          ╰── incompatible type `bool` here
+--     │
+--     │ Note • The types of both operands must be compatible
+-- ────╯

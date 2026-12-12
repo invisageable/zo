@@ -40,6 +40,17 @@ struct Introducer {
   children_start: u32,
 }
 
+/// What the parser tracks for one open `match` or `when`.
+#[derive(Clone, Copy, Debug)]
+struct OperandScope {
+  /// Whether it is an operand of the expression around it, which
+  /// was parked when it opened.
+  is_operand: bool,
+  /// Whether a `when` has reached the `:` that starts its false
+  /// arm. The next `:` then belongs to the `when` around it.
+  has_colon: bool,
+}
+
 /// State machine-based parser
 pub struct Parser<'a> {
   /// The source code as text.
@@ -75,8 +86,8 @@ pub struct Parser<'a> {
   /// tree, not in `expr_buffer`, so the buffer alone cannot tell
   /// that the `-`, `*` or `&` that follows is a binary operator.
   last_was_value: bool,
-  /// For each open `match`, whether it is used as a value.
-  operand_matches: Vec<bool>,
+  /// One entry for each open `match` and `when`.
+  operand_scopes: Vec<OperandScope>,
   /// Nesting depth inside type annotation parens: Fn(...) or (ty, ty).
   type_paren_depth: u32,
 }
@@ -102,7 +113,7 @@ impl<'a> Parser<'a> {
       unary_spans: Vec::new(),
       saved_unary_spans: Vec::new(),
       last_was_value: false,
-      operand_matches: Vec::new(),
+      operand_scopes: Vec::new(),
       type_paren_depth: 0,
     }
   }
@@ -798,11 +809,11 @@ impl<'a> Parser<'a> {
       .push(std::mem::take(&mut self.unary_spans));
   }
 
-  /// Starts a `match`. One that follows `{`, `}` or `;` starts a
-  /// statement. Anywhere else it is an operand, and the
-  /// expression around it waits for its value:
+  /// Starts a `match` or a `when`. One that follows `{`, `}` or
+  /// `;` starts a statement. Anywhere else it is an operand, and
+  /// the expression around it waits for its value:
   /// `a + match k { … } - n`.
-  fn open_match_scope(&mut self) {
+  fn open_operand_scope(&mut self) {
     let is_operand = self.pos > 0
       && !matches!(
         self.tokens.kinds[self.pos - 1],
@@ -815,16 +826,43 @@ impl<'a> Parser<'a> {
       self.flush_expr();
     }
 
-    self.operand_matches.push(is_operand);
+    self.operand_scopes.push(OperandScope {
+      is_operand,
+      has_colon: false,
+    });
   }
 
-  /// Ends a `match`. Used as a value, it is an operand in the
-  /// tree: the operators before it come back, and a `-` after it
-  /// subtracts.
-  fn close_match_scope(&mut self) {
-    if self.operand_matches.pop().unwrap_or(false) {
-      self.restore_outer_expression();
+  /// Ends a `match` or a `when` that was an operand: the
+  /// operators before it come back.
+  fn close_operand_scope(&mut self, token: Token) {
+    if !self
+      .operand_scopes
+      .pop()
+      .is_some_and(|scope| scope.is_operand)
+    {
+      return;
+    }
+
+    self.restore_outer_expression();
+
+    if token == Token::Match {
+      // The match is an operand in the tree: a `-` after it
+      // subtracts, and a prefix operator before it applies to
+      // its value.
       self.last_was_value = true;
+      self.drain_unary_after_postfix_close();
+    } else {
+      // A prefix operator before the `when` applies to its
+      // value, before any operator it interrupted:
+      // `a + -when c ? 1 : 2`.
+      while let Some((token, span)) = self.unary_spans.pop() {
+        self.emit_node_internal(token, span, None);
+      }
+
+      // A `when` runs to the end of its expression, so nothing
+      // can follow it there: the operators it interrupted are
+      // complete.
+      self.flush_expr();
     }
   }
 
@@ -1057,22 +1095,7 @@ impl<'a> Parser<'a> {
     // the closure body's wrapper, not a top-level
     // `imu view ::= <body>` whose synthetic fragment must
     // survive until `;`.
-    loop {
-      let len = self.introducer_stack.len();
-      let Some(top) = self.introducer_stack.last() else {
-        break;
-      };
-
-      match top.token {
-        Token::Fn => self.close_introducer(),
-        Token::TemplateFragmentStart
-          if len >= 2 && self.introducer_stack[len - 2].token == Token::Fn =>
-        {
-          self.close_introducer();
-        }
-        _ => break,
-      }
-    }
+    self.close_inline_values();
 
     // Distinguish expression-context `)` (call or group)
     // from ParameterList `)` — the former restores the
@@ -1177,11 +1200,7 @@ impl<'a> Parser<'a> {
     // child of the ternary, which then propagates into the
     // fragment's `children_end` and silently skips
     // `#render view;` in the executor.
-    if let Some(top) = self.introducer_stack.last()
-      && top.token == Token::When
-    {
-      self.close_introducer();
-    }
+    self.close_inline_values();
 
     // Check if we have a matching LBrace introducer
     if let Some(introducer) = self.introducer_stack.last() {
@@ -1288,6 +1307,7 @@ impl<'a> Parser<'a> {
     }
 
     self.flush_expr();
+    self.close_inline_values();
 
     // Check if we have a matching LBracket introducer
     if let Some(introducer) = self.introducer_stack.last() {
@@ -1337,6 +1357,26 @@ impl<'a> Parser<'a> {
       .is_some_and(|i| i.token == Token::When)
     {
       self.flush_expr();
+
+      // A `when` that already has its `:` is the whole true arm
+      // of the one around it, and this `:` ends it:
+      // `when c ? when d ? 1 : 2 : 3`.
+      while self
+        .operand_scopes
+        .last()
+        .is_some_and(|scope| scope.has_colon)
+        && self
+          .introducer_stack
+          .last()
+          .is_some_and(|i| i.token == Token::When)
+      {
+        self.close_introducer();
+      }
+
+      if let Some(scope) = self.operand_scopes.last_mut() {
+        scope.has_colon = true;
+      }
+
       self.emit_node(Token::Colon);
 
       return;
@@ -1452,6 +1492,7 @@ impl<'a> Parser<'a> {
 
     // Comma separates parameters, array elements, or expressions
     self.flush_expr();
+    self.close_inline_values();
 
     // Match-arm return: `0 => return 1,`. A `return` ends at
     // `;` everywhere else; here the comma is its boundary.
@@ -1474,6 +1515,69 @@ impl<'a> Parser<'a> {
     {
       // In array literal, continue with next element
       self.state = ParserState::Expression;
+    }
+  }
+
+  /// How many of the `when`s on top of the introducers to close
+  /// so that the deepest one that parked something is closed.
+  fn parked_whens_on_top(&self) -> usize {
+    let whens = self
+      .introducer_stack
+      .iter()
+      .rev()
+      .take_while(|introducer| introducer.token == Token::When)
+      .count();
+    // One entry of each stack for each operand scope: a prefix
+    // operator waiting for the `when`, `-when c ? 1 : 2`, counts
+    // as the operators do.
+    let mut parked = self
+      .saved_op_stacks
+      .iter()
+      .rev()
+      .zip(self.saved_unary_spans.iter().rev());
+    let mut deepest = 0;
+
+    for (position, scope) in
+      self.operand_scopes.iter().rev().take(whens).enumerate()
+    {
+      if scope.is_operand
+        && parked.next().is_some_and(|(operators, prefixes)| {
+          !operators.is_empty() || !prefixes.is_empty()
+        })
+      {
+        deepest = position + 1;
+      }
+    }
+
+    deepest
+  }
+
+  /// Closes each `when` and each inline closure on top of the
+  /// introducers. A `,`, a `)`, a `]` or a `}` that reaches one
+  /// belongs to a list it is an item of, so it ends there:
+  /// `f(when c ? a : b, x)`, `f(fn(x) => x + 1, n)`. Left open, it
+  /// adopts the items after it.
+  ///
+  /// A synthetic template fragment is closed too when it sits
+  /// right above a closure: it wraps that closure's body. One
+  /// that wraps a top-level `imu view ::= <body>` stays until
+  /// its `;`.
+  fn close_inline_values(&mut self) {
+    loop {
+      let len = self.introducer_stack.len();
+      let Some(top) = self.introducer_stack.last() else {
+        break;
+      };
+
+      match top.token {
+        Token::Fn | Token::When => self.close_introducer(),
+        Token::TemplateFragmentStart
+          if len >= 2 && self.introducer_stack[len - 2].token == Token::Fn =>
+        {
+          self.close_introducer();
+        }
+        _ => break,
+      }
     }
   }
 
@@ -1529,6 +1633,16 @@ impl<'a> Parser<'a> {
 
   fn handle_semicolon(&mut self) {
     self.flush_expr();
+
+    // A `when` that interrupted a sum ends before the `;`: the
+    // operators it parked come back first, so they stand after
+    // the `when` and before the end of the statement. Every
+    // `when` nested in its false arm ends with it. A `when`
+    // that parked nothing keeps the `;` as its last child, the
+    // shape it always had.
+    for _ in 0..self.parked_whens_on_top() {
+      self.close_introducer();
+    }
 
     self.emit_node(Token::Semicolon);
 
@@ -1920,7 +2034,7 @@ impl<'a> Parser<'a> {
   }
 
   fn handle_when_keyword(&mut self) {
-    self.flush_expr();
+    self.open_operand_scope();
 
     let node_index = self.emit_node(Token::When);
 
@@ -1942,7 +2056,7 @@ impl<'a> Parser<'a> {
   /// separated by `FatArrow` + `Comma` markers — the executor
   /// groups them at lowering time.
   fn handle_match_keyword(&mut self) {
-    self.open_match_scope();
+    self.open_operand_scope();
 
     let node_index = self.emit_node(Token::Match);
 
@@ -2648,9 +2762,9 @@ impl<'a> Parser<'a> {
       self.state = introducer.state;
 
       // After the children are counted: what comes back here
-      // belongs to the expression around the match.
-      if introducer.token == Token::Match {
-        self.close_match_scope();
+      // belongs to the expression around the operand.
+      if matches!(introducer.token, Token::Match | Token::When) {
+        self.close_operand_scope(introducer.token);
       }
     }
   }

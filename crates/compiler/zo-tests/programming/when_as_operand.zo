@@ -1,0 +1,204 @@
+-- tests-run-pass: a `when` gives its value wherever an operand
+-- can stand: inside a sum, in a group, as a call argument, an
+-- array element, a struct field, an index, the right side of
+-- each kind of assignment, a return value, a match arm, and
+-- nested in another `when`. Each case runs with the condition
+-- true and false.
+-- @cmd — zo run when_as_operand.zo
+
+fun same(x: int) -> int {
+  x
+}
+
+fun add(a: int, b: int) -> int {
+  a + b
+}
+
+fun in_a_sum(c: bool, a: int) {
+  imu after: int = a + when c ? 1 : 2;
+  imu scaled: int = a * when c ? 3 : 4;
+  imu false_arm_runs_on: int = a + when c ? 1 : 2 * 5;
+
+  check(after == when c ? 11 : 12);
+  check(scaled == when c ? 30 : 40);
+  check(false_arm_runs_on == when c ? 11 : 20);
+}
+
+fun in_a_group(c: bool, a: int) {
+  imu grouped: int = (when c ? 1 : 2) - 1;
+  imu both: int = (when c ? 1 : 2) + (when c ? 10 : 20);
+  imu inside: int = a - (a + when c ? 1 : 2);
+
+  check(grouped == when c ? 0 : 1);
+  check(both == when c ? 11 : 22);
+  check(inside == when c ? -1 : -2);
+}
+
+fun as_an_argument(c: bool, a: int) {
+  check(same(when c ? 1 : 2) == when c ? 1 : 2);
+  check(add(when c ? 1 : 2, a) == when c ? 11 : 12);
+  check(add(a, when c ? 1 : 2) == when c ? 11 : 12);
+  check(same(a + when c ? 1 : 2) == when c ? 11 : 12);
+  check(same(same(when c ? 5 : 6)) + 1 == when c ? 6 : 7);
+}
+
+fun as_an_element(c: bool) {
+  imu values: []int = [when c ? 5 : 6, 7, when c ? 8 : 9];
+
+  check(values[0] == when c ? 5 : 6);
+  check(values[1] == 7);
+  check(values[2] == when c ? 8 : 9);
+}
+
+fun nested(c: bool, d: bool) -> int {
+  imu inner: int = 100 + when c ? when d ? 1 : 2 : 3;
+
+  inner
+}
+
+struct Pair {
+  left: int,
+  right: int,
+}
+
+fun as_a_field(c: bool) {
+  imu first: Pair = Pair { left = when c ? 1 : 2, right = 3 };
+  imu last: Pair = Pair { left = 3, right = when c ? 1 : 2 };
+
+  check(first.left + first.right == when c ? 4 : 5);
+  check(last.left + last.right == when c ? 4 : 5);
+}
+
+fun as_an_index(c: bool) {
+  imu values: []int = [10, 20];
+
+  check(values[when c ? 0 : 1] == when c ? 10 : 20);
+}
+
+-- A function that returns nothing: the value of each `when` goes
+-- to the assignment alone.
+fun assigned(c: bool) {
+  mut total: int = 100;
+  mut plain: int = 0;
+  mut slots: []int = [0, 0];
+  mut pair: Pair = Pair { left = 0, right = 0 };
+
+  total += when c ? 1 : 2;
+  plain = when c ? 7 : 8;
+  slots[0] = 5 + when c ? 1 : 2;
+  slots[1] += when c ? 10 : 20;
+  pair.left = when c ? 3 : 4;
+  pair.left += when c ? 30 : 40;
+
+  check(total == when c ? 101 : 102);
+  check(plain == when c ? 7 : 8);
+  check(slots[0] == when c ? 6 : 7);
+  check(slots[1] == when c ? 10 : 20);
+  check(pair.left == when c ? 33 : 44);
+}
+
+fun returned(c: bool, a: int) -> int {
+  return a + when c ? 1 : 2;
+}
+
+fun returned_call(c: bool) -> int {
+  return same(when c ? 1 : 2);
+}
+
+fun sum_as_a_tail(c: bool, a: int) -> int {
+  a + when c ? 1 : 2
+}
+
+fun in_an_arm(k: int, c: bool) -> int {
+  match k {
+    0 => when c ? 1 : 2,
+    _ => 10 + when c ? 3 : 4,
+  }
+}
+
+fun in_an_arm_of_a_sum(k: int, c: bool) -> int {
+  imu r: int = match k { 0 => when c ? 1 : 2, _ => 3 } + 100;
+
+  r
+}
+
+fun nested_in_a_false_arm(a: int, c: bool, d: bool) -> int {
+  imu x: int = a + when c ? 1 : when d ? 2 : 3;
+  imu y: int = 5;
+
+  return x * 10 + y;
+}
+
+fun nested_as_a_tail(c: bool, d: bool) -> int {
+  when c ? 1 : when d ? 2 : 3
+}
+
+fun after_a_prefix(c: bool, k: int) {
+  imu alone: int = -when c ? 1 : 2;
+  imu next: int = 5;
+  imu in_a_sum: int = 10 + -when c ? 1 : 2;
+  imu matched: int = -match k { 0 => 4, _ => 6 } + 10;
+
+  check(alone == when c ? -1 : -2);
+  check(next == 5);
+  check(same(-when c ? 1 : 2) == when c ? -1 : -2);
+  check(in_a_sum == when c ? 9 : 8);
+  check(matched == 6);
+}
+
+fun call_with(f: Fn(int) -> int, x: int) -> int {
+  f(x)
+}
+
+fun as_a_closure_body() {
+  check(call_with(fn(x: int) -> int => when x > 0 ? 1 : 2, 5) == 1);
+  check(call_with(fn(x: int) -> int => when x > 0 ? 1 : 2, -5) == 2);
+}
+
+fun still_a_statement(c: bool) -> int {
+  when c ? check(c) : check(!c);
+
+  imu direct: int = when c ? 10 : 20;
+
+  return direct;
+}
+
+fun as_a_tail(c: bool) -> int {
+  when c ? 7 : 8
+}
+
+fun runs(c: bool) {
+  in_a_sum(c, 10);
+  in_a_group(c, 10);
+  as_an_argument(c, 10);
+  as_an_element(c);
+  as_a_field(c);
+  as_an_index(c);
+  assigned(c);
+  check(returned(c, 10) == when c ? 11 : 12);
+  check(returned_call(c) == when c ? 1 : 2);
+  check(sum_as_a_tail(c, 10) == when c ? 11 : 12);
+  check(in_an_arm(0, c) == when c ? 1 : 2);
+  check(in_an_arm(1, c) == when c ? 13 : 14);
+  check(in_an_arm_of_a_sum(0, c) == when c ? 101 : 102);
+  check(in_an_arm_of_a_sum(1, c) == 103);
+  after_a_prefix(c, 0);
+}
+
+fun main() {
+  runs(true);
+  runs(false);
+  check(nested(true, true) == 101);
+  check(nested(true, false) == 102);
+  check(nested(false, true) == 103);
+  check(nested_in_a_false_arm(10, true, true) == 115);
+  check(nested_in_a_false_arm(10, false, true) == 125);
+  check(nested_in_a_false_arm(10, false, false) == 135);
+  check(nested_as_a_tail(false, true) == 2);
+  check(nested_as_a_tail(false, false) == 3);
+  as_a_closure_body();
+  check(still_a_statement(true) == 10);
+  check(still_a_statement(false) == 20);
+  check(as_a_tail(true) == 7);
+  check(as_a_tail(false) == 8);
+}

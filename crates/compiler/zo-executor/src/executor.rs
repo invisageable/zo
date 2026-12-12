@@ -487,6 +487,10 @@ pub struct Executor<'a> {
   /// names for synthetic per-branch result locals
   /// (`__branch_result_N__`). see `PLAN_BRANCH_EXPR_PHI.md`.
   branch_result_counter: u32,
+  /// How many struct literal field values are being lowered. A
+  /// ternary opened inside one is an operand even when the `}`
+  /// of the literal follows it.
+  struct_value_depth: u32,
   /// Skip main-loop processing until this index.
   skip_until: usize,
   /// Pending variable declaration (deferred to Semicolon).
@@ -1229,6 +1233,7 @@ impl<'a> Executor<'a> {
       reactive_cells: HashSet::default(),
       active_closure_captures: HashMap::default(),
       branch_result_counter: 0,
+      struct_value_depth: 0,
       skip_until: 0,
       pending_decl: None,
       pending_assign: None,
@@ -3368,6 +3373,8 @@ impl<'a> Executor<'a> {
     // end of execution.
     self.sir.set_node(idx as u32);
 
+    self.close_ternaries_ending_at(idx);
+
     // Enforce grammar: `program = { item }`.
     // Statement introducers are only valid inside function
     // bodies. Reject them at top level.
@@ -3502,14 +3509,23 @@ impl<'a> Executor<'a> {
       Token::When => {
         let end_label = self.sir.next_label();
         let else_label = self.sir.next_label();
+        let ends_at = self.ternary_operand_end(header);
 
         // Branch-expr φ sink: allocated when the ternary
         // sits in expression position (e.g. `imu y =
         // when ... ? a : b`). each arm stores its result
         // into the sink; the merge-point Load reads it
         // back as the expression's value.
-        let (value_sink, _existing_outer) =
-          self.mint_branch_sink_if_expr_position();
+        //
+        // A ternary used as an operand always has a reader
+        // for its value, whatever the function returns.
+        let is_operand = ends_at.is_some() || self.struct_value_depth > 0;
+
+        let value_sink = if is_operand {
+          Some(self.mint_branch_sink())
+        } else {
+          self.mint_branch_sink_if_expr_position().0
+        };
 
         self.branch_stack.push(BranchCtx {
           kind: BranchKind::Ternary,
@@ -3526,6 +3542,7 @@ impl<'a> Executor<'a> {
           value_sink_ty: None,
           value_sink_value: None,
           stack_depth_at_entry: self.sir_values.len() as u32,
+          ends_at,
         });
       }
 
@@ -9491,6 +9508,8 @@ impl<'a> Executor<'a> {
 
     self.skip_until = 0;
 
+    let branch_base = self.branch_stack.len();
+
     for i in body_start_idx..body_end_idx {
       if i < self.skip_until {
         continue;
@@ -9500,6 +9519,10 @@ impl<'a> Executor<'a> {
 
       self.execute_node(&node, i);
     }
+
+    // A body that is one `when` ends at the node after this
+    // range, which belongs to the caller: `f(fn(x) => when …)`.
+    self.close_ternaries_above(branch_base);
 
     // -- 9b. Finalize pending operations ----------------------
     // Inline closures (`fn() => expr`) have no Semicolon to
@@ -13109,6 +13132,9 @@ impl<'a> Executor<'a> {
               // spans (often across preload pack boundaries).
               let expr_start = idx;
               let mut depth: i32 = 0;
+              let branch_base = self.branch_stack.len();
+
+              self.struct_value_depth += 1;
 
               while idx < children_end {
                 let tok = self.tree.nodes[idx].token;
@@ -13149,6 +13175,13 @@ impl<'a> Executor<'a> {
                 self.execute_node(&node, idx);
                 idx += 1;
               }
+
+              self.struct_value_depth -= 1;
+
+              // The separator this loop stopped at is never
+              // dispatched, so a `when` that ends there is
+              // finished here.
+              self.close_ternaries_above(branch_base);
 
               if idx > expr_start
                 && let Some(sir_val) = self.sir_values.pop()
@@ -17726,7 +17759,17 @@ impl<'a> Executor<'a> {
 
     let unit_ty = self.ty_checker.unit_type();
 
+    // An assignment waiting for its right side reads the value
+    // of the branch as a declaration does: `x += when c ? 1 : 2;`.
+    let has_pending_assignment = self.pending_assign.is_some()
+      || self.pending_compound.is_some()
+      || self.pending_compound_field.is_some()
+      || self.pending_array_assign.is_some()
+      || self.pending_compound_array.is_some()
+      || self.pending_field_assign.is_some();
+
     let in_expr_pos = self.pending_decl.is_some()
+      || has_pending_assignment
       || outer_sink.is_some()
       || self
         .current_function
@@ -17737,13 +17780,80 @@ impl<'a> Executor<'a> {
       return (None, outer_sink);
     }
 
+    (Some(self.mint_branch_sink()), outer_sink)
+  }
+
+  /// A fresh local for the arms of a branch to store their
+  /// value in.
+  fn mint_branch_sink(&mut self) -> Symbol {
     let n = self.branch_result_counter;
 
     self.branch_result_counter += 1;
 
-    let sym = self.interner.intern(&format!("__branch_result_{n}__"));
+    self.interner.intern(&format!("__branch_result_{n}__"))
+  }
 
-    (Some(sym), outer_sink)
+  /// The node a `when` used as an operand ends before, or `None`
+  /// when a `;` or a `}` ends it.
+  ///
+  /// A `when` that is a whole statement, initializer or return
+  /// value keeps its `;` as its last child, and one in tail
+  /// position stops at the `}` of its block: the handlers of
+  /// those two tokens finish such a ternary, with the returns
+  /// each arm may need. Any other `when` is an item of a larger
+  /// expression, `a + when c ? x : y` or `f(when c ? x : y)`,
+  /// and the token after it must find its value on the stack.
+  fn ternary_operand_end(&self, header: &NodeHeader) -> Option<usize> {
+    let end = (header.child_start + header.child_count()) as usize;
+    let last_child = self.tree.nodes.get(end.checked_sub(1)?)?.token;
+    let next = self.tree.nodes.get(end)?.token;
+
+    let ends_a_statement = header.child_count() == 0
+      || last_child == Token::Semicolon
+      || matches!(next, Token::Semicolon | Token::RBrace);
+
+    (!ends_a_statement).then_some(end)
+  }
+
+  /// Finishes each ternary that ends before node `idx`: the
+  /// false arm's value goes to the sink, the arms meet, and the
+  /// merged value is pushed for the node at `idx` to read.
+  fn close_ternaries_ending_at(&mut self, idx: usize) {
+    while self.branch_stack.last().is_some_and(|ctx| {
+      ctx.kind == BranchKind::Ternary && ctx.ends_at == Some(idx)
+    }) {
+      self.close_top_ternary();
+    }
+  }
+
+  /// Finishes each ternary opened since the branch stack held
+  /// `base` entries. For a walker that stops at the `,` or the
+  /// `}` after a value and never dispatches that node.
+  fn close_ternaries_above(&mut self, base: usize) {
+    while self.branch_stack.len() > base
+      && self
+        .branch_stack
+        .last()
+        .is_some_and(|ctx| ctx.kind == BranchKind::Ternary)
+    {
+      self.close_top_ternary();
+    }
+  }
+
+  /// Finishes the ternary on top of the branch stack.
+  fn close_top_ternary(&mut self) {
+    // The false arm may end on an operator whose right side
+    // only landed now.
+    self.apply_deferred_binop();
+
+    let ctx_idx = self.branch_stack.len() - 1;
+
+    self.emit_branch_sink_store(ctx_idx);
+
+    let ctx = self.branch_stack.pop().unwrap();
+
+    self.sir.emit(Insn::Label { id: ctx.end_label });
+    self.emit_branch_sink_load(&ctx);
   }
 
   /// Emit a `Store` from the current top-of-stack into
@@ -17888,6 +17998,7 @@ impl<'a> Executor<'a> {
       value_sink_ty: None,
       value_sink_value: None,
       stack_depth_at_entry: self.sir_values.len() as u32,
+      ends_at: None,
     });
   }
 
@@ -19654,6 +19765,7 @@ impl<'a> Executor<'a> {
           self.skip_until = 0;
 
           let stack_before = self.sir_values.len();
+          let branch_base = self.branch_stack.len();
 
           for i in guard_start..guard_end {
             if i < self.skip_until {
@@ -19664,6 +19776,8 @@ impl<'a> Executor<'a> {
 
             self.execute_node(&node, i);
           }
+
+          self.close_ternaries_above(branch_base);
 
           self.apply_deferred_binop();
 
@@ -19698,6 +19812,7 @@ impl<'a> Executor<'a> {
       self.skip_until = 0;
 
       let body_stack_before = self.sir_values.len();
+      let branch_base = self.branch_stack.len();
 
       for i in (arrow_idx + 1)..body_end {
         if i < self.skip_until {
@@ -19708,6 +19823,10 @@ impl<'a> Executor<'a> {
 
         self.execute_node(&node, i);
       }
+
+      // The `,` that ends the arm is never dispatched, so a
+      // `when` that is the arm's value is finished here.
+      self.close_ternaries_above(branch_base);
 
       self.skip_until = saved_skip;
 
@@ -19917,6 +20036,7 @@ impl<'a> Executor<'a> {
       value_sink_ty: None,
       value_sink_value: None,
       stack_depth_at_entry: self.sir_values.len() as u32,
+      ends_at: None,
     });
 
     // Block form: hand off to the main walk; the LBrace
@@ -20074,6 +20194,7 @@ impl<'a> Executor<'a> {
       value_sink_ty: None,
       value_sink_value: None,
       stack_depth_at_entry: self.sir_values.len() as u32,
+      ends_at: None,
     });
   }
 
@@ -20522,6 +20643,7 @@ impl<'a> Executor<'a> {
       value_sink_ty: None,
       value_sink_value: None,
       stack_depth_at_entry: self.sir_values.len() as u32,
+      ends_at: None,
     });
 
     // `LBrace` form: hand off to the main loop. The LBrace
@@ -20901,6 +21023,7 @@ impl<'a> Executor<'a> {
       value_sink_ty: None,
       value_sink_value: None,
       stack_depth_at_entry: self.sir_values.len() as u32,
+      ends_at: None,
     });
 
     // Block form: hand off to main loop. The body's RBrace
@@ -29116,6 +29239,10 @@ struct BranchCtx {
   /// condition bool — and silently corrupts the parent
   /// construct.
   stack_depth_at_entry: u32,
+  /// The node a ternary used as an operand ends before: the one
+  /// that follows the last child of its `when`. `None` for every
+  /// other branch, and for a ternary that a `;` or a `}` ends.
+  ends_at: Option<usize>,
 }
 
 /// Tracks context when compiling inside a function

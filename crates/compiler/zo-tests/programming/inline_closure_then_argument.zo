@@ -1,0 +1,20 @@
+-- tests-run-pass: an inline closure ends at the `,` after it. One
+-- that is not the last item of a list no longer takes the items
+-- that follow as its body.
+-- @cmd — zo run inline_closure_then_argument.zo
+
+fun call_with(f: Fn(int) -> int, x: int) -> int {
+  f(x)
+}
+
+fun call_between(a: int, f: Fn(int) -> int, b: int) -> int {
+  imu result: int = f(b);
+
+  a + result
+}
+
+fun main() {
+  check(call_with(fn(x: int) -> int => x + 1, 5) == 6);
+  check(call_with(fn(x: int) -> int => x * 2, 7) == 14);
+  check(call_between(100, fn(x: int) -> int => x - 1, 8) == 107);
+}

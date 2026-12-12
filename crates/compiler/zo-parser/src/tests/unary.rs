@@ -469,3 +469,74 @@ fn minus_after_a_match_used_as_a_statement_is_a_negation() {
     ],
   );
 }
+
+#[test]
+fn a_when_in_a_sum_keeps_the_operand_before_it() {
+  assert_statement_stream(
+    "r = a + when c ? b : d;",
+    &[
+      Ident, Eq, Ident, When, Ident, Question, Ident, Colon, Ident, Plus,
+      Semicolon,
+    ],
+  );
+}
+
+#[test]
+fn a_when_argument_in_a_sum_ends_at_the_closing_paren() {
+  assert_statement_stream(
+    "r = a + f(when c ? b : d) - n;",
+    &[
+      Ident, Eq, Ident, Ident, LParen, When, Ident, Question, Ident, Colon,
+      Ident, RParen, Plus, Ident, Minus, Semicolon,
+    ],
+  );
+}
+
+#[test]
+fn a_when_that_is_a_whole_initializer_keeps_its_semicolon() {
+  assert_statement_stream(
+    "r = when c ? b : d;",
+    &[
+      Ident, Eq, When, Ident, Question, Ident, Colon, Ident, Semicolon,
+    ],
+  );
+}
+
+#[test]
+fn a_when_in_a_true_arm_ends_at_the_outer_colon() {
+  let source = "fun main() { r = when c ? when d ? a : b : e; }";
+  let mut interner = zo_interner::Interner::new();
+  let tokenization =
+    zo_tokenizer::Tokenizer::new(source, &mut interner).tokenize();
+  let parsing = crate::Parser::new(&tokenization, source).parse();
+  let nodes = &parsing.tree.nodes;
+  let outer = nodes.iter().position(|node| node.token == When).unwrap();
+  let inner = outer
+    + 1
+    + nodes[outer + 1..]
+      .iter()
+      .position(|node| node.token == When)
+      .unwrap();
+  let end_of =
+    |at: usize| (nodes[at].child_start + nodes[at].child_count()) as usize;
+
+  // The inner `when` stops before the second `:`, which is a
+  // child of the outer one.
+  assert_eq!(nodes[end_of(inner)].token, Colon);
+  assert!(end_of(inner) < end_of(outer));
+}
+
+#[test]
+fn an_inline_closure_argument_ends_at_the_comma() {
+  let source = "fun main() { r = f(fn(x) => x, n); }";
+  let mut interner = zo_interner::Interner::new();
+  let tokenization =
+    zo_tokenizer::Tokenizer::new(source, &mut interner).tokenize();
+  let parsing = crate::Parser::new(&tokenization, source).parse();
+  let nodes = &parsing.tree.nodes;
+  let closure = nodes.iter().position(|node| node.token == Fn).unwrap();
+  let end =
+    (nodes[closure].child_start + nodes[closure].child_count()) as usize;
+
+  assert_eq!(nodes[end].token, Comma);
+}
